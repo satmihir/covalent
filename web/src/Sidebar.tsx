@@ -1,8 +1,10 @@
 import type { Chat } from "./api";
+import type { CodingDot } from "./codingStatus";
 import { ArchiveIcon, Logo, NewChatIcon, ProfileIcon } from "./icons";
 
 type Props = {
   chats: Chat[];
+  codingDots: ReadonlyMap<string, CodingDot>;
   currentId: string | null;
   open: boolean;
   onSelect: (id: string) => void;
@@ -23,7 +25,12 @@ function group(ms: number, midnight: number): string {
   return "Older";
 }
 
-export function Sidebar({ chats, currentId, open, onSelect, onNew, onArchive, onPersonalize, onClose }: Props) {
+const CODING_LABEL: Record<CodingDot, string> = {
+  active: "Coding in progress",
+  unread: "Unread coding reply",
+};
+
+export function Sidebar({ chats, codingDots, currentId, open, onSelect, onNew, onArchive, onPersonalize, onClose }: Props) {
   const midnight = new Date().setHours(0, 0, 0, 0);
   const groups: { label: string; chats: Chat[] }[] = [];
   for (const chat of chats) {
@@ -57,28 +64,35 @@ export function Sidebar({ chats, currentId, open, onSelect, onNew, onArchive, on
           {groups.map((g) => (
             <section key={g.label}>
               <h2>{g.label}</h2>
-              {g.chats.map((chat) => (
-                <div key={chat.id} className={`chat-row ${chat.id === currentId ? "active" : ""}`}>
-                  <a
-                    href={`/c/${chat.id}`}
-                    className="chat-link"
-                    onClick={(e) => {
-                      e.preventDefault();
-                      onSelect(chat.id);
-                    }}
-                  >
-                    {chat.title ?? <span className="untitled">New chat</span>}
-                  </a>
-                  <button
-                    className="row-action"
-                    onClick={() => onArchive(chat.id)}
-                    title="Archive"
-                    aria-label={`Archive ${chat.title ?? "chat"}`}
-                  >
-                    <ArchiveIcon />
-                  </button>
-                </div>
-              ))}
+              {g.chats.map((chat) => {
+                const dot = codingDots.get(chat.id);
+                const status = dot && CODING_LABEL[dot];
+                return (
+                  <div key={chat.id} className={`chat-row ${chat.id === currentId ? "active" : ""}`}>
+                    <a
+                      href={`/c/${chat.id}`}
+                      className="chat-link"
+                      aria-label={status ? `${chat.title ?? "New chat"}: ${status}` : undefined}
+                      title={status}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        onSelect(chat.id);
+                      }}
+                    >
+                      {chat.title ?? <span className="untitled">New chat</span>}
+                    </a>
+                    {dot && <span className={`coding-dot ${dot}`} title={status} aria-hidden="true" />}
+                    <button
+                      className="row-action"
+                      onClick={() => onArchive(chat.id)}
+                      title="Archive"
+                      aria-label={`Archive ${chat.title ?? "chat"}`}
+                    >
+                      <ArchiveIcon />
+                    </button>
+                  </div>
+                );
+              })}
             </section>
           ))}
           {chats.length === 0 && <p className="chat-list-empty">Your chats will appear here.</p>}

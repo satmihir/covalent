@@ -59,6 +59,8 @@ pub enum Outcome {
 pub struct Ended {
     pub outcome: Outcome,
     pub text: String,
+    /// Full public reply text for a successful conversation, separate from the notice excerpt.
+    pub reply: Option<String>,
 }
 
 /// Listed is one coding Session as the tools name it.
@@ -439,7 +441,7 @@ fn describe_end(begun: &Begun, info: Option<RunInfo>) -> Option<Ended> {
         })
         .and_then(|info| info.result);
     let name = &begun.name;
-    let (outcome, text) = match ended {
+    let (outcome, text, reply) = match ended {
         Some(r) if r.status == "cancelled" => return None,
         Some(r) if r.status == "completed" => {
             let reply = String::from_utf8_lossy(&r.reply);
@@ -447,6 +449,7 @@ fn describe_end(begun: &Begun, info: Option<RunInfo>) -> Option<Ended> {
             (
                 Outcome::Completed,
                 format!("re:agent session {name} finished: {}", clip(line, 300)),
+                (!line.is_empty()).then(|| reply.into_owned()),
             )
         }
         Some(r) => (
@@ -455,13 +458,19 @@ fn describe_end(begun: &Begun, info: Option<RunInfo>) -> Option<Ended> {
                 "re:agent session {name} ended with {}: {}",
                 r.status, r.reason
             ),
+            None,
         ),
         None => (
             Outcome::Unknown,
             format!("re:agent session {name} stopped answering before its task ended"),
+            None,
         ),
     };
-    Some(Ended { outcome, text })
+    Some(Ended {
+        outcome,
+        text,
+        reply,
+    })
 }
 
 /// State says what a saved Session is doing in one word.
@@ -706,7 +715,7 @@ mod tests {
 
     /// Answer plays the coding model: a request naming HOLD_ME (and no later FOLLOW_UP) is
     /// held open until the client goes away, one naming ASK_ME is answered as a question, and
-    /// anything else gets "Done.".
+    /// normal coding turns get "Done." (plus some detail for the second routing test turn).
     fn answer(mut stream: TcpStream, stop: &AtomicBool) {
         let body = read_request(&mut stream);
         let _ = write!(
@@ -721,9 +730,13 @@ mod tests {
                 "session_start",
                 json!({"repo":"me/proj","name":"fix-it","task":"first","model":"gpt-6.1-sol","effort":"high"}),
             )),
+            input if input.contains("HOLD_TEST_SESSION") => Some((
+                "session_send",
+                json!({"session":"fix-it","message":"HOLD_ME"}),
+            )),
             input if input.contains("SEND_TEST_SESSION") => Some((
                 "session_send",
-                json!({"session":"fix-it","message":"second"}),
+                json!({"session":"fix-it","message":"SECOND_TEST_TURN"}),
             )),
             _ => None,
         };
@@ -734,7 +747,8 @@ mod tests {
                     .any(|tool| tool["type"] == "function" && tool["name"] == name)
             });
             if advertised {
-                let call = json!({"type":"function_call","id":"fc_1","call_id":"call_1","name":name,"arguments":args.to_string(),"status":"completed"});
+                let id = reagent::types::new_id();
+                let call = json!({"type":"function_call","id":format!("fc_{id}"),"call_id":format!("call_{id}"),"name":name,"arguments":args.to_string(),"status":"completed"});
                 response(&mut stream, json!([call]));
                 return;
             }
@@ -746,6 +760,8 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
             return;
+        } else if last.is_some_and(|line| line.to_string().contains("SECOND_TEST_TURN")) {
+            "Done.\n\nThe full coding reply contains this detail."
         } else {
             "Done."
         };
@@ -913,6 +929,13 @@ mod tests {
             assert_eq!(reply.role, "assistant");
             assert_eq!(reply.text, "Done.");
             assert_eq!(notice.text, "re:agent session fix-it finished: Done.");
+            assert!(notice.has_coding_reply);
+            let expected = if chat == &a {
+                "Done."
+            } else {
+                "Done.\n\nThe full coding reply contains this detail."
+            };
+            assert_eq!(chats.coding_reply(chat, &notice.id).unwrap(), expected);
             both.push(notice.id.clone());
         }
         assert_ne!(both[0], both[1]);
@@ -929,8 +952,42 @@ mod tests {
             routed.len() >= 2
         });
         assert_eq!(routed.len(), 2);
-        assert!(routed.contains(&(a, both[0].clone())));
-        assert!(routed.contains(&(b, both[1].clone())));
+        assert!(routed.contains(&(a.clone(), both[0].clone())));
+        assert!(routed.contains(&(b.clone(), both[1].clone())));
+        assert!(chats.coding_reply(&b, &both[0]).is_err());
+        let done = chats.coding_status().unwrap();
+        assert!(!done[&b].active);
+        assert_eq!(done[&b].reply_ids, [both[1].clone()]);
+
+        chats
+            .send(&b, "held", "HOLD_TEST_SESSION", false, &[])
+            .unwrap();
+        eventually("active coding in its issuing chat", || {
+            let statuses = chats.coding_status().unwrap();
+            statuses[&b].active && coding.status("fix-it").unwrap()["state"] == "working"
+        });
+        let active = chats.coding_status().unwrap();
+        assert!(active[&b].active);
+        assert!(!active[&a].active);
+        assert_eq!(active[&b].reply_ids, [both[1].clone()]);
+        coding.stop("fix-it").unwrap();
+        eventually("the stopped watch to clear", || {
+            !chats.coding_status().unwrap()[&b].active
+        });
+        assert_eq!(
+            chats.coding_status().unwrap()[&b].reply_ids,
+            [both[1].clone()]
+        );
+        assert_eq!(
+            chats
+                .get(&b)
+                .unwrap()
+                .1
+                .iter()
+                .filter(|row| row.role == "notice")
+                .count(),
+            1
+        );
         // Let the fixture's daemon exit before its isolated HOME is removed.
         let id = coding.find("fix-it").unwrap().saved.session_id;
         eventually("the coding session to go idle", || {
@@ -997,6 +1054,7 @@ mod tests {
             Some(Ended {
                 outcome: Outcome::Completed,
                 text: "re:agent session fix-it finished: Done.".into(),
+                reply: Some("Done.".into()),
             })
         );
         eventually("the follow-up to finish", || {

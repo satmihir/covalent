@@ -32,6 +32,9 @@ export type Personalization = {
   about: string;
 };
 
+/** CodingStatus is a sidebar snapshot, keyed by the chat that issued each coding turn. */
+export type CodingStatus = Record<string, { active: boolean; reply_ids: string[] }>;
+
 export type MessageStatus = "pending" | "complete" | "failed" | "cancelled" | "interrupted";
 
 export type Source = { url: string; title: string };
@@ -66,6 +69,8 @@ export type Message = {
   chat_id: string;
   /** role is notice for a line about a re:agent session, which is not a reply. */
   role: "user" | "assistant" | "notice";
+  /** The short notice links to an actual completed coding reply, loaded on demand. */
+  has_coding_reply?: boolean;
   text: string;
   status: MessageStatus;
   reason: string | null;
@@ -107,6 +112,7 @@ export type ServerEvent =
   | PreviewEvent
   | { type: "activity"; chat_id: string; message_id: string; activity: Action[] }
   | { type: "archived"; chat_id: string }
+  | { type: "coding_status" }
   | { type: "lagged" };
 
 export class ApiError extends Error {
@@ -135,6 +141,9 @@ export const api = {
   chats: () => request<{ chats: Chat[] }>("GET", "/api/chats").then((d) => d.chats),
   chat: (id: string) =>
     request<{ chat: Chat; messages: Message[]; previews: Record<string, Preview> }>("GET", `/api/chats/${id}`),
+  codingStatus: () => request<{ chats: CodingStatus }>("GET", "/api/coding-status").then((d) => d.chats),
+  codingReply: (chatId: string, noticeId: string) =>
+    request<{ text: string }>("GET", `/api/chats/${chatId}/coding-replies/${noticeId}`).then((d) => d.text),
   /** models lists what the picker offers, and the model and effort of a chat nobody picked for. */
   models: () =>
     request<{ models: Model[]; default: string | null; default_effort: string | null }>("GET", "/api/models"),

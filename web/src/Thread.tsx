@@ -1,7 +1,7 @@
-import { memo, useLayoutEffect, useRef, useState } from "react";
+import { memo, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import type { Action, Attachment, Image, Message, Preview, Source } from "./api";
+import { api, describe, type Action, type Attachment, type Image, type Message, type Preview, type Source } from "./api";
 import { kind, size } from "./fileView";
 import {
   CheckIcon,
@@ -29,6 +29,7 @@ type Props = {
   onSpeak?: (message: Message) => void;
   /** speaking is the ID of the reply being read aloud. */
   speaking: string | null;
+  onCodingReplyViewed: (noticeId: string) => void;
 };
 
 const Reply = memo(function Reply({ text }: { text: string }) {
@@ -45,6 +46,78 @@ const Reply = memo(function Reply({ text }: { text: string }) {
     </div>
   );
 });
+
+function CodingReply({ notice, onViewed, onClose }: { notice: Message; onViewed: (id: string) => void; onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const body = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  const [text, setText] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    dialog.current?.showModal();
+    let closed = false;
+    api.codingReply(notice.chat_id, notice.id).then(
+      (reply) => { if (!closed) setText(reply); },
+      (error) => { if (!closed) setError(describe(error)); },
+    );
+    return () => { closed = true; };
+  }, [notice.chat_id, notice.id]);
+
+  // Seeing the notice or opening the loading dialog isn't enough. Observe the actual reply,
+  // and take a fresh observation when a background tab comes back into view.
+  useEffect(() => {
+    const content = body.current;
+    if (!content) return;
+    let viewed = false;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (viewed || !dialog.current?.open || document.visibilityState !== "visible" || !entry?.isIntersecting) return;
+      if (!entry.intersectionRect.width || !entry.intersectionRect.height) return;
+      viewed = true;
+      observer.disconnect();
+      onViewed(notice.id);
+    });
+    const observe = () => {
+      observer.disconnect();
+      if (!viewed && document.visibilityState === "visible") observer.observe(content);
+    };
+    observe();
+    document.addEventListener("visibilitychange", observe);
+    return () => {
+      observer.disconnect();
+      document.removeEventListener("visibilitychange", observe);
+    };
+  }, [text, notice.id, onViewed]);
+
+  return (
+    <dialog ref={dialog} className="coding-reply" aria-labelledby={titleId} onClose={onClose}>
+      <header>
+        <h2 id={titleId}>Coding reply</h2>
+        <form method="dialog">
+          <button className="icon-button" aria-label="Close coding reply" title="Close"><CloseIcon /></button>
+        </form>
+      </header>
+      {error ? <p role="alert">{error}</p> : text ? (
+        <div ref={body}><Reply text={text} /></div>
+      ) : <p role="status">Loading coding reply…</p>}
+    </dialog>
+  );
+}
+
+function SessionNotice({ message, onViewed }: { message: Message; onViewed: (id: string) => void }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="row notice">
+      {message.text}
+      {message.has_coding_reply && (
+        <>
+          <button type="button" className="coding-reply-link" onClick={() => setOpen(true)} aria-haspopup="dialog">View coding reply</button>
+          {open && <CodingReply notice={message} onViewed={onViewed} onClose={() => setOpen(false)} />}
+        </>
+      )}
+    </div>
+  );
+}
 
 /** Link drops OpenAI's tracking parameter; the cited page is the same. */
 function link(url: string): { href: string; host: string } {
@@ -299,7 +372,7 @@ function ReadAloud({ active, onClick }: { active: boolean; onClick: () => void }
   );
 }
 
-export function Thread({ chatId, messages, previews, fileUrl, onOpenFile, onRetry, onSpeak, speaking }: Props) {
+export function Thread({ chatId, messages, previews, fileUrl, onOpenFile, onRetry, onSpeak, speaking, onCodingReplyViewed }: Props) {
   const scroller = useRef<HTMLDivElement>(null);
   const stuck = useRef(true);
 
@@ -325,9 +398,7 @@ export function Thread({ chatId, messages, previews, fileUrl, onOpenFile, onRetr
       <div className="thread-inner">
         {messages.map((m) =>
           m.role === "notice" ? (
-            <div key={m.id} className="row notice">
-              {m.text}
-            </div>
+            <SessionNotice key={m.id} message={m} onViewed={onCodingReplyViewed} />
           ) : m.role === "user" ? (
             <div key={m.id} className="row user">
               {m.attachments.length > 0 && <Attached attachments={m.attachments} fileUrl={fileUrl} onOpenFile={onOpenFile} />}

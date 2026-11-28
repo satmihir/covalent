@@ -1,8 +1,9 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import {
   api,
   describe,
   type Chat,
+  type CodingStatus,
   type Message,
   type Model,
   type Preview,
@@ -10,6 +11,7 @@ import {
   type ServerEvent,
 } from "./api";
 import { play, type Playback } from "./audio";
+import { CODING_READ_PREFIX, codingDots, codingReads, codingStatusRefresh } from "./codingStatus";
 import { Composer } from "./Composer";
 import type { Reply } from "./voiceLoop";
 
@@ -64,12 +66,18 @@ function upsert(list: Message[], message: Message): Message[] {
   return next;
 }
 
-/** Reconcile adopts the server's list but keeps any reply an event already finished. */
-function reconcile(server: Message[], local: Message[]): Message[] {
-  return server.map((m) => {
-    const seen = local.find((l) => l.id === m.id);
+/** Reconcile adopts the server's list but keeps finished replies and notices that raced it. */
+function reconcile(server: Message[], local: Message[], chatId: string): Message[] {
+  const byId = new Map(local.map((m) => [m.id, m]));
+  const next = server.map((m) => {
+    const seen = byId.get(m.id);
+    byId.delete(m.id);
     return seen && m.status === "pending" && seen.status !== "pending" ? seen : m;
   });
+  for (const message of byId.values()) {
+    if (message.role === "notice" && message.chat_id === chatId) next.push(message);
+  }
+  return next;
 }
 
 /** Bump moves a chat to the top of the list as the most recently active. */
@@ -82,6 +90,15 @@ function bump(chats: Chat[], id: string): Chat[] {
 export function App() {
   const [chats, setChats] = useState<Chat[]>([]);
   const [chatId, setChatId] = useState<string | null>(idFromPath);
+  const [codingStatus, setCodingStatus] = useState<CodingStatus>({});
+  const [refreshCodingStatus] = useState(() => codingStatusRefresh(api.codingStatus, setCodingStatus));
+  const [reads] = useState(() => codingReads(() => localStorage));
+  const [readRevision, updateReads] = useReducer((revision: number) => revision + 1, 0);
+  const dots = useMemo(() => codingDots(codingStatus, reads.has), [codingStatus, reads, readRevision]);
+  const viewCodingReply = useCallback((id: string) => {
+    reads.record(id);
+    updateReads();
+  }, [reads]);
   const [messages, setMessages] = useState<Message[]>([]);
   const [draft, setDraft] = useState("");
   // Attachments wait here until the message they belong to is sent.
@@ -148,7 +165,7 @@ export function App() {
         const { chat, messages, previews } = await api.chat(id);
         if (current.current !== id) return;
         setOpenChat(chat);
-        setMessages(messages);
+        setMessages((list) => reconcile(messages, list, id));
         showPreviews(previews);
       } catch (error) {
         if (current.current === id) setNotice({ text: describe(error), tone: "error" });
@@ -194,11 +211,17 @@ export function App() {
 
   const resync = useCallback(() => {
     api.chats().then(setChats, () => {});
+    void refreshCodingStatus();
     if (current.current) void load(current.current);
-  }, [load]);
+  }, [load, refreshCodingStatus]);
 
   useEffect(() => {
     api.chats().then(setChats, (error) => setNotice({ text: describe(error), tone: "error" }));
+    void refreshCodingStatus();
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key.startsWith(CODING_READ_PREFIX)) updateReads();
+    };
+    addEventListener("storage", onStorage);
     api.models().then(({ models, default: fallback, default_effort }) => {
       setModels(models);
       setDefaultChoice(fallback ? { model: fallback, effort: default_effort } : null);
@@ -215,20 +238,17 @@ export function App() {
     open(idFromPath(), false);
     const onPop = () => open(idFromPath(), false);
     addEventListener("popstate", onPop);
-    return () => removeEventListener("popstate", onPop);
-  }, [open]);
+    return () => {
+      removeEventListener("popstate", onPop);
+      removeEventListener("storage", onStorage);
+    };
+  }, [open, refreshCodingStatus]);
 
   useEffect(() => {
     const source = new EventSource("/api/events");
-    let dropped = false;
-    source.onerror = () => {
-      dropped = true;
-    };
-    // Events are not replayed, so after a reconnect the page reloads what it shows.
-    source.onopen = () => {
-      if (dropped) resync();
-      dropped = false;
-    };
+    // Events are not replayed. Take a snapshot after subscribing, including on first open,
+    // so a completion between the initial load and the subscription isn't missed.
+    source.onopen = resync;
     source.onmessage = (e) => {
       const event = JSON.parse(e.data) as ServerEvent;
       if (event.type === "message") {
@@ -260,6 +280,8 @@ export function App() {
       } else if (event.type === "archived") {
         setChats((list) => list.filter((c) => c.id !== event.chat_id));
         if (event.chat_id === current.current) void load(event.chat_id);
+      } else if (event.type === "coding_status") {
+        void refreshCodingStatus();
       } else {
         resync();
       }
@@ -269,7 +291,7 @@ export function App() {
       cancelAnimationFrame(frame.current);
       frame.current = 0;
     };
-  }, [resync, flushPreviews, showPreviews]);
+  }, [resync, flushPreviews, showPreviews, refreshCodingStatus]);
 
   // In the iPhone app, voice mode is the app's: it says when it has ended, and is told when
   // this page ends it, by switching chats for one.
@@ -325,9 +347,10 @@ export function App() {
       for (const file of files) {
         uploaded.push((await api.upload(id, file)).path);
       }
-      const server = await api.send(id, requestId, text, spoken, uploaded);
-      if (current.current === id) setMessages((list) => reconcile(server, list));
-      setChats((list) => bump(list, id!));
+      const sentTo = id;
+      const server = await api.send(sentTo, requestId, text, spoken, uploaded);
+      if (current.current === sentTo) setMessages((list) => reconcile(server, list, sentTo));
+      setChats((list) => bump(list, sentTo));
       const reply = pairedReply(server, id, requestId);
       return reply ? { chatId: id, replyId: reply.id } : null;
     } catch (error) {
@@ -457,6 +480,7 @@ export function App() {
     <div className="app">
       <Sidebar
         chats={chats}
+        codingDots={dots}
         currentId={chatId}
         open={sidebarOpen}
         onSelect={(id) => open(id)}
@@ -522,6 +546,7 @@ export function App() {
             onRetry={archived ? undefined : retry}
             onSpeak={voice && !voiceMode ? speak : undefined}
             speaking={speaking}
+            onCodingReplyViewed={viewCodingReply}
           />
         )}
         <div className="composer-dock">

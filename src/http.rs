@@ -66,6 +66,8 @@ pub fn router(
         )
         .route("/api/chats", get(list).post(create))
         .route("/api/chats/{id}", get(chat))
+        .route("/api/coding-status", get(coding_status))
+        .route("/api/chats/{id}/coding-replies/{notice}", get(coding_reply))
         .route("/api/chats/{id}/messages", post(send))
         .route("/api/chats/{id}/cancel", post(cancel))
         .route("/api/chats/{id}/model", post(switch_model))
@@ -154,6 +156,17 @@ where
 
 async fn list(State(chats): State<Arc<Chats>>) -> impl IntoResponse {
     blocking(move || Ok(json!({"chats": chats.list()?}))).await
+}
+
+async fn coding_status(State(chats): State<Arc<Chats>>) -> impl IntoResponse {
+    blocking(move || Ok(json!({"chats": chats.coding_status()?}))).await
+}
+
+async fn coding_reply(
+    State(chats): State<Arc<Chats>>,
+    Path((chat_id, notice_id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    blocking(move || Ok(json!({"text": chats.coding_reply(&chat_id, &notice_id)?}))).await
 }
 
 async fn models(State(chats): State<Arc<Chats>>) -> impl IntoResponse {
@@ -806,6 +819,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn coding_status_and_reply_api_separate_full_replies_from_notices() {
+        use crate::coding::{Ended, Outcome};
+        use reagent::session_api::{RunRef, SessionRef};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (app, chats) = app(dir.path(), &["Unused"]);
+        let chat = chats.create(None, None).unwrap().id;
+        let other = chats.create(None, None).unwrap().id;
+        let status_uri = "/api/coding-status";
+        assert_eq!(
+            call(&app, "GET", status_uri, Value::Null).await,
+            (StatusCode::OK, json!({"chats": {}}))
+        );
+        let events = Request::builder()
+            .uri("/api/events")
+            .body(Body::empty())
+            .unwrap();
+        let mut sse = app.clone().oneshot(events).await.unwrap().into_body();
+        let run = RunRef {
+            session: SessionRef {
+                session_id: "session".into(),
+                instance_id: "opening".into(),
+            },
+            run_id: "run".into(),
+        };
+        let text = "Short first line.\n\nActual implementation details.";
+        chats.end_watch(
+            &chat,
+            &run,
+            Some(Ended {
+                outcome: Outcome::Completed,
+                text: "re:agent finished: Short first line.".into(),
+                reply: Some(text.into()),
+            }),
+        );
+        let next_event = async |body: &mut Body| {
+            let frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap();
+            serde_json::from_str::<Value>(
+                std::str::from_utf8(&frame)
+                    .unwrap()
+                    .trim()
+                    .strip_prefix("data: ")
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let event = next_event(&mut sse).await;
+        assert_eq!(event["type"], "admitted");
+        let notice = &event["messages"][0];
+        assert_eq!(notice["has_coding_reply"], true);
+        assert_eq!(notice["text"], "re:agent finished: Short first line.");
+        assert_eq!(next_event(&mut sse).await, json!({"type": "coding_status"}));
+        let id = notice["id"].as_str().unwrap();
+        let expected = json!({"chats": {(&chat): {"active": false, "reply_ids": [id]}}});
+        assert_eq!(call(&app, "GET", status_uri, Value::Null).await.1, expected);
+        let (_, rows) = call(&app, "GET", &format!("/api/chats/{chat}"), Value::Null).await;
+        assert_eq!(&rows["messages"][0], notice);
+        for (owner, notice_id, status) in [
+            (&chat, id, StatusCode::OK),
+            (&other, id, StatusCode::NOT_FOUND),
+            (&chat, "missing", StatusCode::NOT_FOUND),
+            (&chat, id, StatusCode::OK),
+        ] {
+            let uri = format!("/api/chats/{owner}/coding-replies/{notice_id}");
+            let (actual, reply) = call(&app, "GET", &uri, Value::Null).await;
+            assert_eq!(actual, status);
+            if status == StatusCode::OK {
+                assert_eq!(reply, json!({"text": text}));
+            }
+        }
+        assert_eq!(call(&app, "GET", status_uri, Value::Null).await.1, expected);
+        chats.archive(&chat).unwrap();
+        assert_eq!(
+            call(&app, "GET", status_uri, Value::Null).await.1,
+            json!({"chats": {}})
+        );
+    }
+
+    #[tokio::test]
     async fn coding_notices_cross_only_the_next_user_admission_boundary() {
         use crate::coding::{Ended, Outcome};
         use reagent::session_api::{RunRef, SessionRef};
@@ -844,7 +942,7 @@ mod tests {
             .set_title(&a, "Existing chat")
             .unwrap();
         let notice = |chats: &Chats, chat: &str, run: &str, excerpt: &str| {
-            chats.notice(
+            chats.end_watch(
                 chat,
                 &RunRef {
                     session: SessionRef {
@@ -853,10 +951,11 @@ mod tests {
                     },
                     run_id: run.into(),
                 },
-                Ended {
+                Some(Ended {
                     outcome: Outcome::Completed,
                     text: format!("re:agent session fix-it finished: {excerpt}"),
-                },
+                    reply: None,
+                }),
             );
         };
         let events = Request::builder()
@@ -1461,6 +1560,7 @@ mod tests {
                 images: vec![],
                 activity: vec![],
                 attachments: vec![],
+                has_coding_reply: false,
             };
             store.insert_message(&message).unwrap();
         }
@@ -2151,6 +2251,7 @@ mod tests {
             images: vec![],
             activity: vec![],
             attachments: vec![],
+            has_coding_reply: false,
         };
         store.insert_message(&reply).unwrap();
         reply.status = "complete".into();
