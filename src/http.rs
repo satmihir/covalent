@@ -683,7 +683,8 @@ mod tests {
     /// request's input is appended as one line to `requests.log` next to the release file.
     /// A chat message containing "draw" is answered with a generate_image call, then with
     /// "Here is your boat." once the tool's result comes back; the same port plays the
-    /// Images API, answering with a one-pixel PNG.
+    /// Images API, answering with a one-pixel PNG. For the color swatch test it calls
+    /// view_image and logs the full Responses requests so the test can inspect the pixels.
     fn stream_provider(release: std::path::PathBuf) -> String {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -755,6 +756,23 @@ mod tests {
                         return;
                     }
                     let input = body["input"].to_string();
+                    if input.contains("Inspect the color swatch.") {
+                        let mut log = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(release.with_file_name("view-image.log"))
+                            .unwrap();
+                        writeln!(log, "{body}").unwrap();
+                        if input.contains("function_call_output") {
+                            send(done("I see two colors.", false));
+                        } else {
+                            let call = json!({"type":"function_call","id":"fc_view","call_id":"call_view","name":"view_image","arguments":"{\"path\":\"color-swatch.png\"}","status":"completed"});
+                            send(
+                                json!({"type":"response.completed","response":{"id":"fixture","status":"completed","model":body["model"],"output":[call],"usage":{"input_tokens":5,"output_tokens":2}}}),
+                            );
+                        }
+                        return;
+                    }
                     if input.contains("function_call_output") {
                         let text = if input.contains("write_file") {
                             "Saved your list."
@@ -2419,6 +2437,136 @@ mod tests {
             let (status, _) = call(&app, "POST", &format!("/api/chats/{id}/messages"), send).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{attachments}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_unlisted_openai_model_receives_the_pixels_of_an_uploaded_attachment() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        const MODEL: &str = "covalent-test-unlisted-openai";
+        const TEST_KEY: &str = "covalent-test-key";
+        // A 2×1 RGBA PNG with blue [31, 120, 200, 255] and red [219, 65, 40, 255] pixels.
+        const SWATCH: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAEUlEQVR4nGOQrzjx/7ajxn8AE3IEotRJOE8AAAAASUVORK5CYII=";
+        // re:agent re-encodes previews. This is the normalized PNG of the same two pixels.
+        const SWATCH_PREVIEW: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAFElEQVR4AQEJAPb/AB94yP/bQSj/E3IEojQ4cK4AAAAASUVORK5CYII=";
+
+        let fixture = tempfile::tempdir().unwrap();
+        let release = fixture.path().join("unused");
+        let env = [
+            ("OPENAI_API_KEY", TEST_KEY.into()),
+            ("REAGENT_OPENAI_AUTH", "key".into()),
+            ("API_PROXY_URL", String::new()),
+            ("API_PROXY_PROVIDER", String::new()),
+            ("NO_PROXY", "127.0.0.1".into()),
+            ("REAGENT_OPENAI_BASE_URL", stream_provider(release.clone())),
+            ("COVALENT_TEST_RELEASE", release.display().to_string()),
+        ];
+        if !isolated(
+            "http::tests::an_unlisted_openai_model_receives_the_pixels_of_an_uploaded_attachment",
+            &env,
+        ) {
+            return;
+        }
+
+        // Fail before opening any session if the child did not get the loopback fixture.
+        let endpoint = std::env::var("REAGENT_OPENAI_BASE_URL").unwrap_or_default();
+        assert!(
+            endpoint
+                .strip_prefix("http://127.0.0.1:")
+                .and_then(|rest| rest.strip_suffix("/v1"))
+                .and_then(|port| port.parse::<u16>().ok())
+                .is_some_and(|port| port != 0)
+                && std::env::var("OPENAI_API_KEY").as_deref() == Ok(TEST_KEY)
+                && std::env::var("REAGENT_OPENAI_AUTH").as_deref() == Ok("key")
+                && std::env::var("API_PROXY_URL").as_deref() == Ok("")
+                && std::env::var("NO_PROXY").as_deref() == Ok("127.0.0.1"),
+            "OpenAI fixture must use loopback and the test key"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let launch = Launch {
+            model: Some(MODEL.into()),
+            title_model: Some("gpt-6.1-sol".into()),
+            ..launch(dir.path())
+        };
+        let chats = Chats::new(
+            Store::open(&dir.path().join("covalent.db")).unwrap(),
+            launch,
+        );
+        let app = router(chats, None, &dir.path().join("web"), &[]);
+        let (status, models) = call(&app, "GET", "/api/models", Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{models}");
+        assert!(!models["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|model| model["id"] == MODEL));
+
+        // The configured default can be recorded without making it a picker choice.
+        let (status, created) = call(&app, "POST", "/api/chats", Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        assert_eq!(created["chat"]["model"], MODEL);
+        let id = created["chat"]["id"].as_str().unwrap();
+        let png = STANDARD.decode(SWATCH).unwrap();
+        let (status, saved) = put(
+            &app,
+            &format!("/api/chats/{id}/files/color-swatch.png"),
+            png,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        let send = json!({"request_id": "r1", "text": "Inspect the color swatch.", "attachments": [saved["path"]]});
+        let (status, sent) = call(&app, "POST", &format!("/api/chats/{id}/messages"), send).await;
+        assert_eq!(status, StatusCode::OK, "{sent}");
+        let body = settled(&app, id).await;
+        assert_eq!(body["messages"][1]["text"], "I see two colors.", "{body}");
+
+        let release = PathBuf::from(std::env::var("COVALENT_TEST_RELEASE").unwrap());
+        let log = std::fs::read_to_string(release.with_file_name("view-image.log")).unwrap();
+        let requests: Vec<Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let [first, next] = requests.as_slice() else {
+            panic!("expected the turn and the tool follow-up: {log}");
+        };
+        assert_eq!(first["model"], MODEL);
+        assert_eq!(next["model"], MODEL);
+        assert!(
+            first["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["name"] == "view_image"),
+            "{first}"
+        );
+        assert!(
+            first["input"]
+                .to_string()
+                .contains("color-swatch.png (image, "),
+            "{first}"
+        );
+        let output = next["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "function_call_output" && item["call_id"] == "call_view")
+            .expect("view_image result in the next inference request");
+        let image = output["output"]
+            .as_array()
+            .unwrap_or_else(|| panic!("expected a multimodal tool result: {output}"))
+            .iter()
+            .find(|part| part["type"] == "input_image")
+            .unwrap_or_else(|| panic!("missing image pixels: {output}"));
+        let encoded = image["image_url"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("data:image/png;base64,")
+            .unwrap();
+        assert_eq!(
+            STANDARD.decode(encoded).unwrap(),
+            STANDARD.decode(SWATCH_PREVIEW).unwrap(),
+            "view_image preview: {encoded}"
+        );
     }
 
     #[tokio::test]
