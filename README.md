@@ -241,6 +241,14 @@ that fit the turn's context are offered; they stop being pending once that reply
 finishes normally, whether or not it mentions them. Recorded notices survive
 a restart, but Covalent forgets which unobserved turns it was watching.
 
+In the web sidebar, a pulsing ring means the chat has a coding turn in progress.
+A solid dot means there is a finished coding reply you haven't viewed. If both
+apply, the ring takes precedence. Open **View coding reply** on the turn's notice
+to see the reply; just opening the chat or seeing the notice doesn't mark it read.
+The browser remembers which replies you've viewed across reloads, independently
+of the notices offered to the chat's model. Read state is specific to the browser;
+older notices that only stored a summary don't get a dot.
+
 Coding sessions use the same credentials as chats: OpenAI models the ChatGPT
 plan first and `OPENAI_API_KEY` second, Claude models `ANTHROPIC_API_KEY`.
 They can open pull requests when asked and never merge. They are not

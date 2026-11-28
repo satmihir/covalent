@@ -144,6 +144,8 @@ pub enum Event {
     Title { chat_id: String, title: String },
     /// Archived removes a chat from every open sidebar.
     Archived { chat_id: String },
+    /// CodingStatus tells clients to reload the sidebar's coding status snapshot.
+    CodingStatus,
     /// Preview carries reply text the model wrote since the previous preview of that message.
     Preview {
         chat_id: String,
@@ -195,6 +197,13 @@ pub struct Preview {
     pub searching: bool,
     pub generating: bool,
     pub activity: Vec<Action>,
+}
+
+/// CodingStatus reports active watches and available reply IDs, not which replies were read.
+#[derive(Default, Serialize)]
+pub struct CodingStatus {
+    pub active: bool,
+    pub reply_ids: Vec<String>,
 }
 
 /// Reply is an assistant message's text as speech follows it.
@@ -256,6 +265,9 @@ enum SendKey {
 /// Chats owns the store and one live Session handle per chat in use.
 pub struct Chats {
     store: Mutex<Store>,
+    /// watching records the exact coding runs admitted by each chat. Lock before the store when
+    /// both are needed, so a snapshot can't see a run disappear before its reply is recorded.
+    watching: Mutex<HashMap<String, Vec<RunRef>>>,
     live: Mutex<HashMap<String, SessionApi>>,
     /// sends serializes admission per chat and protects the globally unique request IDs.
     sends: Mutex<HashMap<SendKey, Arc<Mutex<()>>>>,
@@ -286,6 +298,7 @@ impl Chats {
         Arc::new_cyclic(|me| Self {
             me: me.clone(),
             store: Mutex::new(store),
+            watching: Mutex::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
             sends: Mutex::new(HashMap::new()),
             #[cfg(test)]
@@ -315,6 +328,34 @@ impl Chats {
             .chat(chat_id)?
             .ok_or_else(|| Failure::new(404, "not_found", "no such chat"))?;
         Ok((chat, store.messages(chat_id)?))
+    }
+
+    /// Coding_status snapshots only nonarchived chats with active watches or saved coding replies.
+    pub fn coding_status(&self) -> Result<HashMap<String, CodingStatus>, Failure> {
+        let watching = self.watching.lock().unwrap();
+        let store = self.store.lock().unwrap();
+        let mut chats: HashMap<String, CodingStatus> = HashMap::new();
+        for (chat_id, notice_id) in store.coding_reply_ids()? {
+            chats.entry(chat_id).or_default().reply_ids.push(notice_id);
+        }
+        for chat_id in watching.keys() {
+            if store
+                .chat(chat_id)?
+                .is_some_and(|c| c.archived_at_ms.is_none())
+            {
+                chats.entry(chat_id.clone()).or_default().active = true;
+            }
+        }
+        Ok(chats)
+    }
+
+    /// Coding_reply returns the stored public text without changing any read or delivery state.
+    pub fn coding_reply(&self, chat_id: &str, notice_id: &str) -> Result<String, Failure> {
+        self.store
+            .lock()
+            .unwrap()
+            .coding_reply(chat_id, notice_id)?
+            .ok_or_else(|| Failure::new(404, "not_found", "no such coding reply"))
     }
 
     /// Previews returns the text so far of a chat's pending replies, keyed by message ID.
@@ -484,6 +525,7 @@ impl Chats {
         let _ = self.events.send(Event::Archived {
             chat_id: chat_id.into(),
         });
+        let _ = self.events.send(Event::CodingStatus);
         Ok(())
     }
 
@@ -601,6 +643,7 @@ impl Chats {
             images: vec![],
             activity: vec![],
             attachments: attached.into_iter().map(|(a, _)| a).collect(),
+            has_coding_reply: false,
         };
         let reply = Message {
             id: run.run_id.clone(),
@@ -771,16 +814,55 @@ impl Chats {
     /// Watch says when this exact coding turn ends in the chat whose tool call issued it.
     /// A Run the user stopped needs no notice. A restart forgets what Covalent was watching.
     fn watch(self: &Arc<Self>, chat_id: &str, begun: Begun) {
+        if !self.start_watch(chat_id, &begun.run) {
+            return;
+        }
         let (chats, chat_id) = (self.clone(), chat_id.to_owned());
         std::thread::spawn(move || {
-            if let Some(ended) = crate::coding::ended(&begun) {
-                chats.notice(&chat_id, &begun.run, ended);
-            }
+            let ended = crate::coding::ended(&begun);
+            chats.end_watch(&chat_id, &begun.run, ended);
         });
     }
 
-    /// Notice records an observation and shows its row as a notice, not a reply.
-    pub(crate) fn notice(&self, chat_id: &str, run: &RunRef, ended: Ended) {
+    fn start_watch(&self, chat_id: &str, run: &RunRef) -> bool {
+        let mut watching = self.watching.lock().unwrap();
+        let runs = watching.entry(chat_id.into()).or_default();
+        if runs.contains(run) {
+            return false;
+        }
+        runs.push(run.clone());
+        let _ = self.events.send(Event::CodingStatus);
+        true
+    }
+
+    pub(crate) fn end_watch(&self, chat_id: &str, run: &RunRef, ended: Option<Ended>) {
+        let mut watching = self.watching.lock().unwrap();
+        let notice = ended.and_then(|ended| self.record_notice(chat_id, run, ended));
+        let removed = if let Some(runs) = watching.get_mut(chat_id) {
+            let before = runs.len();
+            runs.retain(|r| r != run);
+            let removed = before != runs.len();
+            if runs.is_empty() {
+                watching.remove(chat_id);
+            }
+            removed
+        } else {
+            false
+        };
+        let has_reply = notice.as_ref().is_some_and(|m| m.has_coding_reply);
+        if let Some(message) = notice {
+            let _ = self.events.send(Event::Admitted {
+                chat_id: chat_id.into(),
+                messages: vec![message],
+            });
+        }
+        if removed || has_reply {
+            let _ = self.events.send(Event::CodingStatus);
+        }
+    }
+
+    /// Record_notice saves an observation whose row is still a notice, not a reply.
+    fn record_notice(&self, chat_id: &str, run: &RunRef, ended: Ended) -> Option<Message> {
         let message = Message {
             id: reagent::types::new_id(),
             chat_id: chat_id.into(),
@@ -793,24 +875,20 @@ impl Chats {
             images: vec![],
             activity: vec![],
             attachments: vec![],
+            has_coding_reply: false,
         };
-        match self
-            .store
-            .lock()
-            .unwrap()
-            .insert_notice(&message, run, ended.outcome)
-        {
-            Ok(true) => {}
-            Ok(false) => return,
+        match self.store.lock().unwrap().insert_notice(
+            message,
+            run,
+            ended.outcome,
+            ended.reply.as_deref(),
+        ) {
+            Ok(message) => message,
             Err(error) => {
                 eprintln!("covalent: record a notice in {chat_id}: {error}");
-                return;
+                None
             }
         }
-        let _ = self.events.send(Event::Admitted {
-            chat_id: chat_id.into(),
-            messages: vec![message],
-        });
     }
 
     fn await_reply(

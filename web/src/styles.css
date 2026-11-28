@@ -161,6 +161,33 @@ button {
   text-overflow: ellipsis;
 }
 
+.coding-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  margin-inline-end: 10px;
+  border-radius: 50%;
+  color: var(--accent);
+}
+
+.coding-dot.active {
+  border: 1px solid currentColor;
+}
+
+.coding-dot.unread {
+  background: currentColor;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .coding-dot.active {
+    animation: coding-pulse 1.8s ease-in-out infinite;
+  }
+}
+
+@keyframes coding-pulse {
+  50% { opacity: 0.45; transform: scale(1.18); }
+}
+
 .row-action {
   display: none;
   align-items: center;
@@ -287,6 +314,45 @@ button {
   text-align: center;
   font-size: 0.85em;
   color: var(--muted);
+}
+
+.coding-reply-link {
+  margin-inline-start: 0.35em;
+  padding: 0 3px;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+
+.coding-reply {
+  width: min(var(--column), calc(100% - 32px));
+  max-height: min(80dvh, 100% - 32px);
+  padding: 16px 24px 24px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text);
+  text-align: start;
+  font: 15px/1.5 var(--font);
+  box-shadow: var(--shadow);
+}
+
+.coding-reply::backdrop {
+  background: rgba(0, 0, 0, 0.35);
+}
+
+.coding-reply header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+
+.coding-reply h2 {
+  margin: 0;
+  font-size: 16px;
 }
 
 .row.user {

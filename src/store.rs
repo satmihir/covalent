@@ -54,6 +54,9 @@ pub struct Message {
     pub activity: Vec<Action>,
     /// attachments lists the files the user sent with a message.
     pub attachments: Vec<Attachment>,
+    /// A coding notice has a separately stored full reply, available on demand.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub has_coding_reply: bool,
 }
 
 /// NoticeContext is either a pending completion or recent informational context.
@@ -97,6 +100,10 @@ impl Store {
                 outcome TEXT NOT NULL,
                 reply_id TEXT REFERENCES messages(id),
                 UNIQUE (session_id, instance_id, run_id, outcome)
+            );
+            CREATE TABLE IF NOT EXISTS coding_replies (
+                notice_id TEXT PRIMARY KEY NOT NULL REFERENCES coding_notices(notice_id),
+                text TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS personalization (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -234,17 +241,41 @@ impl Store {
 
     /// Messages lists a chat's messages in the order they were added.
     pub fn messages(&self, chat_id: &str) -> rusqlite::Result<Vec<Message>> {
-        let mut statement = self
-            .conn
-            .prepare("SELECT * FROM messages WHERE chat_id = ?1 ORDER BY rowid")?;
+        let mut statement = self.conn.prepare(
+            "SELECT m.*, r.notice_id IS NOT NULL AS has_coding_reply
+             FROM messages m LEFT JOIN coding_replies r ON r.notice_id = m.id
+             WHERE m.chat_id = ?1 ORDER BY m.rowid",
+        )?;
         let rows = statement.query_map([chat_id], message)?;
         rows.collect()
     }
 
     /// Message returns one message by ID.
     pub fn message(&self, id: &str) -> rusqlite::Result<Option<Message>> {
+        find_message(&self.conn, id)
+    }
+
+    /// Coding_reply_ids lists available replies by issuing chat, independently of notice delivery.
+    pub fn coding_reply_ids(&self) -> rusqlite::Result<Vec<(String, String)>> {
+        let mut statement = self.conn.prepare(
+            "SELECT m.chat_id, r.notice_id FROM coding_replies r
+             JOIN messages m ON m.id = r.notice_id
+             JOIN chats c ON c.id = m.chat_id
+             WHERE c.archived_at_ms IS NULL ORDER BY m.rowid",
+        )?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect()
+    }
+
+    /// Coding_reply returns a full reply for a notice belonging to the requested chat.
+    pub fn coding_reply(&self, chat_id: &str, notice_id: &str) -> rusqlite::Result<Option<String>> {
         self.conn
-            .query_row("SELECT * FROM messages WHERE id = ?1", [id], message)
+            .query_row(
+                "SELECT r.text FROM coding_replies r JOIN messages m ON m.id = r.notice_id
+                 WHERE r.notice_id = ?1 AND m.chat_id = ?2",
+                params![notice_id, chat_id],
+                |row| row.get(0),
+            )
             .optional()
     }
 
@@ -291,21 +322,23 @@ impl Store {
         rows.collect()
     }
 
-    /// Insert_notice atomically records the displayed row and its source. An unknown observation
-    /// isn't terminal and must not suppress a later confirmed result of the same Run.
+    /// Insert_notice atomically records the row, its source, and the full reply if available.
+    /// An unknown observation must not suppress a later confirmed result of the same Run.
     pub fn insert_notice(
         &mut self,
-        notice: &Message,
+        mut notice: Message,
         run: &RunRef,
         outcome: Outcome,
-    ) -> rusqlite::Result<bool> {
+        reply: Option<&str>,
+    ) -> rusqlite::Result<Option<Message>> {
+        let reply = reply.filter(|text| outcome == Outcome::Completed && !text.trim().is_empty());
         let outcome = match outcome {
             Outcome::Completed => "completed",
             Outcome::Failed => "failed",
             Outcome::Unknown => "unknown",
         };
         let tx = self.conn.transaction()?;
-        insert_message(&tx, notice)?;
+        insert_message(&tx, &notice)?;
         let added = tx.execute(
             "INSERT INTO coding_notices (notice_id, session_id, instance_id, run_id, outcome)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -320,10 +353,17 @@ impl Store {
         )?;
         if added == 0 {
             tx.rollback()?;
-            return Ok(false);
+            return Ok(None);
+        }
+        if let Some(text) = reply {
+            tx.execute(
+                "INSERT INTO coding_replies (notice_id, text) VALUES (?1, ?2)",
+                params![notice.id, text],
+            )?;
         }
         tx.commit()?;
-        Ok(true)
+        notice.has_coding_reply = reply.is_some();
+        Ok(Some(notice))
     }
 
     /// Insert_turn writes the pair contiguously and associates exactly the notices in its note.
@@ -375,7 +415,7 @@ impl Store {
                 [id],
             )?;
         }
-        let reply = tx.query_row("SELECT * FROM messages WHERE id = ?1", [id], message)?;
+        let reply = find_message(&tx, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         tx.commit()?;
         Ok(reply)
     }
@@ -418,6 +458,16 @@ fn chat(row: &Row) -> rusqlite::Result<Chat> {
     })
 }
 
+fn find_message(conn: &Connection, id: &str) -> rusqlite::Result<Option<Message>> {
+    conn.query_row(
+        "SELECT m.*, r.notice_id IS NOT NULL AS has_coding_reply
+         FROM messages m LEFT JOIN coding_replies r ON r.notice_id = m.id WHERE m.id = ?1",
+        [id],
+        message,
+    )
+    .optional()
+}
+
 fn message(row: &Row) -> rusqlite::Result<Message> {
     Ok(Message {
         id: row.get("id")?,
@@ -431,6 +481,7 @@ fn message(row: &Row) -> rusqlite::Result<Message> {
         images: column(row, "images")?,
         activity: column(row, "activity")?,
         attachments: column(row, "attachments")?,
+        has_coding_reply: row.get("has_coding_reply")?,
     })
 }
 
@@ -464,6 +515,7 @@ mod tests {
             images: vec![],
             activity: vec![],
             attachments: vec![],
+            has_coding_reply: false,
         }
     }
 
@@ -514,7 +566,16 @@ mod tests {
         let record = |store: &mut Store, id: &str, run: &RunRef, outcome| {
             let mut notice = reply(id, "complete");
             notice.role = "notice".into();
-            store.insert_notice(&notice, run, outcome).unwrap()
+            let body = match id {
+                "offered" => Some("A complete coding reply.\n\nWith details beyond the notice."),
+                "unknown" | "failed" => Some("Not a successful reply"),
+                "omitted" => Some(" \n\t"),
+                _ => None,
+            };
+            store
+                .insert_notice(notice, run, outcome, body)
+                .unwrap()
+                .is_some()
         };
         assert!(record(&mut store, "unknown", &run, Outcome::Unknown));
         assert!(record(&mut store, "offered", &run, Outcome::Completed));
@@ -522,6 +583,7 @@ mod tests {
         assert!(store.message("duplicate").unwrap().is_none());
         run.run_id = "other-run".into();
         assert!(record(&mut store, "omitted", &run, Outcome::Completed));
+        assert!(record(&mut store, "failed", &run, Outcome::Failed));
         let pending = |store: &Store| {
             store
                 .notice_context("c")
@@ -538,10 +600,28 @@ mod tests {
                 ("legacy".into(), false),
                 ("unknown".into(), false),
                 offered.clone(),
-                omitted.clone()
+                omitted.clone(),
+                ("failed".into(), false)
             ]
         );
 
+        let available = |store: &Store| {
+            assert_eq!(
+                store.coding_reply_ids().unwrap(),
+                [("c".into(), "offered".into())]
+            );
+            assert_eq!(
+                store.coding_reply("c", "offered").unwrap().as_deref(),
+                Some("A complete coding reply.\n\nWith details beyond the notice.")
+            );
+            assert_eq!(store.coding_reply("elsewhere", "offered").unwrap(), None);
+            assert!(store.message("offered").unwrap().unwrap().has_coding_reply);
+            for id in ["legacy", "unknown", "omitted", "failed"] {
+                assert_eq!(store.coding_reply("c", id).unwrap(), None);
+                assert!(!store.message(id).unwrap().unwrap().has_coding_reply);
+            }
+        };
+        available(&store);
         let insert = |store: &mut Store, suffix: &str| {
             let mut user = reply(&format!("user-{suffix}"), "complete");
             user.role = "user".into();
@@ -574,7 +654,7 @@ mod tests {
         drop(store);
         let store = Store::open(&path).unwrap();
         assert_eq!(pending(&store), [omitted]);
-        assert!(store.message("offered").unwrap().is_some());
+        available(&store);
     }
 
     #[test]
