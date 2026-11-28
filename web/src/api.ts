@@ -64,7 +64,8 @@ export type Listing = { files: FolderFile[]; more: boolean };
 export type Message = {
   id: string;
   chat_id: string;
-  role: "user" | "assistant";
+  /** role is notice for a line about a re:agent session, which is not a reply. */
+  role: "user" | "assistant" | "notice";
   text: string;
   status: MessageStatus;
   reason: string | null;

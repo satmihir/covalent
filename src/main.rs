@@ -1,18 +1,31 @@
 mod activity;
 mod chats;
+mod coding;
 mod files;
 mod http;
 mod personalization;
+mod repos;
 mod speakable;
 mod speech;
 mod store;
 mod title;
+mod tools;
 
 use std::path::PathBuf;
 
-#[tokio::main]
-async fn main() {
-    if let Err(error) = serve().await {
+fn main() {
+    // `covalent reagent ARGS` is re:agent's own command line, so a coding Session runs in a
+    // process of its own from this same binary and outlives a restart of the server.
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "reagent") {
+        reagent::terminal::install_panic_hook();
+        std::process::exit(reagent::cli::main_os(args[1..].to_vec()));
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("start the async runtime");
+    if let Err(error) = runtime.block_on(serve()) {
         eprintln!("covalent: {error}");
         std::process::exit(1);
     }

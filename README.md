@@ -184,8 +184,8 @@ with its tools: it reads and edits text files, looks at pictures, and edits a
 picture by making a new one from it, keeping the original. It cannot read PDF
 or Office files; those can still be stored and downloaded.
 
-A chat cannot run programs or commands, and its file tools stay inside its own
-folder. One reply can make at most 40 tool calls in 30 model requests. Web
+A chat cannot run programs or commands itself (coding sessions can; see below),
+and its file tools stay inside its own folder. One reply can make at most 40 tool calls in 30 model requests. Web
 search stays on, so a chat that has read a file could put its text into a
 search query. Folders are never deleted, including when a chat is archived.
 Chats created before folders existed keep working as they did, without files.
@@ -207,6 +207,41 @@ Images are saved as PNG files in the chat's folder and are never deleted. Each
 one costs about four cents on the API key, apart from any ChatGPT plan. The
 image prompt goes to OpenAI, also in chats whose model is Claude. Pictures made
 before chats had folders stay in `images/` in the data folder.
+
+## Coding sessions
+
+New chats can start and control coding work on this machine, typed or spoken:
+"start a session in re-agent on Sol 6.2 high to fix the flaky auth test and
+open a pull request", "what are my sessions doing?", "ask it why it changed the
+retry count", "stop it". The chat only controls. The work is done by a
+**re:agent session**: an ordinary re:agent Session in its own git worktree, on
+a branch named after the session, running as `covalent reagent serve` in a
+process of its own, so it keeps going after the reply and through a restart of
+Covalent.
+
+The chat's model has nine tools: `repo_find` and `repo_clone` (through `gh`),
+`session_start`, `session_list`, `session_status`, `session_read`,
+`session_send`, `session_ask` and `session_stop`. Before starting a session
+it repeats back the repository, name, model, effort and task, and asks for a
+model and effort when you did not say them; there is no default. Clones live in
+`repos/<owner>/<name>/` and worktrees in `worktrees/<owner>/<repo>/<name>/` in
+Covalent's data folder, and each session process logs to `coding-logs/`.
+Nothing outside those folders is cloned into or branched from. Sessions started
+in a terminal appear in the list too, and can be read but not sent to while the
+terminal has them open.
+
+A session's process listens on a Unix socket in its re:agent session folder
+and exits after ten minutes with nothing to do; the next message or question
+starts it again. When a task that a chat started ends, that chat shows a short
+notice, and its model hears of it with your next message. A restart of
+Covalent forgets which tasks it was watching, though the sessions carry on.
+
+Coding sessions use the same credentials as chats: OpenAI models the ChatGPT
+plan first and `OPENAI_API_KEY` second, Claude models `ANTHROPIC_API_KEY`.
+They can open pull requests when asked and never merge. They are not
+isolated: a session runs commands as you, with your git and `gh` credentials,
+and every device on your tailnet can start one. Their spend is not capped
+beyond the model and effort you choose; `session_status` reports tokens used.
 
 ## Models and archiving
 

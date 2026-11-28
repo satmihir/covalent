@@ -44,6 +44,9 @@ const SPOKEN: &str = "The user said this message aloud in voice mode, so it may 
 /// MAX_ATTACHMENTS bounds the files one message can bring, and so the note that lists them.
 const MAX_ATTACHMENTS: usize = 10;
 
+/// HEARD bounds the notices one message's note repeats to the model; a note holds 4 KiB.
+const HEARD: usize = 3000;
+
 /// Launch holds the settings every chat Session opens with.
 #[derive(Clone, Debug)]
 pub struct Launch {
@@ -88,11 +91,11 @@ impl Launch {
             Some((model, effort)) => (Some(model.to_owned()), effort.map(str::to_owned)),
             None => (self.model.clone(), self.effort.clone()),
         };
-        let instructions = if self.images {
-            format!("{}{IMAGES}", PROMPT.trim_end())
-        } else {
-            PROMPT.to_owned()
-        };
+        let mut instructions = PROMPT.trim_end().to_owned();
+        if self.images {
+            instructions.push_str(IMAGES);
+        }
+        instructions.push_str(crate::tools::CODING);
         SessionOptions {
             workspace,
             model,
@@ -106,6 +109,7 @@ impl Launch {
             max_steps: MAX_STEPS,
             max_tool_calls: MAX_TOOL_CALLS,
             origin: Some("covalent".into()),
+            host_tools: crate::tools::declarations(&crate::tools::models()),
             ..SessionOptions::default()
         }
     }
@@ -237,17 +241,23 @@ pub struct Chats {
     previews: Mutex<HashMap<String, (String, Preview)>>,
     events: broadcast::Sender<Event>,
     launch: Launch,
+    /// coding answers the coding tools' calls from every chat.
+    coding: crate::coding::Coding,
+    /// me lets a tool call, answered on a Session's thread, reach these chats again.
+    me: std::sync::Weak<Chats>,
 }
 
 impl Chats {
     /// New serves chats from an open store; Sessions are opened or resumed on first use.
     pub fn new(store: Store, launch: Launch) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|me| Self {
+            me: me.clone(),
             store: Mutex::new(store),
             live: Mutex::new(HashMap::new()),
             previews: Mutex::new(HashMap::new()),
             // Previews arrive many times a second; a reader that still falls behind reloads.
             events: broadcast::channel(1024).0,
+            coding: crate::coding::Coding::new(launch.data.clone()),
             launch,
         })
     }
@@ -372,6 +382,7 @@ impl Chats {
             };
         let snapshot = api.get_snapshot()?;
         let id = snapshot.session.session_id;
+        self.attach(&id, &api);
         let chat = self.store.lock().unwrap().create_chat(
             &id,
             &snapshot.model,
@@ -479,7 +490,15 @@ impl Chats {
             Some(told) => format!("{told}\n\n{MESSAGE}\n{text}"),
             None => text.to_owned(),
         };
-        let note = note(spoken, &attached);
+        // Notices shown since the user last spoke reach the model with this message.
+        let heard: Vec<&str> = messages
+            .iter()
+            .rev()
+            .take_while(|m| m.role != "user")
+            .filter(|m| m.role == "notice")
+            .map(|m| m.text.as_str())
+            .collect();
+        let note = note(spoken, &attached, &heard);
         let start = start(&api.get_snapshot()?);
         let submit = |api: &SessionApi| match &note {
             Some(note) => {
@@ -650,8 +669,58 @@ impl Chats {
             return Ok(api.clone());
         }
         let api = session_api::resume_session(chat_id)?;
+        self.attach(chat_id, &api);
         live.insert(chat_id.into(), api.clone());
         Ok(api)
+    }
+
+    /// Attach makes Covalent answer this chat's coding tool calls.
+    fn attach(&self, chat_id: &str, api: &SessionApi) {
+        let (coding, me, chat_id) = (self.coding.clone(), self.me.clone(), chat_id.to_owned());
+        api.set_host_tools(move |call| {
+            let (outcome, begun) = crate::tools::answer(&coding, call);
+            if let (Some(begun), Some(chats)) = (begun, me.upgrade()) {
+                chats.watch(&chat_id, begun);
+            }
+            outcome
+        });
+    }
+
+    /// Watch waits in the background for a coding Session's Run to end, then says so in the
+    /// chat that started it. A Run the user stopped needs no notice. A restart of Covalent
+    /// forgets what it was watching.
+    fn watch(self: &Arc<Self>, chat_id: &str, begun: crate::coding::Begun) {
+        let (chats, chat_id) = (self.clone(), chat_id.to_owned());
+        std::thread::spawn(move || {
+            if let Some(text) = crate::coding::ended(&begun) {
+                chats.notice(&chat_id, &text);
+            }
+        });
+    }
+
+    /// Notice adds a line to a chat's thread that is not a reply, and shows it on every page.
+    fn notice(&self, chat_id: &str, text: &str) {
+        let message = Message {
+            id: reagent::types::new_id(),
+            chat_id: chat_id.into(),
+            role: "notice".into(),
+            text: text.into(),
+            status: "complete".into(),
+            reason: None,
+            created_at_ms: now_ms(),
+            sources: vec![],
+            images: vec![],
+            activity: vec![],
+            attachments: vec![],
+        };
+        if let Err(error) = self.store.lock().unwrap().insert_message(&message) {
+            eprintln!("covalent: record a notice in {chat_id}: {error}");
+            return;
+        }
+        let _ = self.events.send(Event::Admitted {
+            chat_id: chat_id.into(),
+            messages: vec![message],
+        });
     }
 
     fn await_reply(
@@ -877,10 +946,30 @@ impl Chats {
     }
 }
 
-/// Note is what the model is told beside a message: that it was spoken, and which files the
-/// user attached.
-fn note(spoken: bool, attached: &[(Attachment, &str)]) -> Option<String> {
+/// Note is what the model is told beside a message: that it was spoken, which files the user
+/// attached, and the notices about coding Sessions shown since the user's last message,
+/// newest first in `heard`.
+fn note(spoken: bool, attached: &[(Attachment, &str)], heard: &[&str]) -> Option<String> {
     let mut parts = Vec::new();
+    if !heard.is_empty() {
+        let mut lines = String::from(
+            "Since the user's previous message, Covalent showed them these notices about \
+             re:agent sessions:",
+        );
+        let mut kept = Vec::new();
+        let mut size = 0;
+        for notice in heard {
+            size += notice.len() + 3;
+            if size > HEARD {
+                break;
+            }
+            kept.push(*notice);
+        }
+        for notice in kept.iter().rev() {
+            lines.push_str(&format!("\n- {notice}"));
+        }
+        parts.push(lines);
+    }
     if spoken {
         parts.push(SPOKEN.to_owned());
     }
@@ -1014,4 +1103,30 @@ pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_note_repeats_recent_notices_oldest_first_and_fits_its_bound() {
+        assert_eq!(note(false, &[], &[]), None);
+        let note = note(
+            false,
+            &[],
+            &[
+                "re:agent session b finished: Done.",
+                "re:agent session a finished: Started.",
+            ],
+        )
+        .unwrap();
+        let first = note.find("session a").unwrap();
+        assert!(first < note.find("session b").unwrap(), "{note}");
+        let long = "x".repeat(1000);
+        let many: Vec<&str> = std::iter::repeat_n(long.as_str(), 10).collect();
+        let bounded = super::note(true, &[], &many).unwrap();
+        assert!(bounded.len() < 4096, "{}", bounded.len());
+        assert!(bounded.contains(SPOKEN));
+    }
 }

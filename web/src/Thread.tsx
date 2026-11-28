@@ -157,22 +157,34 @@ const VERBS: Record<string, [string, string, string]> = {
   list_files: ["Listing", "Listed", "list"],
   search_text: ["Searching for", "Searched for", "search for"],
   generate_image: ["Creating", "Created", "create"],
+  repo_find: ["Looking for repositories matching", "Looked for repositories matching", "look for repositories matching"],
+  repo_clone: ["Cloning", "Cloned", "clone"],
+  session_start: ["Starting session", "Started session", "start session"],
+  session_list: ["Checking sessions", "Checked sessions", "check sessions"],
+  session_status: ["Checking on", "Checked on", "check on"],
+  session_read: ["Reading the history of", "Read the history of", "read the history of"],
+  session_send: ["Sending to", "Sent to", "send to"],
+  session_ask: ["Asking", "Asked", "ask"],
+  session_stop: ["Stopping", "Stopped", "stop"],
 };
 
 /** Label says what one tool call did, in the words the thread shows. */
 function label(action: Action): string {
   const [working, done, base] = VERBS[action.tool] ?? [`Using ${action.tool}`, `Used ${action.tool}`, `use ${action.tool}`];
   const listing = action.tool === "list_files" && (!action.target || action.target === ".");
-  const target = listing ? "the folder" : action.tool === "search_text" ? `“${action.target ?? ""}”` : (action.target ?? "");
+  const quoted = action.tool === "search_text" || action.tool === "repo_find";
+  const target = listing ? "the folder" : quoted ? `“${action.target ?? ""}”` : (action.target ?? "");
+  // A call that names nothing, such as listing sessions, has no subject after its verb.
+  const subject = target ? ` ${target}` : "";
   switch (action.state) {
     case "working":
-      return `${working} ${target}…`;
+      return `${working}${subject}…`;
     case "failed":
-      return `Couldn't ${base} ${target}`;
+      return `Couldn't ${base}${subject}`;
     case "stopped":
-      return `${working} ${target} (stopped)`;
+      return `${working}${subject} (stopped)`;
     default:
-      return `${action.tool === "write_file" && action.operation === "create" ? "Created" : done} ${target}`;
+      return `${action.tool === "write_file" && action.operation === "create" ? "Created" : done}${subject}`;
   }
 }
 
@@ -312,7 +324,11 @@ export function Thread({ chatId, messages, previews, fileUrl, onOpenFile, onRetr
     >
       <div className="thread-inner">
         {messages.map((m) =>
-          m.role === "user" ? (
+          m.role === "notice" ? (
+            <div key={m.id} className="row notice">
+              {m.text}
+            </div>
+          ) : m.role === "user" ? (
             <div key={m.id} className="row user">
               {m.attachments.length > 0 && <Attached attachments={m.attachments} fileUrl={fileUrl} onOpenFile={onOpenFile} />}
               {m.text && <div className="bubble">{m.text}</div>}
