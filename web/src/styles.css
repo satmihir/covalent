@@ -282,6 +282,13 @@ button {
   margin: 0 0 28px;
 }
 
+/* A line about a re:agent session, between replies: quieter than either side of the chat. */
+.row.notice {
+  text-align: center;
+  font-size: 0.85em;
+  color: var(--muted);
+}
+
 .row.user {
   display: flex;
   flex-direction: column;

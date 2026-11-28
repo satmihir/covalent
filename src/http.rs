@@ -517,6 +517,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_new_chats_model_reaches_the_coding_tools() {
+        if !isolated(
+            "http::tests::a_new_chats_model_reaches_the_coding_tools",
+            &[],
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("script.json");
+        let responses = json!([
+            {"blocks":[{"kind":"tool_call","call":{"call_id":"c1","name":"session_list","arguments":"{}"}}]},
+            {"blocks":[{"kind":"text","text":"No sessions are running."}]},
+        ]);
+        std::fs::write(&script, responses.to_string()).unwrap();
+        let launch = Launch {
+            scripted: Some(script),
+            ..launch(dir.path())
+        };
+        let chats = Chats::new(
+            Store::open(&dir.path().join("covalent.db")).unwrap(),
+            launch,
+        );
+        let app = router(chats, None, &dir.path().join("web"), &[]);
+        let (_, created) = call(&app, "POST", "/api/chats", Value::Null).await;
+        let id = created["chat"]["id"].as_str().unwrap().to_owned();
+        let message = json!({"request_id": "r1", "text": "What are my sessions doing?"});
+        call(&app, "POST", &format!("/api/chats/{id}/messages"), message).await;
+        let body = settled(&app, &id).await;
+        let reply = &body["messages"][1];
+        assert_eq!(reply["text"], "No sessions are running.", "{reply}");
+        assert_eq!(reply["activity"][0]["tool"], "session_list");
+        assert_eq!(reply["activity"][0]["state"], "done", "{reply}");
+    }
+
+    #[tokio::test]
     async fn a_new_chat_records_the_reply_and_a_title() {
         if !isolated("http::tests::a_new_chat_records_the_reply_and_a_title", &[]) {
             return;

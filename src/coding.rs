@@ -1,0 +1,891 @@
+use crate::repos;
+use reagent::session_api::{
+    read_saved_entries, saved_sessions, BlockView, CommandInfo, ContentBytes, EntryContent,
+    EntryView, RunInfo, RunKind, RunRef, RunState, SavedSession, SessionSnapshot,
+};
+use reagent::session_socket::{call, Request};
+use serde_json::{json, Value};
+use std::ffi::OsString;
+use std::io::{BufRead, BufReader};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+
+/// LISTED bounds how many Sessions a list names, so it can be read aloud.
+const LISTED: usize = 15;
+
+/// REPLY bounds the reply text one status returns.
+const REPLY: usize = 2000;
+
+/// READ bounds the text one page of a Session's history returns.
+const READ: usize = 12_000;
+
+/// NOTE goes with every message to a coding Session, which nobody is watching.
+const NOTE: &str = "This message comes from Covalent, a chat the user may be speaking to from \
+    their phone; they are not watching this terminal. Work in this worktree on its own branch \
+    and commit your work there. Push and open a pull request only when the message asks for \
+    one, and never merge. When you finish, or need the user to decide something, end with a \
+    short plain summary that reads well aloud: what you did, what is left, and any question.";
+
+/// Coding starts and reaches coding Sessions: re:agent Sessions working in worktrees, each in
+/// a process of its own, run by `launcher` (this binary's `reagent` mode).
+#[derive(Clone, Debug)]
+pub struct Coding {
+    /// data is Covalent's data folder, holding `repos/`, `worktrees/` and `coding-logs/`.
+    pub data: PathBuf,
+    /// launcher is the program and leading arguments that run re:agent's command line.
+    pub launcher: Vec<OsString>,
+    /// idle_exit is how long a coding Session's process stays with nothing to do, such as `10m`.
+    pub idle_exit: String,
+}
+
+/// Begun is a Run that a tool started in a coding Session, for its chat to watch.
+#[derive(Clone, Debug)]
+pub struct Begun {
+    pub name: String,
+    pub session_id: String,
+    pub run: RunRef,
+}
+
+/// Listed is one coding Session as the tools name it.
+struct Listed {
+    saved: SavedSession,
+    /// name is the worktree's branch for Sessions Covalent started, else the folder's name.
+    name: String,
+    /// repo is `owner/name` for Sessions Covalent started, else empty.
+    repo: String,
+    state: &'static str,
+}
+
+impl Coding {
+    /// New runs coding Sessions with this same binary.
+    pub fn new(data: PathBuf) -> Self {
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("covalent"));
+        Self {
+            data,
+            launcher: vec![exe.into(), "reagent".into()],
+            idle_exit: "10m".into(),
+        }
+    }
+
+    /// List names the newest coding Sessions on this machine, working ones first, including
+    /// those started in a terminal; Covalent's own chats are left out.
+    pub fn list(&self) -> Result<Value, String> {
+        let mut sessions = self.sessions()?;
+        sessions.sort_by_key(|s| s.state != "working");
+        let rows: Vec<Value> = sessions
+            .iter()
+            .take(LISTED)
+            .map(|s| {
+                json!({
+                    "name": s.name,
+                    "repo": s.repo,
+                    "folder": s.saved.workspace,
+                    "state": s.state,
+                    "model": s.saved.model,
+                    "last_saved": ago(s.saved.modified_at_ms),
+                    "first_message": s.saved.first_message,
+                })
+            })
+            .collect();
+        Ok(json!({"sessions": rows, "more": sessions.len().saturating_sub(LISTED)}))
+    }
+
+    /// Status describes one coding Session: its state, its latest reply, its recent tool
+    /// calls, and what git says about its worktree.
+    pub fn status(&self, which: &str) -> Result<Value, String> {
+        let s = self.find(which)?;
+        let page = read_saved_entries(&s.saved.session_id, None, 100).map_err(|e| e.message)?;
+        let reply = page.entries.iter().rev().find_map(|e| assistant_text(e));
+        let calls: Vec<String> = page
+            .entries
+            .iter()
+            .flat_map(tool_calls)
+            .rev()
+            .take(5)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let usage = &s.saved.usage;
+        Ok(json!({
+            "name": s.name,
+            "repo": s.repo,
+            "folder": s.saved.workspace,
+            "state": s.state,
+            "failure": (s.state == "failed").then(|| format!("{}: {}", s.saved.blocked, s.saved.last_reason)),
+            "model": s.saved.model,
+            "effort": s.saved.reasoning_effort,
+            "last_saved": ago(s.saved.modified_at_ms),
+            "tokens": {"input": usage.input_tokens, "output": usage.output_tokens},
+            "last_reply": reply.map(|r| clip(&r, REPLY)),
+            "recent_tool_calls": calls,
+            "git": repos::facts(Path::new(&s.saved.workspace)),
+        }))
+    }
+
+    /// Read pages back through a Session's history, newest last, from `before` when given.
+    pub fn read(&self, which: &str, before: Option<u64>) -> Result<Value, String> {
+        let s = self.find(which)?;
+        let page = read_saved_entries(&s.saved.session_id, before, 30).map_err(|e| e.message)?;
+        let mut lines: Vec<String> = Vec::new();
+        let mut size = 0;
+        let mut first = page.start + page.entries.len() as u64;
+        for entry in page.entries.iter().rev() {
+            let line = describe(entry);
+            if line.is_empty() {
+                first = entry.index;
+                continue;
+            }
+            if size + line.len() > READ && !lines.is_empty() {
+                break;
+            }
+            size += line.len();
+            lines.push(line);
+            first = entry.index;
+        }
+        lines.reverse();
+        Ok(json!({
+            "name": s.name,
+            "history": lines,
+            "before": (first > 0).then_some(first),
+        }))
+    }
+
+    /// Start makes a worktree on a new branch `name` in `repo`, starts a Session there with
+    /// this model and effort, and gives it `task`.
+    pub fn start(
+        &self,
+        repo: &str,
+        name: &str,
+        task: &str,
+        model: &str,
+        effort: &str,
+    ) -> Result<(Value, Begun), String> {
+        session_name(name)?;
+        offered(model, effort)?;
+        if task.trim().is_empty() {
+            return Err("the task is empty".into());
+        }
+        let worktree = repos::add_worktree(&self.data, repo, name)?;
+        let mut args: Vec<OsString> = vec![
+            "serve".into(),
+            "--workspace".into(),
+            worktree.clone().into(),
+            "--model".into(),
+            model.into(),
+        ];
+        if !effort.is_empty() {
+            args.extend(["--reasoning-effort".into(), effort.into()]);
+        }
+        let started = self
+            .launch(&args, &format!("{}-{name}", repo.replace('/', "-")))
+            .and_then(|id| self.send_to(&id, task).map(|run| (id, run)));
+        let (id, run) = match started {
+            Ok(started) => started,
+            Err(e) => {
+                repos::remove_worktree(&self.data, repo, name);
+                return Err(e);
+            }
+        };
+        let begun = Begun {
+            name: name.into(),
+            session_id: id.clone(),
+            run,
+        };
+        let data = json!({"name": name, "repo": repo, "session_id": id, "model": model, "effort": effort, "branch": name, "state": "working"});
+        Ok((data, begun))
+    }
+
+    /// Send gives a coding Session a new message, starting its process if it has none. A
+    /// message sent while it works waits for the Run in progress.
+    pub fn send(&self, which: &str, message: &str) -> Result<(Value, Begun), String> {
+        let s = self.find(which)?;
+        self.serve(&s)?;
+        let run = self.send_to(&s.saved.session_id, message)?;
+        let begun = Begun {
+            name: s.name.clone(),
+            session_id: s.saved.session_id.clone(),
+            run,
+        };
+        Ok((json!({"name": s.name, "state": "working"}), begun))
+    }
+
+    /// Ask puts a question to a coding Session's model about its own work, without tools and
+    /// without interrupting it, and returns the answer.
+    pub fn ask(&self, which: &str, question: &str) -> Result<Value, String> {
+        let s = self.find(which)?;
+        self.serve(&s)?;
+        let id = &s.saved.session_id;
+        let request = Request::Ask {
+            request_id: reagent::types::new_id(),
+            question: question.into(),
+        };
+        let run = call::<CommandInfo>(id, &request)
+            .map_err(|e| e.message)?
+            .run
+            .ok_or("the question was admitted without a Run")?;
+        let info = call::<RunInfo>(id, &Request::WaitRun { run }).map_err(|e| e.message)?;
+        let result = info.result.ok_or("the question ended without an answer")?;
+        if result.status != "completed" {
+            return Err(format!(
+                "the question ended with {}: {}",
+                result.status, result.reason
+            ));
+        }
+        Ok(json!({"name": s.name, "answer": String::from_utf8_lossy(&result.reply)}))
+    }
+
+    /// Stop cancels the Run a coding Session is working on and waits until it has stopped.
+    pub fn stop(&self, which: &str) -> Result<Value, String> {
+        let s = self.find(which)?;
+        let id = &s.saved.session_id;
+        let Ok(snapshot) = call::<SessionSnapshot>(id, &Request::GetSnapshot) else {
+            return Ok(json!({"name": s.name, "state": s.state, "note": "it was not working"}));
+        };
+        let runs: Vec<_> = snapshot
+            .live_runs
+            .into_iter()
+            .filter(|r| r.kind == RunKind::Conversation && r.state != RunState::Terminal)
+            .map(|r| r.run)
+            .collect();
+        for run in &runs {
+            call::<RunInfo>(id, &Request::CancelRun { run: run.clone() }).map_err(|e| e.message)?;
+        }
+        let mut unknown = false;
+        for run in runs {
+            let info = call::<RunInfo>(id, &Request::WaitRun { run }).map_err(|e| e.message)?;
+            unknown |= info
+                .result
+                .is_some_and(|r| r.reason.contains("effects are unknown"));
+        }
+        Ok(json!({"name": s.name, "state": "stopped", "effects_unknown": unknown}))
+    }
+
+    /// Sessions reads every saved Session that is not a Covalent chat.
+    fn sessions(&self) -> Result<Vec<Listed>, String> {
+        let saved = saved_sessions().map_err(|e| e.message)?;
+        // re:agent saves canonical paths, so a symlinked data folder is compared as it resolves.
+        let area = self.data.join("worktrees");
+        let area = std::fs::canonicalize(&area).unwrap_or(area);
+        Ok(saved
+            .into_iter()
+            .filter(|s| s.origin != "covalent")
+            .map(|saved| {
+                let folder = PathBuf::from(&saved.workspace);
+                let (name, repo) = match folder.strip_prefix(&area).ok().map(parts) {
+                    Some(Some((owner, repo, name))) => (name, format!("{owner}/{repo}")),
+                    _ => (
+                        folder
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        String::new(),
+                    ),
+                };
+                let state = state(&saved);
+                Listed {
+                    saved,
+                    name,
+                    repo,
+                    state,
+                }
+            })
+            .collect())
+    }
+
+    /// Find picks one Session by its name, `repo/name`, or Session ID.
+    fn find(&self, which: &str) -> Result<Listed, String> {
+        let which = which.trim();
+        let found: Vec<Listed> = self
+            .sessions()?
+            .into_iter()
+            .filter(|s| {
+                s.name == which
+                    || (!s.repo.is_empty() && format!("{}/{}", s.repo, s.name) == which)
+                    || s.saved.session_id == which
+            })
+            .collect();
+        match found.len() {
+            0 => Err(format!(
+                "there is no re:agent session named {which}; session_list names them"
+            )),
+            1 => Ok(found.into_iter().next().unwrap()),
+            _ => Err(format!(
+                "several sessions are named {which}; say one of: {}",
+                found
+                    .iter()
+                    .map(|s| format!("{}/{}", s.repo, s.name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        }
+    }
+
+    /// Serve makes sure a Session has a process listening, starting one if it has none.
+    fn serve(&self, s: &Listed) -> Result<(), String> {
+        let id = &s.saved.session_id;
+        if call::<SessionSnapshot>(id, &Request::GetSnapshot).is_ok() {
+            return Ok(());
+        }
+        if s.saved.open {
+            return Err(format!(
+                "{} is open somewhere else, such as a terminal, so it cannot be reached from here",
+                s.name
+            ));
+        }
+        let args: Vec<OsString> = vec!["serve".into(), "--resume".into(), id.into()];
+        self.launch(&args, id).map(|_| ())
+    }
+
+    /// Launch starts a detached re:agent process with `args` and returns the Session ID it
+    /// names once it listens. Its stderr is kept in `coding-logs/<log>.log`.
+    fn launch(&self, args: &[OsString], log: &str) -> Result<String, String> {
+        let logs = self.data.join("coding-logs");
+        std::fs::create_dir_all(&logs).map_err(|e| format!("make {}: {e}", logs.display()))?;
+        let path = logs.join(format!("{log}.log"));
+        let stderr = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| format!("open {}: {e}", path.display()))?;
+        let mut child = Command::new(&self.launcher[0])
+            .args(&self.launcher[1..])
+            .args(args)
+            .args(["--idle-exit", &self.idle_exit])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(stderr)
+            // Its own process group, so a signal meant for Covalent does not reach it.
+            .process_group(0)
+            .spawn()
+            .map_err(|e| format!("start re:agent: {e}"))?;
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            // The ready line is the first that parses; anything printed before it is skipped.
+            let ready = BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+                .find_map(|line| {
+                    let value: Value = serde_json::from_str(&line).ok()?;
+                    value["session_id"].as_str().map(str::to_owned)
+                });
+            let _ = tx.send(ready);
+        });
+        let ready = rx.recv_timeout(Duration::from_secs(60));
+        // The process outlives this call; a thread reaps it when it exits.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        match ready {
+            Ok(Some(id)) => Ok(id),
+            _ => Err(format!(
+                "re:agent did not start; its log is {}: {}",
+                path.display(),
+                last_line(&path)
+            )),
+        }
+    }
+
+    fn send_to(&self, id: &str, text: &str) -> Result<RunRef, String> {
+        let request = Request::SendMessage {
+            request_id: reagent::types::new_id(),
+            text: text.into(),
+            note: Some(NOTE.into()),
+        };
+        call::<CommandInfo>(id, &request)
+            .map_err(|e| e.message)?
+            .run
+            .ok_or_else(|| "the message was admitted without a Run".into())
+    }
+}
+
+/// Ended waits until a Run that a tool started ends, and says how, as a chat's notice
+/// should. A Run the user stopped needs no notice.
+pub fn ended(begun: &Begun) -> Option<String> {
+    let run = Request::WaitRun {
+        run: begun.run.clone(),
+    };
+    let ended = call::<RunInfo>(&begun.session_id, &run)
+        .ok()
+        .and_then(|info| info.result);
+    let name = &begun.name;
+    Some(match ended {
+        Some(r) if r.status == "cancelled" => return None,
+        Some(r) if r.status == "completed" => {
+            let reply = String::from_utf8_lossy(&r.reply);
+            let line = reply.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+            format!("re:agent session {name} finished: {}", clip(line, 300))
+        }
+        Some(r) => format!(
+            "re:agent session {name} ended with {}: {}",
+            r.status, r.reason
+        ),
+        None => format!("re:agent session {name} stopped answering before its task ended"),
+    })
+}
+
+/// State says what a saved Session is doing in one word.
+fn state(s: &SavedSession) -> &'static str {
+    let mid_run = matches!(s.phase.as_str(), "model" | "accepted" | "tool");
+    let live = s.open
+        && call::<SessionSnapshot>(&s.session_id, &Request::GetSnapshot).is_ok_and(|snapshot| {
+            snapshot
+                .live_runs
+                .iter()
+                .any(|r| r.kind == RunKind::Conversation && r.state != RunState::Terminal)
+        });
+    if live || (mid_run && s.open) {
+        return "working";
+    }
+    if mid_run {
+        return "interrupted";
+    }
+    if !s.blocked.is_empty() {
+        return "failed";
+    }
+    if s.last_status == "cancelled" {
+        return "stopped";
+    }
+    "waiting"
+}
+
+/// Parts reads `<owner>/<repo>/<session>` from a path inside the worktree area.
+fn parts(relative: &Path) -> Option<(String, String, String)> {
+    let parts: Vec<String> = relative
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    match parts.as_slice() {
+        [owner, repo, name] => Some((owner.clone(), repo.clone(), name.clone())),
+        _ => None,
+    }
+}
+
+/// Session_name accepts a name that is also a fine branch and folder name, and short to say.
+fn session_name(name: &str) -> Result<(), String> {
+    let valid = !name.is_empty()
+        && name.len() <= 40
+        && name.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if !valid {
+        return Err(format!(
+            "{name:?} is not a session name: use up to 40 lowercase letters, digits and hyphens"
+        ));
+    }
+    Ok(())
+}
+
+/// Offered accepts a catalog model whose provider has credentials here, at an effort it lists.
+pub fn offered(model: &str, effort: &str) -> Result<(), String> {
+    let info = reagent::catalog::model_info(model);
+    if info.is_null() {
+        return Err(format!("{model} is not a model in re:agent's catalog"));
+    }
+    let mut config = json!({ "model": model });
+    if reagent::provider::configure(&mut config).is_err() {
+        return Err(format!("there are no credentials here for {model}"));
+    }
+    let efforts: Vec<&str> = info["efforts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let listed = if efforts.is_empty() {
+        effort.is_empty()
+    } else {
+        efforts.contains(&effort)
+    };
+    if !listed {
+        return Err(format!(
+            "{model} takes the efforts {}, not {effort:?}",
+            efforts.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+fn text(bytes: &ContentBytes) -> String {
+    String::from_utf8_lossy(&bytes.bytes).into_owned()
+}
+
+fn assistant_text(entry: &EntryView) -> Option<String> {
+    let EntryContent::Assistant { blocks, .. } = &entry.content else {
+        return None;
+    };
+    let words: Vec<String> = blocks
+        .iter()
+        .filter_map(|b| match b {
+            BlockView::Text { text: t, .. } => Some(text(t)),
+            _ => None,
+        })
+        .filter(|t| !t.trim().is_empty())
+        .collect();
+    (!words.is_empty()).then(|| words.join("\n"))
+}
+
+fn tool_calls(entry: &EntryView) -> Vec<String> {
+    let EntryContent::Assistant { blocks, .. } = &entry.content else {
+        return vec![];
+    };
+    blocks
+        .iter()
+        .filter_map(|b| match b {
+            BlockView::ToolCall {
+                name, arguments, ..
+            } => Some(format!("{}({})", text(name), clip(&text(arguments), 120))),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Describe writes one Entry as a line of history the chat model can read.
+fn describe(entry: &EntryView) -> String {
+    match &entry.content {
+        EntryContent::User {
+            text: t, source, ..
+        } => {
+            let who = if text(source).is_empty() {
+                "user"
+            } else {
+                "harness"
+            };
+            format!("{who}: {}", clip(&text(t), 1500))
+        }
+        EntryContent::Assistant { .. } => {
+            let mut parts: Vec<String> = assistant_text(entry)
+                .map(|t| vec![format!("assistant: {}", clip(&t, 1500))])
+                .unwrap_or_default();
+            parts.extend(
+                tool_calls(entry)
+                    .into_iter()
+                    .map(|c| format!("tool call: {c}")),
+            );
+            parts.join("\n")
+        }
+        EntryContent::Tool { name, outcome, .. } => {
+            let result = if outcome.ok {
+                "ok".to_owned()
+            } else {
+                format!("failed: {}", clip(&text(&outcome.message), 200))
+            };
+            format!("tool result {}: {result}", text(name))
+        }
+        EntryContent::Summary { text: t } => format!("summary: {}", clip(&text(t), 1500)),
+        EntryContent::Shell { command, .. } => format!("user shell: {}", clip(&text(command), 200)),
+        _ => String::new(),
+    }
+}
+
+fn clip(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
+/// Ago says how long ago a time was, the way it would be said.
+fn ago(ms: u64) -> String {
+    let now = crate::chats::now_ms().max(0) as u64;
+    let minutes = now.saturating_sub(ms) / 60_000;
+    match minutes {
+        0 => "just now".into(),
+        1 => "a minute ago".into(),
+        2..60 => format!("{minutes} minutes ago"),
+        60..2880 => format!("{} hours ago", minutes / 60),
+        _ => format!("{} days ago", minutes / 1440),
+    }
+}
+
+fn last_line(path: &Path) -> String {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    const CHILD: &str = "COVALENT_CODING_TEST_ROOT";
+
+    /// Reagent is how these tests run a coding Session: the test binary, started with
+    /// `-- ARGS`, hands ARGS to re:agent's command line as `covalent reagent` would.
+    #[test]
+    fn reagent() {
+        let args: Vec<OsString> = std::env::args_os()
+            .skip_while(|arg| arg != "--")
+            .skip(1)
+            .collect();
+        if args.is_empty() {
+            return;
+        }
+        std::process::exit(reagent::cli::main_os(args));
+    }
+
+    fn read_request(stream: &mut TcpStream) -> String {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut header = vec![];
+        while !header.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            stream.read_exact(&mut byte).unwrap();
+            header.push(byte[0]);
+        }
+        let size = String::from_utf8(header)
+            .unwrap()
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().unwrap())
+            })
+            .unwrap();
+        let mut body = vec![0; size];
+        stream.read_exact(&mut body).unwrap();
+        String::from_utf8(body).unwrap()
+    }
+
+    /// Answer plays the coding model: a request naming HOLD_ME (and no later FOLLOW_UP) is
+    /// held open until the client goes away, one naming ASK_ME is answered as a question, and
+    /// anything else gets "Done.".
+    fn answer(mut stream: TcpStream, stop: &AtomicBool) {
+        let body = read_request(&mut stream);
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+        );
+        let text = if body.contains("ASK_ME") {
+            "Still working on it."
+        } else if body.contains("HOLD_ME") && !body.contains("FOLLOW_UP") {
+            while !stop.load(Ordering::Acquire) && stream.write_all(b": held\n\n").is_ok() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            return;
+        } else {
+            "Done."
+        };
+        let output = json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}]);
+        let response = json!({"id":"fixture","status":"completed","model":"gpt-6.1-sol","output":output,"usage":{"input_tokens":11,"output_tokens":3}});
+        let event = json!({"type":"response.completed","response":response});
+        let _ = write!(stream, "event: response.completed\ndata: {event}\n\n");
+    }
+
+    /// Isolated reruns a test in a child process with its own HOME under /tmp, which keeps
+    /// socket paths short enough for macOS, against a loopback server playing the model.
+    fn isolated(name: &str) -> Option<PathBuf> {
+        if let Some(root) = std::env::var_os(CHILD) {
+            return Some(root.into());
+        }
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut answers = vec![];
+                while !stop.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            stream.set_nonblocking(false).unwrap();
+                            let stop = stop.clone();
+                            answers.push(std::thread::spawn(move || answer(stream, &stop)));
+                        }
+                        Err(_) => std::thread::sleep(Duration::from_millis(2)),
+                    }
+                }
+                for answer in answers {
+                    answer.join().unwrap();
+                }
+            })
+        };
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, root.path())
+            .env("HOME", root.path())
+            .env("XDG_CACHE_HOME", root.path().join("cache"))
+            .env("OPENAI_API_KEY", "offline-coding-fixture")
+            .env("REAGENT_OPENAI_BASE_URL", &endpoint)
+            .env("REAGENT_OPENAI_AUTH", "key")
+            .env("GIT_CONFIG_GLOBAL", root.path().join("gitconfig"))
+            .output()
+            .unwrap();
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        None
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        repos::run("git", args, dir, Duration::from_secs(30)).unwrap();
+    }
+
+    /// Coding keeps its area in `root/data`, where `me/proj` is already cloned from a local
+    /// origin, and runs coding Sessions as this test binary.
+    fn coding(root: &Path) -> Coding {
+        std::fs::write(
+            root.join("gitconfig"),
+            "[user]\n\tname = Test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n",
+        )
+        .unwrap();
+        let seed = root.join("seed");
+        std::fs::create_dir(&seed).unwrap();
+        git(&seed, &["init", "-q"]);
+        std::fs::write(seed.join("README.md"), "proj\n").unwrap();
+        git(&seed, &["add", "."]);
+        git(&seed, &["commit", "-q", "-m", "first"]);
+        git(root, &["clone", "-q", "--bare", "seed", "origin.git"]);
+        let data = root.join("data");
+        let clone = repos::clone_path(&data, "me", "proj");
+        std::fs::create_dir_all(clone.parent().unwrap()).unwrap();
+        git(
+            root,
+            &["clone", "-q", "origin.git", clone.to_str().unwrap()],
+        );
+        let exe = std::env::current_exe().unwrap();
+        Coding {
+            data,
+            launcher: [
+                exe.as_os_str(),
+                "--exact".as_ref(),
+                "coding::tests::reagent".as_ref(),
+                "--nocapture".as_ref(),
+                "-q".as_ref(),
+                "--".as_ref(),
+            ]
+            .map(OsString::from)
+            .into(),
+            idle_exit: "2s".into(),
+        }
+    }
+
+    fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < end, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn a_coding_session_works_answers_stops_and_resumes_in_its_own_worktree() {
+        let Some(root) = isolated(
+            "coding::tests::a_coding_session_works_answers_stops_and_resumes_in_its_own_worktree",
+        ) else {
+            return;
+        };
+        let coding = coding(&root);
+        let refused = coding.start("me/proj", "Fix It", "HOLD_ME", "gpt-6.1-sol", "high");
+        assert!(refused.unwrap_err().contains("not a session name"));
+        let refused = coding.start("me/proj", "fix-it", "HOLD_ME", "gpt-6.1-sol", "loud");
+        assert!(refused.unwrap_err().contains("efforts"));
+
+        let (started, begun) = coding
+            .start(
+                "me/proj",
+                "fix-it",
+                "HOLD_ME and fix the test",
+                "gpt-6.1-sol",
+                "high",
+            )
+            .unwrap();
+        assert_eq!(begun.name, "fix-it");
+        assert_eq!(started["state"], "working");
+        let worktree = repos::worktree_path(&coding.data, "me", "proj", "fix-it");
+        assert_eq!(repos::facts(&worktree)["branch"], "fix-it");
+        let again = coding.start("me/proj", "fix-it", "HOLD_ME", "gpt-6.1-sol", "high");
+        assert!(again
+            .unwrap_err()
+            .contains("already has a session named fix-it"));
+
+        eventually("the session to work", || {
+            coding.status("fix-it").unwrap()["state"] == "working"
+        });
+        let listed = coding.list().unwrap();
+        assert_eq!(listed["sessions"][0]["name"], "fix-it");
+        assert_eq!(listed["sessions"][0]["repo"], "me/proj");
+
+        let asked = coding
+            .ask("me/proj/fix-it", "ASK_ME what is left?")
+            .unwrap();
+        assert_eq!(asked["answer"], "Still working on it.");
+
+        assert_eq!(coding.stop("fix-it").unwrap()["state"], "stopped");
+        assert_eq!(ended(&begun), None, "a stopped Run needs no notice");
+        let stopped = coding.status("fix-it").unwrap();
+        assert_eq!(stopped["state"], "stopped");
+        assert_eq!(stopped["git"]["pushed"], false);
+        assert_eq!(stopped["git"]["commits_ahead_of_default_branch"], 0);
+
+        let (_, follow_up) = coding.send("fix-it", "FOLLOW_UP: carry on").unwrap();
+        assert_eq!(
+            ended(&follow_up).as_deref(),
+            Some("re:agent session fix-it finished: Done.")
+        );
+        eventually("the follow-up to finish", || {
+            let status = coding.status("fix-it").unwrap();
+            status["state"] == "waiting" && status["last_reply"] == "Done."
+        });
+        let history = coding.read("fix-it", None).unwrap();
+        let lines = history["history"].as_array().unwrap();
+        assert!(lines
+            .iter()
+            .any(|l| l.as_str().unwrap().contains("HOLD_ME")));
+        assert!(lines.iter().any(|l| l == "assistant: Done."));
+
+        // Its process exits when idle; the next message starts another that resumes it.
+        let id = started["session_id"].as_str().unwrap().to_owned();
+        let open = || {
+            saved_sessions()
+                .unwrap()
+                .iter()
+                .any(|s| s.session_id == id && s.open)
+        };
+        eventually("the idle process to exit", || !open());
+        assert_eq!(coding.status("fix-it").unwrap()["state"], "waiting");
+        coding.send("fix-it", "FOLLOW_UP: once more").unwrap();
+        eventually("the resumed session to answer", || {
+            let page = read_saved_entries(&id, None, 100).unwrap();
+            page.entries
+                .iter()
+                .filter(|e| assistant_text(e).as_deref() == Some("Done."))
+                .count()
+                == 2
+        });
+        eventually("the resumed process to exit", || !open());
+        assert!(coding.stop("fix-it").unwrap()["note"] == "it was not working");
+        assert!(coding
+            .status("nothing")
+            .unwrap_err()
+            .contains("no re:agent session named"));
+    }
+}

@@ -432,7 +432,8 @@ export function App() {
     if (chatId) api.cancel(chatId).catch((error) => setNotice({ text: describe(error), tone: "error" }));
   };
 
-  const last = messages[messages.length - 1];
+  // A notice about a re:agent session can arrive while a reply is still being written.
+  const last = [...messages].reverse().find((m) => m.role !== "notice");
   const running = last?.role === "assistant" && last.status === "pending";
   const title = chats.find((c) => c.id === chatId)?.title ?? openChat?.title;
   const empty = !chatId && messages.length === 0;

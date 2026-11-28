@@ -86,11 +86,15 @@ fn text(bytes: &ContentBytes) -> String {
     String::from_utf8_lossy(&bytes.bytes).into_owned()
 }
 
-/// Target reads the argument a row names: a search's text, an image's path, or a file's path.
+/// Target reads the argument a row names: a search's text, an image's path, a repository, a
+/// coding Session's name, or a file's path.
 fn target(tool: &str, arguments: &[u8]) -> Option<String> {
     let key = match tool {
-        "search_text" => "query",
+        "search_text" | "repo_find" => "query",
         "generate_image" => "output_path",
+        "repo_clone" => "repo",
+        "session_start" => "name",
+        tool if tool.starts_with("session_") => "session",
         _ => "path",
     };
     if let Ok(arguments) = serde_json::from_slice::<Value>(arguments) {

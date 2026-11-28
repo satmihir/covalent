@@ -6,7 +6,22 @@ the milestone numbers continue from [the iPhone design](covalent-ios-design.md).
 Like those pages, this is a plan: when the code and this page disagree, the
 code is right.
 
-**Status, 2026-11-27:** a design, agreed in conversation. Nothing is built.
+**Status, 2026-11-27:** milestones 17 to 19 are built, and milestone 20's
+end-of-Run notice; checked offline only. As built:
+
+- The host-tool handler is a plain callback, `SessionApi::set_host_tools`,
+  called on the Session's thread, rather than workspace consent's
+  publish-and-answer protocol: the host answers at once, not a person later.
+- `serve` refuses `--scripted`, because scripted replay never saves a
+  checkpoint and the socket lives beside it. Covalent's tests run coding
+  Sessions against a loopback fake model instead.
+- Pushed means the branch exists on origin, not that it has an upstream:
+  worktrees are made with `--no-track`.
+- A message sent to a working Session waits behind its Run; stop-then-send
+  stays the way to redirect it.
+- Not built from milestone 20: a Session's reply read aloud as it is written,
+  and permission requests answered by voice. A served Session that asks for
+  another folder is refused at once.
 
 ## Goal
 

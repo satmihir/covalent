@@ -30,6 +30,9 @@ ssh HOST 'cd ~/src/covalent && git pull --ff-only && ~/.cargo/bin/cargo build --
 The page is built last, right before the restart: new page code served by the
 old server can come up blank. A restart cuts off any reply being written, which
 the chat then shows as interrupted, so say when you are about to restart.
+Coding sessions run as `covalent reagent serve` processes of their own and keep
+working through it, on the binary they started with; the next one started uses
+the new build.
 
 ## 3. Check it came back
 
@@ -55,6 +58,8 @@ WorkingDirectory=%h/src/covalent
 EnvironmentFile=%h/src/covalent/.env
 ExecStart=%h/src/covalent/target/release/covalent
 Restart=on-failure
+# A restart ends only the server, not the coding sessions it started.
+KillMode=process
 
 [Install]
 WantedBy=default.target

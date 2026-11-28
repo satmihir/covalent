@@ -38,7 +38,7 @@ pub struct Image {
 pub struct Message {
     pub id: String,
     pub chat_id: String,
-    /// role is `user` or `assistant`.
+    /// role is `user`, `assistant`, or `notice` for a line about a coding Session.
     pub role: String,
     pub text: String,
     /// status is `pending`, `complete`, `failed`, `cancelled` or `interrupted`.
