@@ -36,7 +36,7 @@ fn tool(
 /// Declarations are the coding tools a chat's model is offered. `models` describes the models
 /// a session can be started on, as the chat should name them.
 pub fn declarations(models: &str) -> Vec<HostTool> {
-    let session = json!({"type":"string","description":"The session's name, as session_list gives it, or repo/name when two repositories have one of that name."});
+    let session = json!({"type":"string","description":"The session's name, as session_list gives it, or its session_id when several share a name."});
     vec![
         tool("repo_find", true, "Find GitHub repositories by part of their name: Covalent's clones first, then the user's own repositories (private ones too), then public ones. Says which are cloned.",
             json!({"query":{"type":"string","description":"Part of the repository's name, or owner/name."}}), &["query"]),

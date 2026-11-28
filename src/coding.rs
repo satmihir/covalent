@@ -81,6 +81,7 @@ impl Coding {
             .map(|s| {
                 json!({
                     "name": s.name,
+                    "session_id": s.saved.session_id,
                     "repo": s.repo,
                     "folder": s.saved.workspace,
                     "state": s.state,
@@ -313,11 +314,17 @@ impl Coding {
                 "there is no re:agent session named {which}; session_list names them"
             )),
             1 => Ok(found.into_iter().next().unwrap()),
+            // Only the Session ID tells apart Sessions started outside Covalent in like-named folders.
             _ => Err(format!(
-                "several sessions are named {which}; say one of: {}",
+                "several sessions are named {which}; give one's session ID instead: {}",
                 found
                     .iter()
-                    .map(|s| format!("{}/{}", s.repo, s.name))
+                    .map(|s| format!(
+                        "{} (in {}, saved {})",
+                        s.saved.session_id,
+                        s.saved.workspace,
+                        ago(s.saved.modified_at_ms)
+                    ))
                     .collect::<Vec<_>>()
                     .join(", ")
             )),
@@ -887,5 +894,51 @@ mod tests {
             .status("nothing")
             .unwrap_err()
             .contains("no re:agent session named"));
+    }
+
+    #[test]
+    fn sessions_in_like_named_folders_are_told_apart_by_session_id() {
+        let Some(root) =
+            isolated("coding::tests::sessions_in_like_named_folders_are_told_apart_by_session_id")
+        else {
+            return;
+        };
+        let coding = coding(&root);
+        // Sessions started in a terminal, in two checkouts that share a folder name.
+        let ids: Vec<String> = ["a", "b"]
+            .map(|parent| {
+                let folder = root.join(parent).join("re-agent");
+                std::fs::create_dir_all(&folder).unwrap();
+                let args: Vec<OsString> = vec!["serve".into(), "--workspace".into(), folder.into()];
+                coding.launch(&args, parent).unwrap()
+            })
+            .into();
+
+        let listed = coding.list().unwrap();
+        let mut listed_ids: Vec<&str> = listed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["name"] == "re-agent")
+            .map(|s| s["session_id"].as_str().unwrap())
+            .collect();
+        listed_ids.sort();
+        let mut expected: Vec<&str> = ids.iter().map(String::as_str).collect();
+        expected.sort();
+        assert_eq!(listed_ids, expected);
+
+        let refused = coding.status("re-agent").unwrap_err();
+        for id in &ids {
+            assert!(refused.contains(id.as_str()), "{refused}");
+            let status = coding.status(id).unwrap();
+            assert_eq!(status["name"], "re-agent");
+            assert!(status["folder"].as_str().unwrap().ends_with("re-agent"));
+        }
+        eventually("the idle processes to exit", || {
+            saved_sessions()
+                .unwrap()
+                .iter()
+                .all(|s| !ids.contains(&s.session_id) || !s.open)
+        });
     }
 }
