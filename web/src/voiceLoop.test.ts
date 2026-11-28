@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import type { Message } from "./api.ts";
+import { pairedReply } from "./pairedReply.ts";
 import { VoiceLoop, type Reply, type VoiceDeps, type VoiceStatus } from "./voiceLoop.ts";
 
 /** Deferred is a promise the test settles by hand. */
@@ -190,4 +192,16 @@ test("a failure is reported and the loop listens again", async () => {
   await settle();
   assert.equal(f.errors.length, 1, "a failed send was already shown");
   assert.equal(f.loop.status, "listening");
+});
+
+test("a spoken send gets its own reply with a trailing notice or on replay", () => {
+  const row = (id: string, role: Message["role"], chat_id = "a") => ({ id, role, chat_id });
+  const reply = row("reply", "assistant");
+  const first = [row("request", "user"), reply, row("notice", "notice")];
+  const replay = [...first, row("next", "user"), row("later", "assistant")];
+  assert.equal(pairedReply(first, "a", "request"), reply);
+  assert.equal(pairedReply(replay, "a", "request"), reply);
+  assert.equal(pairedReply(replay, "b", "request"), undefined);
+  assert.equal(pairedReply(replay, "a", "notice"), undefined);
+  assert.equal(pairedReply([row("request", "user"), row("other", "assistant", "b")], "a", "request"), undefined);
 });

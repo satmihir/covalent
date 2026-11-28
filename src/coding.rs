@@ -45,8 +45,20 @@ pub struct Coding {
 #[derive(Clone, Debug)]
 pub struct Begun {
     pub name: String,
-    pub session_id: String,
     pub run: RunRef,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Completed,
+    Failed,
+    Unknown,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Ended {
+    pub outcome: Outcome,
+    pub text: String,
 }
 
 /// Listed is one coding Session as the tools name it.
@@ -193,7 +205,6 @@ impl Coding {
         };
         let begun = Begun {
             name: name.into(),
-            session_id: id.clone(),
             run,
         };
         let data = json!({"name": name, "repo": repo, "session_id": id, "model": model, "effort": effort, "branch": name, "state": "working"});
@@ -208,7 +219,6 @@ impl Coding {
         let run = self.send_to(&s.saved.session_id, message)?;
         let begun = Begun {
             name: s.name.clone(),
-            session_id: s.saved.session_id.clone(),
             run,
         };
         Ok((json!({"name": s.name, "state": "working"}), begun))
@@ -412,27 +422,46 @@ impl Coding {
 
 /// Ended waits until a Run that a tool started ends, and says how, as a chat's notice
 /// should. A Run the user stopped needs no notice.
-pub fn ended(begun: &Begun) -> Option<String> {
+pub fn ended(begun: &Begun) -> Option<Ended> {
     let run = Request::WaitRun {
         run: begun.run.clone(),
     };
-    let ended = call::<RunInfo>(&begun.session_id, &run)
-        .ok()
+    let info = call::<RunInfo>(&begun.run.session.session_id, &run).ok();
+    describe_end(begun, info)
+}
+
+fn describe_end(begun: &Begun, info: Option<RunInfo>) -> Option<Ended> {
+    let ended = info
+        .filter(|info| {
+            info.run == begun.run
+                && info.kind == RunKind::Conversation
+                && info.state == RunState::Terminal
+        })
         .and_then(|info| info.result);
     let name = &begun.name;
-    Some(match ended {
+    let (outcome, text) = match ended {
         Some(r) if r.status == "cancelled" => return None,
         Some(r) if r.status == "completed" => {
             let reply = String::from_utf8_lossy(&r.reply);
             let line = reply.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-            format!("re:agent session {name} finished: {}", clip(line, 300))
+            (
+                Outcome::Completed,
+                format!("re:agent session {name} finished: {}", clip(line, 300)),
+            )
         }
-        Some(r) => format!(
-            "re:agent session {name} ended with {}: {}",
-            r.status, r.reason
+        Some(r) => (
+            Outcome::Failed,
+            format!(
+                "re:agent session {name} ended with {}: {}",
+                r.status, r.reason
+            ),
         ),
-        None => format!("re:agent session {name} stopped answering before its task ended"),
-    })
+        None => (
+            Outcome::Unknown,
+            format!("re:agent session {name} stopped answering before its task ended"),
+        ),
+    };
+    Some(Ended { outcome, text })
 }
 
 /// State says what a saved Session is doing in one word.
@@ -684,6 +713,32 @@ mod tests {
             stream,
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
         );
+        // Only the chat model advertises the host tools used in the routing test.
+        let request: Value = serde_json::from_str(&body).unwrap();
+        let last = request["input"].as_array().and_then(|input| input.last());
+        let call = match last.map(Value::to_string).unwrap_or_default().as_str() {
+            input if input.contains("START_TEST_SESSION") => Some((
+                "session_start",
+                json!({"repo":"me/proj","name":"fix-it","task":"first","model":"gpt-6.1-sol","effort":"high"}),
+            )),
+            input if input.contains("SEND_TEST_SESSION") => Some((
+                "session_send",
+                json!({"session":"fix-it","message":"second"}),
+            )),
+            _ => None,
+        };
+        if let Some((name, args)) = call {
+            let advertised = request["tools"].as_array().is_some_and(|tools| {
+                tools
+                    .iter()
+                    .any(|tool| tool["type"] == "function" && tool["name"] == name)
+            });
+            if advertised {
+                let call = json!({"type":"function_call","id":"fc_1","call_id":"call_1","name":name,"arguments":args.to_string(),"status":"completed"});
+                response(&mut stream, json!([call]));
+                return;
+            }
+        }
         let text = if body.contains("ASK_ME") {
             "Still working on it."
         } else if body.contains("HOLD_ME") && !body.contains("FOLLOW_UP") {
@@ -694,7 +749,13 @@ mod tests {
         } else {
             "Done."
         };
-        let output = json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}]);
+        response(
+            &mut stream,
+            json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}]),
+        );
+    }
+
+    fn response(stream: &mut TcpStream, output: Value) {
         let response = json!({"id":"fixture","status":"completed","model":"gpt-6.1-sol","output":output,"usage":{"input_tokens":11,"output_tokens":3}});
         let event = json!({"type":"response.completed","response":response});
         let _ = write!(stream, "event: response.completed\ndata: {event}\n\n");
@@ -804,6 +865,83 @@ mod tests {
     }
 
     #[test]
+    fn each_coding_turn_notifies_the_chat_that_issued_its_tool_call() {
+        use crate::chats::{Chats, Event, Launch};
+        use crate::store::Store;
+
+        let Some(root) =
+            isolated("coding::tests::each_coding_turn_notifies_the_chat_that_issued_its_tool_call")
+        else {
+            return;
+        };
+        let coding = coding(&root);
+        let launch = Launch {
+            model: Some("gpt-6.1-sol".into()),
+            effort: Some("low".into()),
+            title_model: None,
+            title_effort: None,
+            scripted: None,
+            data: coding.data.clone(),
+            images: false,
+        };
+        let store = Store::open(&root.join("covalent.db")).unwrap();
+        let chats = Chats::with_coding(store, launch, coding.clone());
+        let a = chats.create(None, None).unwrap().id;
+        let b = chats.create(None, None).unwrap().id;
+        let mut events = chats.subscribe();
+        let mut both = Vec::new();
+        for (chat, prompt) in [(&a, "START_TEST_SESSION"), (&b, "SEND_TEST_SESSION")] {
+            chats.send(chat, prompt, prompt, false, &[]).unwrap();
+            eventually("one normal chat reply and a coding notice", || {
+                let rows = chats.get(chat).unwrap().1;
+                rows.len() == 3 && rows.iter().all(|r| r.status == "complete")
+            });
+            let rows = chats.get(chat).unwrap().1;
+            assert!(rows.iter().all(|row| &row.chat_id == chat));
+            // The watcher can record a notice before or after the chat's pair is stored.
+            let (notices, turn): (Vec<_>, Vec<_>) =
+                rows.iter().partition(|row| row.role == "notice");
+            let [user, reply] = turn.as_slice() else {
+                panic!("expected one chat turn: {rows:?}");
+            };
+            let [notice] = notices.as_slice() else {
+                panic!("expected one coding notice: {rows:?}");
+            };
+            assert_eq!(user.role, "user");
+            assert_eq!(user.id, prompt);
+            assert_eq!(user.text, prompt);
+            assert_eq!(reply.role, "assistant");
+            assert_eq!(reply.text, "Done.");
+            assert_eq!(notice.text, "re:agent session fix-it finished: Done.");
+            both.push(notice.id.clone());
+        }
+        assert_ne!(both[0], both[1]);
+        assert_eq!(chats.get(&a).unwrap().1.len(), 3);
+        let mut routed = Vec::new();
+        eventually("two notice events", || {
+            while let Ok(event) = events.try_recv() {
+                if let Event::Admitted { chat_id, messages } = event {
+                    if let [notice] = &messages[..] {
+                        routed.push((chat_id, notice.id.clone()));
+                    }
+                }
+            }
+            routed.len() >= 2
+        });
+        assert_eq!(routed.len(), 2);
+        assert!(routed.contains(&(a, both[0].clone())));
+        assert!(routed.contains(&(b, both[1].clone())));
+        // Let the fixture's daemon exit before its isolated HOME is removed.
+        let id = coding.find("fix-it").unwrap().saved.session_id;
+        eventually("the coding session to go idle", || {
+            !saved_sessions()
+                .unwrap()
+                .iter()
+                .any(|s| s.session_id == id && s.open)
+        });
+    }
+
+    #[test]
     fn a_coding_session_works_answers_stops_and_resumes_in_its_own_worktree() {
         let Some(root) = isolated(
             "coding::tests::a_coding_session_works_answers_stops_and_resumes_in_its_own_worktree",
@@ -855,8 +993,11 @@ mod tests {
 
         let (_, follow_up) = coding.send("fix-it", "FOLLOW_UP: carry on").unwrap();
         assert_eq!(
-            ended(&follow_up).as_deref(),
-            Some("re:agent session fix-it finished: Done.")
+            ended(&follow_up),
+            Some(Ended {
+                outcome: Outcome::Completed,
+                text: "re:agent session fix-it finished: Done.".into(),
+            })
         );
         eventually("the follow-up to finish", || {
             let status = coding.status("fix-it").unwrap();

@@ -22,6 +22,7 @@ import { touched } from "./fileView";
 import { FolderIcon, MenuIcon, NewChatIcon } from "./icons";
 import { ModelPicker } from "./ModelPicker";
 import type { Choice } from "./modelGrid";
+import { pairedReply } from "./pairedReply";
 import { Personalization } from "./Personalization";
 import { Sidebar } from "./Sidebar";
 import { Thread } from "./Thread";
@@ -327,8 +328,8 @@ export function App() {
       const server = await api.send(id, requestId, text, spoken, uploaded);
       if (current.current === id) setMessages((list) => reconcile(server, list));
       setChats((list) => bump(list, id!));
-      const reply = server[server.length - 1];
-      return reply?.role === "assistant" ? { chatId: id, replyId: reply.id } : null;
+      const reply = pairedReply(server, id, requestId);
+      return reply ? { chatId: id, replyId: reply.id } : null;
     } catch (error) {
       if (current.current !== id) return null;
       setMessages((list) => list.filter((m) => !isOptimistic(m)));

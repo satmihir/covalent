@@ -58,12 +58,24 @@ public struct Server: Sendable {
 
     /// Send posts a spoken message and returns its reply, which is still being written.
     public func send(chatId: String, text: String) async throws -> Reply {
-        let message: [String: Any] = ["request_id": UUID().uuidString, "text": text, "spoken": true]
+        let requestId = UUID().uuidString
+        let message: [String: Any] = ["request_id": requestId, "text": text, "spoken": true]
         let body = try await json(
             "POST", "api/chats/\(chatId)/messages",
             body: try JSONSerialization.data(withJSONObject: message))
-        guard let messages = body["messages"] as? [[String: Any]], let last = messages.last,
-            last["role"] as? String == "assistant", let id = last["id"] as? String
+        return try Self.pairedReply(body, chatId: chatId, requestId: requestId)
+    }
+
+    /// The server stores the user and reply together. Later rows may be notices or other turns.
+    static func pairedReply(_ body: [String: Any], chatId: String, requestId: String) throws -> Reply {
+        guard let messages = body["messages"] as? [[String: Any]],
+            let index = messages.firstIndex(where: {
+                $0["id"] as? String == requestId && $0["role"] as? String == "user"
+                    && $0["chat_id"] as? String == chatId
+            }), index + 1 < messages.count,
+            messages[index + 1]["role"] as? String == "assistant",
+            messages[index + 1]["chat_id"] as? String == chatId,
+            let id = messages[index + 1]["id"] as? String
         else {
             throw Failure(message: "Covalent did not return the reply.")
         }
