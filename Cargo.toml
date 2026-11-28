@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-reagent = { git = "https://github.com/satmihir/re-agent", rev = "c2c19dfc72c890c087a9ecec1f376cf300ca1b09" }
+reagent = { git = "https://github.com/satmihir/re-agent", rev = "3cb353440844122fa2aec18933b96fb7001024ce" }
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
