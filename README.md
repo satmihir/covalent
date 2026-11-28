@@ -232,9 +232,14 @@ terminal has them open.
 
 A session's process listens on a Unix socket in its re:agent session folder
 and exits after ten minutes with nothing to do; the next message or question
-starts it again. When a task that a chat started ends, that chat shows a short
-notice, and its model hears of it with your next message. A restart of
-Covalent forgets which tasks it was watching, though the sessions carry on.
+starts it again. When a coding turn ends, the chat that issued that particular
+turn shows a short notice (stopped turns are silent). A confirmed completion
+can come up briefly, if relevant, after the answer to a later message in that
+chat. The notice is the agent's report, not verification that the task
+succeeded. Nothing sends a message or starts speaking on its own. Only notices
+that fit the turn's context are offered; they stop being pending once that reply
+finishes normally, whether or not it mentions them. Recorded notices survive
+a restart, but Covalent forgets which unobserved turns it was watching.
 
 Coding sessions use the same credentials as chats: OpenAI models the ChatGPT
 plan first and `OPENAI_API_KEY` second, Claude models `ANTHROPIC_API_KEY`.

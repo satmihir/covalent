@@ -806,6 +806,275 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn coding_notices_cross_only_the_next_user_admission_boundary() {
+        use crate::coding::{Ended, Outcome};
+        use reagent::session_api::{RunRef, SessionRef};
+
+        let release_dir = tempfile::tempdir().unwrap();
+        let release = release_dir.path().join("release");
+        let env = [
+            ("OPENAI_API_KEY", "covalent-test-key".to_owned()),
+            ("REAGENT_OPENAI_AUTH", "key".to_owned()),
+            ("REAGENT_OPENAI_BASE_URL", stream_provider(release.clone())),
+            ("COVALENT_TEST_RELEASE", release.display().to_string()),
+        ];
+        if !isolated(
+            "http::tests::coding_notices_cross_only_the_next_user_admission_boundary",
+            &env,
+        ) {
+            return;
+        }
+        let release = PathBuf::from(std::env::var("COVALENT_TEST_RELEASE").unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let launch = Launch {
+            model: Some("gpt-6.1-sol".into()),
+            effort: Some("low".into()),
+            ..launch(dir.path())
+        };
+        let chats = Chats::new(
+            Store::open(&dir.path().join("covalent.db")).unwrap(),
+            launch,
+        );
+        let app = router(chats.clone(), None, &dir.path().join("web"), &[]);
+        let a = chats.create(None, None).unwrap().id;
+        let b = chats.create(None, None).unwrap().id;
+        // The fixture starts with an idle completion; seed the title from the earlier chat work.
+        Store::open(&dir.path().join("covalent.db"))
+            .unwrap()
+            .set_title(&a, "Existing chat")
+            .unwrap();
+        let notice = |chats: &Chats, chat: &str, run: &str, excerpt: &str| {
+            chats.notice(
+                chat,
+                &RunRef {
+                    session: SessionRef {
+                        session_id: "coding-session".into(),
+                        instance_id: "opening".into(),
+                    },
+                    run_id: run.into(),
+                },
+                Ended {
+                    outcome: Outcome::Completed,
+                    text: format!("re:agent session fix-it finished: {excerpt}"),
+                },
+            );
+        };
+        let events = Request::builder()
+            .uri("/api/events")
+            .body(Body::empty())
+            .unwrap();
+        let mut sse = app.clone().oneshot(events).await.unwrap().into_body();
+        let mut live = chats.subscribe();
+        notice(&chats, &a, "run-z", "EARLY_REPORT");
+        notice(&chats, &a, "run-z", "EARLY_REPORT");
+        let frame = tokio::time::timeout(Duration::from_secs(2), sse.frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        let event: Value = serde_json::from_str(
+            std::str::from_utf8(&frame)
+                .unwrap()
+                .trim()
+                .strip_prefix("data: ")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            event,
+            serde_json::to_value(live.try_recv().unwrap()).unwrap()
+        );
+        assert_eq!(event["type"], "admitted");
+        assert_eq!(event["chat_id"], a);
+        let row = &event["messages"][0];
+        assert_eq!(row["role"], "notice");
+        assert_eq!(
+            row["text"],
+            "re:agent session fix-it finished: EARLY_REPORT"
+        );
+        assert_eq!(event["messages"].as_array().unwrap().len(), 1);
+        assert!(
+            live.try_recv().is_err(),
+            "re-observation emitted another event"
+        );
+        drop(live);
+        drop(sse);
+        // Another chat can issue a different turn in the same coding session, even with
+        // identical output. No viewer is attached at the time of this second completion.
+        notice(&chats, &b, "run-y", "EARLY_REPORT");
+        for chat in [&b, &a] {
+            let (_, reopened) = call(&app, "GET", &format!("/api/chats/{chat}"), Value::Null).await;
+            let rows = reopened["messages"].as_array().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["chat_id"], chat.as_str());
+            assert_eq!(rows[0]["role"], "notice");
+            assert_eq!(reopened["previews"], json!({}));
+            assert_eq!(rows[0]["id"] == row["id"], chat == &a);
+            let id = rows[0]["id"].as_str().unwrap();
+            assert_eq!(chats.reply(chat, id).err().unwrap().status, 404);
+        }
+        assert!(!release.with_file_name("requests.log").exists());
+
+        let uri = format!("/api/chats/{a}/messages");
+        let (status, _) = call(
+            &app,
+            "POST",
+            &uri,
+            json!({"request_id": "invalid", "text": "hello", "attachments": ["missing.txt"]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let at_boundary = chats.clone();
+        let id = a.clone();
+        chats.after_notice_snapshot(move || notice(&at_boundary, &id, "run-b", "BOUNDARY_REPORT"));
+        let first = json!({"request_id": "first", "text": "what rises", "spoken": true});
+        let (status, posted) = call(&app, "POST", &uri, first.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{posted}");
+        let rows = posted["messages"].as_array().unwrap();
+        assert_eq!(rows.len(), 4, "{posted}");
+        assert_eq!(rows[1]["role"], "notice");
+        assert!(rows[1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("BOUNDARY_REPORT"));
+        assert_eq!(rows[2]["id"], "first");
+        assert_eq!(rows[3]["role"], "assistant");
+        let first_reply = rows[3]["id"].as_str().unwrap();
+        std::fs::write(release.with_file_name("searched"), b"").unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            if chats
+                .previews(&a)
+                .get(first_reply)
+                .is_some_and(|p| p.text == "Sourdough")
+            {
+                break;
+            }
+            assert!(Instant::now() < end, "no streamed text");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        notice(&chats, &a, "run-a", "STREAM_REPORT");
+        assert_eq!(chats.previews(&a)[first_reply].text, "Sourdough");
+        std::fs::write(&release, b"").unwrap();
+        let done = settled(&app, &a).await;
+        assert_eq!(done["messages"][3]["text"], "Sourdough rises.");
+        assert_eq!(done["messages"][4]["role"], "notice");
+
+        let second = json!({"request_id": "second", "text": "and now"});
+        assert_eq!(call(&app, "POST", &uri, second).await.0, StatusCode::OK);
+        settled(&app, &a).await;
+        notice(&chats, &a, "run-new", "NEXT_REPORT");
+        chats.after_notice_snapshot(|| panic!("recorded request reselected notices"));
+        let (status, replayed) = call(&app, "POST", &uri, first).await;
+        assert_eq!(status, StatusCode::OK, "{replayed}");
+        assert_eq!(replayed["messages"][3]["id"], first_reply);
+        assert_eq!(replayed["messages"][7]["role"], "notice");
+        // Panic before submission, keeping both gates alive so the retry sees their poison
+        // rather than new gates.
+        let third = json!({"request_id": "third", "text": "fresh question"});
+        let (pin, gates) = std::sync::mpsc::channel();
+        let (at_boundary, id) = (chats.clone(), a.clone());
+        chats.after_notice_snapshot(move || {
+            pin.send(at_boundary.pin_send_gates(&id, "third")).unwrap();
+            panic!("admission worker panicked before submission");
+        });
+        let (status, failed) = call(&app, "POST", &uri, third.clone()).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{failed}");
+        let pinned = gates.try_recv().unwrap();
+        assert!(pinned.iter().all(|gate| gate.is_poisoned()));
+
+        // Hold the retry before submission, then dispatch its twin while it cannot yet
+        // have inserted the pair. Both POSTs must return the same reply.
+        let (snapshotted, at_snapshot) = tokio::sync::oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        chats.after_notice_snapshot(move || {
+            snapshotted.send(()).unwrap();
+            paused.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        let mut admissions = chats.subscribe();
+        let competing = async {
+            at_snapshot.await.unwrap();
+            chats.after_notice_snapshot(|| panic!("competing retry selected a second note"));
+            let retry = call(&app, "POST", &uri, third.clone());
+            tokio::pin!(retry);
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(retry.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            resume.send(()).unwrap();
+            retry.await
+        };
+        let (fresh, retry) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(call(&app, "POST", &uri, third.clone()), competing)
+        })
+        .await
+        .expect("competing POSTs did not return");
+        drop(pinned);
+        let mut admitted =
+            std::iter::from_fn(|| admissions.try_recv().ok()).filter_map(|event| match event {
+                crate::chats::Event::Admitted { chat_id, messages } => Some((chat_id, messages)),
+                _ => None,
+            });
+        let (parent, pair) = admitted.next().expect("no admission for the fresh POST");
+        assert_eq!(parent, a);
+        assert!(admitted.next().is_none(), "the retry admitted another turn");
+        let [user, reply] = pair.as_slice() else {
+            panic!("expected a single admitted user/reply pair: {pair:?}");
+        };
+        assert_eq!((user.role.as_str(), user.id.as_str()), ("user", "third"));
+        assert_eq!(reply.role, "assistant");
+        for (status, posted) in [fresh, retry] {
+            assert_eq!(status, StatusCode::OK, "{posted}");
+            let rows = posted["messages"].as_array().unwrap();
+            assert_eq!(rows.len(), 10, "{posted}");
+            assert_eq!(rows[8]["id"], user.id);
+            assert_eq!(rows[9]["id"], reply.id);
+        }
+        settled(&app, &a).await;
+
+        let log = std::fs::read_to_string(release.with_file_name("requests.log")).unwrap();
+        let current: Vec<_> = log
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<Value>(line)
+                    .unwrap()
+                    .as_array()
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(current.len(), 3, "{log}");
+        for (note, expected) in current.iter().zip([
+            [true, false, false, false],
+            [false, true, true, false],
+            [false, false, false, true],
+        ]) {
+            for (marker, included) in [
+                "EARLY_REPORT",
+                "BOUNDARY_REPORT",
+                "STREAM_REPORT",
+                "NEXT_REPORT",
+            ]
+            .into_iter()
+            .zip(expected)
+            {
+                assert_eq!(
+                    note.matches(marker).count(),
+                    usize::from(included),
+                    "{note}"
+                );
+            }
+        }
+        assert!(current[0].contains("said this message aloud"));
+        assert!(!current[1].contains("said this message aloud"));
+    }
+
+    #[tokio::test]
     async fn a_pending_reply_shows_its_text_so_far_and_then_the_final_reply() {
         let release = tempfile::tempdir().unwrap();
         let release_file = release.path().join("release");
@@ -1866,7 +2135,7 @@ mod tests {
         for name in ["image-ab12.png", "image-0000.png"] {
             std::fs::write(images.join(name), name).unwrap();
         }
-        let store = Store::open(&dir.path().join("covalent.db")).unwrap();
+        let mut store = Store::open(&dir.path().join("covalent.db")).unwrap();
         store
             .create_chat("old", "gpt-6.1-sol", "", None, 1)
             .unwrap();
@@ -1890,7 +2159,7 @@ mod tests {
             width: 1,
             height: 1,
         }];
-        store.finish_message(&reply).unwrap();
+        store.finish_message(&reply, false).unwrap();
         let app = router(
             Chats::new(store, launch(dir.path())),
             None,

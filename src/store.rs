@@ -1,7 +1,8 @@
 use crate::activity::Action;
+use crate::coding::Outcome;
 use crate::files::Attachment;
 use crate::personalization::Personalization;
-use reagent::session_api::Source;
+use reagent::session_api::{RunRef, Source};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -55,6 +56,13 @@ pub struct Message {
     pub attachments: Vec<Attachment>,
 }
 
+/// NoticeContext is either a pending completion or recent informational context.
+pub struct NoticeContext {
+    pub id: String,
+    pub text: String,
+    pub completed: bool,
+}
+
 /// Store keeps chats and their displayed messages in one SQLite file.
 pub struct Store {
     conn: Connection,
@@ -79,6 +87,16 @@ impl Store {
                 status TEXT NOT NULL,
                 reason TEXT,
                 created_at_ms INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS messages_by_chat ON messages(chat_id);
+            CREATE TABLE IF NOT EXISTS coding_notices (
+                notice_id TEXT PRIMARY KEY NOT NULL REFERENCES messages(id),
+                session_id TEXT NOT NULL,
+                instance_id TEXT NOT NULL,
+                run_id TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                reply_id TEXT REFERENCES messages(id),
+                UNIQUE (session_id, instance_id, run_id, outcome)
             );
             CREATE TABLE IF NOT EXISTS personalization (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -214,20 +232,6 @@ impl Store {
         )
     }
 
-    /// Set_personalization_sent records the personalization note a chat's model now has,
-    /// or none once it was told the personalization was cleared.
-    pub fn set_personalization_sent(
-        &self,
-        chat_id: &str,
-        note: Option<&str>,
-    ) -> rusqlite::Result<()> {
-        self.conn.execute(
-            "UPDATE chats SET personalization = ?2 WHERE id = ?1",
-            params![chat_id, note],
-        )?;
-        Ok(())
-    }
-
     /// Messages lists a chat's messages in the order they were added.
     pub fn messages(&self, chat_id: &str) -> rusqlite::Result<Vec<Message>> {
         let mut statement = self
@@ -257,43 +261,101 @@ impl Store {
             .map(|found| found.is_some())
     }
 
-    /// Has_message reports whether a message ID is already used, which makes sends retryable.
-    pub fn has_message(&self, id: &str) -> rusqlite::Result<bool> {
-        self.conn
-            .query_row("SELECT 1 FROM messages WHERE id = ?1", [id], |_| Ok(()))
-            .optional()
-            .map(|found| found.is_some())
+    #[cfg(test)]
+    pub(crate) fn insert_message(&self, message: &Message) -> rusqlite::Result<()> {
+        insert_message(&self.conn, message)
     }
 
-    /// Insert_message appends a message and marks its chat as active.
-    pub fn insert_message(&self, m: &Message) -> rusqlite::Result<()> {
-        self.conn.execute(
-            "INSERT INTO messages (id, chat_id, role, text, status, reason, created_at_ms,
-                attachments)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    /// Notice_context takes pending completions in insertion order. A pending reply reserves its
+    /// notices, a complete reply retires them, and other outcomes leave them eligible again.
+    /// Untracked or non-completion notices retain the old since-last-user context only.
+    pub fn notice_context(&self, chat_id: &str) -> rusqlite::Result<Vec<NoticeContext>> {
+        let mut statement = self.conn.prepare(
+            "SELECT m.id, m.text, COALESCE(n.outcome = 'completed', 0)
+             FROM messages m
+             LEFT JOIN coding_notices n ON n.notice_id = m.id
+             LEFT JOIN messages reply ON reply.id = n.reply_id
+             WHERE m.chat_id = ?1 AND m.role = 'notice' AND (
+                 (n.outcome = 'completed' AND COALESCE(reply.status, '') NOT IN ('pending', 'complete'))
+                 OR ((n.outcome IS NULL OR n.outcome != 'completed') AND m.rowid > COALESCE(
+                     (SELECT MAX(rowid) FROM messages WHERE chat_id = ?1 AND role = 'user'), 0))
+             ) ORDER BY m.rowid",
+        )?;
+        let rows = statement.query_map([chat_id], |row| {
+            Ok(NoticeContext {
+                id: row.get(0)?,
+                text: row.get(1)?,
+                completed: row.get(2)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Insert_notice atomically records the displayed row and its source. An unknown observation
+    /// isn't terminal and must not suppress a later confirmed result of the same Run.
+    pub fn insert_notice(
+        &mut self,
+        notice: &Message,
+        run: &RunRef,
+        outcome: Outcome,
+    ) -> rusqlite::Result<bool> {
+        let outcome = match outcome {
+            Outcome::Completed => "completed",
+            Outcome::Failed => "failed",
+            Outcome::Unknown => "unknown",
+        };
+        let tx = self.conn.transaction()?;
+        insert_message(&tx, notice)?;
+        let added = tx.execute(
+            "INSERT INTO coding_notices (notice_id, session_id, instance_id, run_id, outcome)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (session_id, instance_id, run_id, outcome) DO NOTHING",
             params![
-                m.id,
-                m.chat_id,
-                m.role,
-                m.text,
-                m.status,
-                m.reason,
-                m.created_at_ms,
-                list(&m.attachments)
+                notice.id,
+                run.session.session_id,
+                run.session.instance_id,
+                run.run_id,
+                outcome
             ],
         )?;
-        self.conn.execute(
-            "UPDATE chats SET updated_at_ms = ?2 WHERE id = ?1",
-            params![m.chat_id, m.created_at_ms],
-        )?;
-        Ok(())
+        if added == 0 {
+            tx.rollback()?;
+            return Ok(false);
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
-    /// Finish_message records a finished reply, whose ID names the message to update, and
-    /// returns the updated message.
-    pub fn finish_message(&self, reply: &Message) -> rusqlite::Result<Message> {
+    /// Insert_turn writes the pair contiguously and associates exactly the notices in its note.
+    pub fn insert_turn(
+        &mut self,
+        user: &Message,
+        reply: &Message,
+        personal: Option<&str>,
+        offered: &[String],
+    ) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        insert_message(&tx, user)?;
+        insert_message(&tx, reply)?;
+        for id in offered {
+            tx.execute(
+                "UPDATE coding_notices SET reply_id = ?2 WHERE notice_id = ?1",
+                params![id, reply.id],
+            )?;
+        }
+        tx.execute(
+            "UPDATE chats SET personalization = ?2 WHERE id = ?1",
+            params![user.chat_id, personal],
+        )?;
+        tx.commit()
+    }
+
+    /// Finish_message records a finished reply and returns the updated message. A refusal
+    /// keeps its visible complete status but does not retire the notices it was offered.
+    pub fn finish_message(&mut self, reply: &Message, refused: bool) -> rusqlite::Result<Message> {
         let id = &reply.id;
-        self.conn.execute(
+        let tx = self.conn.transaction()?;
+        tx.execute(
             "UPDATE messages SET text = ?2, status = ?3, reason = ?4, sources = ?5, images = ?6,
                 activity = ?7
              WHERE id = ?1",
@@ -307,9 +369,40 @@ impl Store {
                 list(&reply.activity)
             ],
         )?;
-        self.conn
-            .query_row("SELECT * FROM messages WHERE id = ?1", [id], message)
+        if refused {
+            tx.execute(
+                "UPDATE coding_notices SET reply_id = NULL WHERE reply_id = ?1",
+                [id],
+            )?;
+        }
+        let reply = tx.query_row("SELECT * FROM messages WHERE id = ?1", [id], message)?;
+        tx.commit()?;
+        Ok(reply)
     }
+}
+
+/// Insert_message appends a row and marks its chat as active within the caller's transaction.
+fn insert_message(conn: &Connection, m: &Message) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO messages (id, chat_id, role, text, status, reason, created_at_ms,
+            attachments)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            m.id,
+            m.chat_id,
+            m.role,
+            m.text,
+            m.status,
+            m.reason,
+            m.created_at_ms,
+            list(&m.attachments)
+        ],
+    )?;
+    conn.execute(
+        "UPDATE chats SET updated_at_ms = ?2 WHERE id = ?1",
+        params![m.chat_id, m.created_at_ms],
+    )?;
+    Ok(())
 }
 
 fn chat(row: &Row) -> rusqlite::Result<Chat> {
@@ -401,6 +494,90 @@ mod tests {
     }
 
     #[test]
+    fn only_offered_notices_retire_and_unsuccessful_replies_release_them() {
+        use reagent::session_api::SessionRef;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("covalent.db");
+        let mut store = Store::open(&path).unwrap();
+        store.create_chat("c", "m", "", None, 1).unwrap();
+        let mut legacy = reply("legacy", "complete");
+        legacy.role = "notice".into();
+        store.insert_message(&legacy).unwrap();
+        let mut run = RunRef {
+            session: SessionRef {
+                session_id: "session".into(),
+                instance_id: "opening".into(),
+            },
+            run_id: "committed-run".into(),
+        };
+        let record = |store: &mut Store, id: &str, run: &RunRef, outcome| {
+            let mut notice = reply(id, "complete");
+            notice.role = "notice".into();
+            store.insert_notice(&notice, run, outcome).unwrap()
+        };
+        assert!(record(&mut store, "unknown", &run, Outcome::Unknown));
+        assert!(record(&mut store, "offered", &run, Outcome::Completed));
+        assert!(!record(&mut store, "duplicate", &run, Outcome::Completed));
+        assert!(store.message("duplicate").unwrap().is_none());
+        run.run_id = "other-run".into();
+        assert!(record(&mut store, "omitted", &run, Outcome::Completed));
+        let pending = |store: &Store| {
+            store
+                .notice_context("c")
+                .unwrap()
+                .into_iter()
+                .map(|n| (n.id, n.completed))
+                .collect::<Vec<_>>()
+        };
+        let offered = ("offered".to_owned(), true);
+        let omitted = ("omitted".to_owned(), true);
+        assert_eq!(
+            pending(&store),
+            [
+                ("legacy".into(), false),
+                ("unknown".into(), false),
+                offered.clone(),
+                omitted.clone()
+            ]
+        );
+
+        let insert = |store: &mut Store, suffix: &str| {
+            let mut user = reply(&format!("user-{suffix}"), "complete");
+            user.role = "user".into();
+            let assistant = reply(&format!("reply-{suffix}"), "pending");
+            store
+                .insert_turn(&user, &assistant, None, std::slice::from_ref(&offered.0))
+                .unwrap();
+            assistant
+        };
+        for (suffix, status, refused) in [
+            ("cancelled", "cancelled", false),
+            ("failed", "failed", false),
+            ("refused", "complete", true),
+        ] {
+            let mut assistant = insert(&mut store, suffix);
+            assert_eq!(pending(&store), std::slice::from_ref(&omitted));
+            assistant.status = status.into();
+            store.finish_message(&assistant, refused).unwrap();
+            assert_eq!(pending(&store), [offered.clone(), omitted.clone()]);
+        }
+        insert(&mut store, "interrupted");
+        assert_eq!(pending(&store), std::slice::from_ref(&omitted));
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(pending(&store), [offered.clone(), omitted.clone()]);
+        let mut assistant = insert(&mut store, "complete");
+        assistant.status = "complete".into();
+        store.finish_message(&assistant, false).unwrap();
+        assert_eq!(pending(&store), std::slice::from_ref(&omitted));
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(pending(&store), [omitted]);
+        assert!(store.message("offered").unwrap().is_some());
+    }
+
+    #[test]
     fn chats_are_listed_by_latest_activity() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("covalent.db")).unwrap();
@@ -431,12 +608,16 @@ mod tests {
             ..Personalization::default()
         };
         {
-            let store = Store::open(&path).unwrap();
+            let mut store = Store::open(&path).unwrap();
             assert_eq!(store.personalization().unwrap(), Personalization::default());
             store.create_chat("c", "m", "", None, 1).unwrap();
             assert_eq!(store.personalization_sent("c").unwrap(), None);
             store.set_personalization(&set).unwrap();
-            store.set_personalization_sent("c", Some("note")).unwrap();
+            let mut user = reply("user", "complete");
+            user.role = "user".into();
+            store
+                .insert_turn(&user, &reply("reply", "pending"), Some("note"), &[])
+                .unwrap();
         }
         let store = Store::open(&path).unwrap();
         assert_eq!(store.personalization().unwrap(), set);
