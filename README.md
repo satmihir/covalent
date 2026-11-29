@@ -175,6 +175,16 @@ which Safari cannot. It has run on one iPhone, with rough edges left. See
 Links to other sites, pictures opened at full size and downloads open in
 Safari, which keeps its own sign-in and asks for the token once too.
 
+The app's icon is the logo, `docs/logo.svg`, drawn at 1024 pixels on white. After
+changing the logo, make the icon again with `rsvg-convert` and ImageMagick:
+
+```bash
+rsvg-convert -w 1024 -h 1024 -b white docs/logo.svg | magick png:- -alpha off ios/Covalent/Assets.xcassets/AppIcon.appiconset/icon.png
+```
+
+The browser tab's icon, `web/public/favicon.svg`, is the same mark without its
+tails and is kept by hand.
+
 With a free Apple ID the app stops opening after 7 days; run it from Xcode
 again. The parts that need no phone are a Swift package with tests:
 

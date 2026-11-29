@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- Two speech bubbles sharing a pair of dots, as two atoms share a pair of electrons. The
+       right bubble is the left one turned half way round the centre. -->
+  <g fill="#2d0e44" stroke="#2d0e44" stroke-width="16" stroke-linejoin="round">
+    <path stroke="none" d="M512 309A240 240 0 1 0 512 715A240 240 0 0 1 512 309Z"/>
+    <polygon points="294.1,723.7 224.2,677.4 191,791"/>
+  </g>
+  <g fill="#5e2edc" stroke="#5e2edc" stroke-width="16" stroke-linejoin="round">
+    <path stroke="none" d="M512 309A240 240 0 1 1 512 715A240 240 0 0 0 512 309Z"/>
+    <polygon points="729.9,300.3 799.8,346.6 833,233"/>
+  </g>
+  <circle cx="463" cy="512" r="38" fill="#2d0e44"/>
+  <circle cx="561" cy="512" r="38" fill="#2d0e44"/>
+</svg>
