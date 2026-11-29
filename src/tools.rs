@@ -6,12 +6,13 @@ use serde_json::{json, Value};
 pub const CODING: &str = "\n\nYou can start coding work on the user's computer, in a separate git \
     worktree on its own branch. The usual backend is re:agent; omit backend for those sessions. \
     Use backend claude-code only when the user explicitly asks for Claude Code, not just a Claude \
-    model. Claude Code is an opt-in, one-shot backend using the locally installed CLI signed in \
-    directly to an Anthropic subscription. It uses the CLI's configured model and effort, not \
+    model. Claude Code is an experimental local opt-in using the installed CLI. Covalent checks \
+    for first-party subscription sign-in in a separate preflight; it cannot guarantee which account \
+    or quota applies when the CLI dispatches. It uses the CLI's configured model and effort, not \
     chat settings or a re:agent catalog model. Omit both model and effort for Claude Code. If it \
     cannot start, explain the reason; never fall back or silently retry. If the CLI reports a \
     verified trust refusal, give the user the exact worktree path to review in the CLI. Retry \
-    the same repository, branch and task only after the user says they approved there and \
+    the same repository, branch, exact task brief and pull request intent only after the user says they approved there and \
     explicitly asks you to retry.\n\n\
     Before session_start, repeat back the backend, repository, session name (the branch), task, \
     and whether to open a pull request. For re:agent include the exact model and effort; ask if \
@@ -49,7 +50,7 @@ fn tool(
 /// the running backend checks the executable, capabilities and auth at start, not here.
 pub fn declarations(models: &str, claude_code_configured: bool) -> Vec<HostTool> {
     let availability = if claude_code_configured {
-        "Claude Code was configured when this chat opened; launch still checks CLI capabilities and subscription sign-in."
+        "Claude Code was configured when this chat opened; launch still checks CLI capabilities and observes subscription sign-in in a separate preflight, not during dispatch."
     } else {
         "Claude Code was not configured when this chat opened. Set COVALENT_CLAUDE_CODE to the absolute path of the installed CLI where Covalent runs."
     };
@@ -106,7 +107,7 @@ pub fn answer(coding: &Coding, call: &HostToolCall) -> (HostToolOutcome, Option<
                 if args.get("model").is_some() || args.get("effort").is_some() {
                     Err("omit model and effort for Claude Code; the local CLI controls them".into())
                 } else {
-                    plain(coding.start_native(text("repo"), text("name"), text("task")))
+                    plain(coding.start_native(text("repo"), text("name"), text("task"), &call.cancelled))
                 }
             }
             Some(_) => Err("unsupported coding backend; omit backend for re:agent or use claude-code".into()),

@@ -264,10 +264,13 @@ Install Anthropic's Claude Code CLI yourself and sign in to it directly with an
 eligible Anthropic subscription under the same OS account that runs Covalent.
 Start Covalent with `COVALENT_CLAUDE_CODE` set to the executable's absolute
 path, for example `COVALENT_CLAUDE_CODE=/Users/me/.local/bin/claude`. Covalent
-never installs the CLI or signs in on your behalf. It checks CLI capabilities
-and authentication at launch; if the CLI or its reported authentication changes
-in a way Covalent cannot verify, the launch is refused. Covalent does not fall
-back to an API key, a proxy, another provider, or re:agent. The child process
+never installs the CLI or signs in on your behalf. Preflight checks the CLI's
+capabilities and requires its auth status to report an eligible first-party
+subscription with no conflicting settings. Auth status and background dispatch
+are separate CLI processes. Login state can change between them; Covalent
+cannot guarantee the active account, provider, or quota at dispatch. Covalent
+supplies no API key, proxy, alternate provider, billing fallback, or re:agent
+fallback. The child process
 starts with a clean environment and receives only the trusted home, fixed
 system tool search path, and locale. Covalent refuses unverifiable settings
 such as settings-supplied environment variables and credential helpers; it
@@ -278,15 +281,17 @@ for a Claude model alone does not select this backend. The chat confirms the
 backend, repository, branch, task and pull request intent before starting. The
 local CLI chooses the model and effort; the chat's model picker and re:agent's
 catalog do not configure it. Existing chats keep their saved instructions and
-tool schemas, so open a new chat to start Claude Code work if your current chat
-predates this feature. The new chat's availability hint records whether
+tool schemas. A chat that predates this feature cannot discover or control
+native sessions; use a new chat. The new chat's availability hint records whether
 the path was configured at creation; actual launch checks still apply.
 
 If Claude Code requires the worktree to be trusted, Covalent reports its exact
 path. Open Claude Code interactively in that directory and review the trust
 prompt yourself. After approving it, ask to retry the same repository, branch
-name and task so Covalent can reuse the reservation. Do not change the branch
-or blindly retry an uncertain start; check the existing session first.
+name, exact task brief and pull request intent. The reservation only admits
+that same brief; a changed brief requires confirming a new branch. Do not
+change the branch in the existing worktree or blindly retry an uncertain start.
+A pre-update reservation without a launch binding can be observed, not retried.
 
 A Claude Code task is one-shot. Use `session_list`, `session_status`, and
 `session_read`, preferably with the stable `native-…` ID, to check on it.
@@ -301,15 +306,18 @@ explicitly ask to stop a verified running task, `session_stop` can request a
 stop; it cannot resume the task. An unresolved start or stop means Covalent
 cannot determine the outcome, not that the task stopped or completed. Check
 locally before taking further action; Covalent does not replay unresolved work.
-Covalent verifies inventory ownership just before using an ID, but the CLI
-provides no atomic verify-and-stop operation. If you are managing the same
-session directly in Claude Code, do not race a Covalent stop.
+Covalent checks inventory twice before dispatch and refuses a changed or
+ambiguous short ID. The CLI provides no atomic verify-and-stop operation, so
+a race remains after the last pre-dispatch observation. Do not make
+simultaneous changes to the same session directly in Claude Code. An exit
+code of zero without corroborating inventory still leaves the stop unresolved.
 
 The worktree is not a sandbox. Claude Code runs as your OS user using its own
 permissions and policies, subject to your account's eligibility, limits, and
 billing. This is not a guarantee of zero charges or a Covalent spending cap.
 This local experiment does not establish that redistribution or a hosted
 integration is permitted, or that usage counts against any particular quota.
+Broader release requires an independent product-policy and billing review.
 Covalent does not bypass Claude Code's trust or permission checks. Requesting a
 pull request is an instruction to the CLI, not authorization to merge or a
 git-level enforcement mechanism. Review the branch and any pull request yourself.

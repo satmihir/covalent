@@ -1,4 +1,9 @@
-//! Narrow process and parsing boundary for the opt-in, subscription-only Claude Code backend.
+//! Process and parsing boundary for the opt-in Claude Code backend.
+//!
+//! Launch requires preflight to observe an eligible first-party subscription in `claude auth
+//! status` and to pass strict settings checks. The status probe and dispatch are separate CLI
+//! invocations; this observation does not guarantee the active account, provider, or quota at
+//! dispatch.
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -13,11 +18,13 @@ use std::os::unix::{
 };
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const TRUSTED_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 const LOCALE: &str = "en_US.UTF-8";
+const LAUNCH_CANCELLED: &str = "Claude Code launch was cancelled before dispatch";
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(20);
 const CONTROL_BYTES: usize = 128 * 1024;
@@ -25,6 +32,8 @@ const INVENTORY_BYTES: usize = 1024 * 1024;
 const SETTINGS_BYTES: usize = 256 * 1024;
 const MAX_PROMPT_BYTES: usize = 32 * 1024;
 const PUBLIC_LOG_BYTES: usize = 12_000;
+const MAX_LOG_INPUT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_LOG_LINE_BYTES: usize = CONTROL_BYTES;
 
 #[cfg(target_os = "macos")]
 const MANAGED_DIR: &str = "/Library/Application Support/ClaudeCode";
@@ -61,7 +70,24 @@ impl fmt::Display for LaunchError {
     }
 }
 
+/// Only `BeforeSpawn` guarantees that the stop command was never started. Check fresh
+/// inventory before interpreting either success or an uncertain result as a stopped session.
+#[derive(Debug)]
+pub enum StopError {
+    BeforeSpawn(String),
+    Uncertain(String),
+}
+
+impl fmt::Display for StopError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BeforeSpawn(message) | Self::Uncertain(message) => f.write_str(message),
+        }
+    }
+}
+
 /// A validated selector cannot be fabricated from a chat-supplied string.
+#[derive(PartialEq, Eq)]
 pub struct Selector<'a>(&'a str);
 
 pub struct Excerpt {
@@ -196,6 +222,10 @@ impl Inventory {
         Ok(Some(row))
     }
 
+    /// Validate the short inventory `id` for `logs` and `stop`. The [agent-view docs] list
+    /// `sessionId` (the full UUID) for `--resume`, not as an exact selector for these commands.
+    ///
+    /// [agent-view docs]: https://code.claude.com/docs/en/agent-view#list-sessions-as-json
     pub fn selector(&self, id: &str) -> Result<Selector<'_>, String> {
         if !safe_short_id(id) {
             return Err("Claude Code session has no safe short ID".into());
@@ -213,7 +243,8 @@ impl Inventory {
                     || other.session_id.as_deref().is_some_and(|uuid| id_collision(id, uuid))
                     // Logs also accepts partial names. Never assume precedence of ID lookup.
                     || other.name.as_deref().is_some_and(|name| {
-                        strip_controls(name).to_ascii_lowercase().contains(id)
+                        name.to_ascii_lowercase().contains(id)
+                            || strip_controls(name).to_ascii_lowercase().contains(id)
                     }))
         }) {
             return Err("Claude Code short ID is not uniquely safe in the full inventory".into());
@@ -279,20 +310,34 @@ impl Cli {
         }
     }
 
-    /// Probe command help and subscription auth without issuing a prompt, signing in, or reading
-    /// any credentials. `cwd` must be the exact directory the native process is launched from.
+    /// Check CLI capabilities and settings and observe the CLI's auth status, without issuing a
+    /// prompt, signing in, or directly reading credentials. Use the exact launch directory.
+    /// Success describes the preflight observation, not the auth state of a later launch.
     pub fn preflight(&self, cwd: &Path) -> Result<(), String> {
         self.check_settings(cwd)?;
         self.check_capabilities(cwd)?;
-        let output = self.control(cwd, &["auth", "status"], CONTROL_BYTES)?;
-        if !output.status.success() || !subscription_auth(&output.stdout, &self.home) {
-            return Err("Claude Code needs a first-party Claude subscription signed in through the official CLI; Console, API-key, and third-party auth are not supported".into());
+        let output = self
+            .control(cwd, &["auth", "status"], CONTROL_BYTES)
+            .map_err(|error| {
+                format!("Could not check Claude Code auth status during preflight: {error}")
+            })?;
+        if !output.status.success() || !subscription_auth(&output.stdout.bytes, &self.home) {
+            return Err("Claude Code auth preflight did not observe an eligible first-party subscription in `claude auth status`. Sign in through the official CLI; Console, API-key, and third-party auth are not accepted".into());
         }
         // Recheck settings after auth status as well, before sending any prompt.
         self.check_settings(cwd)
     }
 
-    pub fn launch(&self, cwd: &Path, label: &str, prompt: &str) -> Result<(), LaunchError> {
+    pub fn launch(
+        &self,
+        cwd: &Path,
+        label: &str,
+        prompt: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<(), LaunchError> {
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(LaunchError::BeforeSpawn(LAUNCH_CANCELLED.into()));
+        }
         if !safe_label(label)
             || prompt.trim().is_empty()
             || prompt.contains('\0')
@@ -309,6 +354,8 @@ impl Cli {
                 &["--bg", "--name", label, "--", prompt],
                 self.launch_timeout,
                 CONTROL_BYTES,
+                ExactOutput::new(CONTROL_BYTES),
+                Some(cancelled),
             )
             .map_err(|error| {
                 if error.spawned {
@@ -323,7 +370,7 @@ impl Cli {
         // A retryable trust refusal must be the complete startup diagnostic on stderr,
         // with no stdout. Never look for it in prompt echoes or scrubbed terminal output.
         if output.status.code() == Some(1)
-            && output.stdout.is_empty()
+            && output.stdout.bytes.is_empty()
             && workspace_not_trusted(&output.stderr, cwd)
         {
             return Err(LaunchError::Trust);
@@ -345,23 +392,49 @@ impl Cli {
         if !output.status.success() {
             return Err("Claude Code did not return an inventory".into());
         }
-        parse_inventory(&output.stdout)
+        parse_inventory(&output.stdout.bytes)
     }
 
     pub fn logs(&self, selector: Selector<'_>, prompt: Option<&str>) -> Result<Excerpt, String> {
         self.capabilities()?;
-        let output = self.control(&self.home, &["logs", selector.0], CONTROL_BYTES)?;
+        let output = self
+            .run(
+                &self.home,
+                &["logs", selector.0],
+                CONTROL_TIMEOUT,
+                CONTROL_BYTES,
+                LogOutput::new(prompt),
+                None,
+            )
+            .map_err(|error| error.message.to_string())?;
         if !output.status.success() {
             return Err("Claude Code could not read logs for this session".into());
         }
-        Ok(sanitize_logs(&output.stdout, prompt))
+        Ok(output.stdout.finish())
     }
 
-    pub fn stop(&self, selector: Selector<'_>) -> Result<(), String> {
-        self.capabilities()?;
-        let output = self.control(&self.home, &["stop", selector.0], CONTROL_BYTES)?;
+    pub fn stop(&self, selector: Selector<'_>) -> Result<(), StopError> {
+        self.capabilities().map_err(StopError::BeforeSpawn)?;
+        let output = self
+            .run(
+                &self.home,
+                &["stop", selector.0],
+                CONTROL_TIMEOUT,
+                CONTROL_BYTES,
+                ExactOutput::new(CONTROL_BYTES),
+                None,
+            )
+            .map_err(|error| {
+                if error.spawned {
+                    StopError::Uncertain(error.message.into())
+                } else {
+                    StopError::BeforeSpawn(error.message.into())
+                }
+            })?;
         if !output.status.success() {
-            return Err("Claude Code did not confirm the stop; recheck inventory".into());
+            return Err(StopError::Uncertain(
+                "Claude Code did not confirm the stop; recheck inventory".into(),
+            ));
         }
         Ok(())
     }
@@ -402,25 +475,39 @@ impl Cli {
         let mut args = command.to_vec();
         args.push("--help");
         let output = self.control(cwd, &args, CONTROL_BYTES)?;
-        let text = strip_controls(&String::from_utf8_lossy(&output.stdout));
+        let text = strip_controls(&String::from_utf8_lossy(&output.stdout.bytes));
         if !output.status.success() || !has_usage(&text, command) {
             return Err(unsupported(feature));
         }
         Ok(text)
     }
 
-    fn control(&self, cwd: &Path, args: &[&str], limit: usize) -> Result<Captured, String> {
-        self.run(cwd, args, CONTROL_TIMEOUT, limit)
-            .map_err(|error| error.message.into())
+    fn control(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        limit: usize,
+    ) -> Result<Captured<ExactOutput>, String> {
+        self.run(
+            cwd,
+            args,
+            CONTROL_TIMEOUT,
+            limit,
+            ExactOutput::new(limit),
+            None,
+        )
+        .map_err(|error| error.message.into())
     }
 
-    fn run(
+    fn run<S: OutputSink>(
         &self,
         cwd: &Path,
         args: &[&str],
         timeout: Duration,
-        limit: usize,
-    ) -> Result<Captured, RunError> {
+        stderr_limit: usize,
+        stdout_sink: S,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Captured<S>, RunError> {
         // Do not use cached capabilities to run a different binary at the same path.
         if self.executable_identity.as_ref().is_some_and(|expected| {
             !fs::symlink_metadata(&self.executable).is_ok_and(|metadata| {
@@ -432,8 +519,8 @@ impl Cli {
                 spawned: false,
             });
         }
-        let (mut stdout, stdout_peer) = capture_stream()?;
-        let (mut stderr, stderr_peer) = capture_stream()?;
+        let (mut stdout, stdout_peer) = capture_stream(stdout_sink)?;
+        let (mut stderr, stderr_peer) = capture_stream(ExactOutput::new(stderr_limit))?;
         let mut command = Command::new(&self.executable);
         command
             .args(args)
@@ -446,48 +533,58 @@ impl Cli {
             .stdout(Stdio::from(OwnedFd::from(stdout_peer)))
             .stderr(Stdio::from(OwnedFd::from(stderr_peer)))
             .process_group(0);
+        let deadline = Instant::now() + timeout;
+        if cancelled.is_some_and(|cancelled| cancelled.load(Ordering::SeqCst)) {
+            return Err(RunError::before_spawn_with(LAUNCH_CANCELLED));
+        }
         let mut child = command.spawn().map_err(|_| RunError::before_spawn())?;
         drop(command);
-        let deadline = Instant::now() + timeout;
         loop {
-            if stdout.drain(limit).is_err() || stderr.drain(limit).is_err() {
-                terminate(child);
-                return Err(RunError::after_spawn(
-                    "Claude Code output was unreadable or exceeded the capture limit",
-                ));
-            }
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    // The original writer is gone. Drain bytes it wrote just before exit, but
-                    // don't wait for EOF: a detached supervisor may have inherited a descriptor.
-                    stdout
-                        .drain(limit)
-                        .and_then(|_| stderr.drain(limit))
-                        .map_err(|_| {
-                            RunError::after_spawn(
-                                "Claude Code output was unreadable or exceeded the capture limit",
-                            )
-                        })?;
-                    return Ok(Captured {
-                        status,
-                        stdout: stdout.bytes,
-                        stderr: stderr.bytes,
-                    });
-                }
-                Ok(None) => {}
+            let status = match child.try_wait() {
+                Ok(status) => status,
                 Err(_) => {
                     terminate(child);
                     return Err(RunError::after_spawn(
                         "Claude Code process status could not be read",
                     ));
                 }
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                terminate(child);
+            };
+            if Instant::now() >= deadline {
+                if status.is_none() {
+                    terminate(child);
+                }
                 return Err(RunError::after_spawn("Claude Code command timed out"));
             }
-            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            let more = match stdout
+                .drain()
+                .and_then(|out| stderr.drain().map(|err| out || err))
+            {
+                Ok(more) => more,
+                Err(_) => {
+                    if status.is_none() {
+                        terminate(child);
+                    }
+                    return Err(RunError::after_spawn(
+                        "Claude Code output was unreadable or exceeded the capture limit",
+                    ));
+                }
+            };
+            // After the child exits, drain queued data but don't wait for EOF: a detached
+            // supervisor may have inherited the descriptor.
+            if !more {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if let Some(status) = status {
+                    if remaining.is_zero() {
+                        return Err(RunError::after_spawn("Claude Code command timed out"));
+                    }
+                    return Ok(Captured {
+                        status,
+                        stdout: stdout.output,
+                        stderr: stderr.output.bytes,
+                    });
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
         }
     }
 
@@ -548,9 +645,9 @@ fn native_binary(magic: [u8; 4]) -> bool {
     }
 }
 
-struct Captured {
+struct Captured<S> {
     status: ExitStatus,
-    stdout: Vec<u8>,
+    stdout: S,
     stderr: Vec<u8>,
 }
 
@@ -561,8 +658,12 @@ struct RunError {
 
 impl RunError {
     fn before_spawn() -> Self {
+        Self::before_spawn_with("could not start the configured native Claude Code executable")
+    }
+
+    fn before_spawn_with(message: &'static str) -> Self {
         Self {
-            message: "could not start the configured native Claude Code executable",
+            message,
             spawned: false,
         }
     }
@@ -575,13 +676,41 @@ impl RunError {
     }
 }
 
-struct CaptureStream {
-    reader: UnixStream,
+trait OutputSink {
+    fn push(&mut self, bytes: &[u8]) -> io::Result<()>;
+}
+
+struct ExactOutput {
     bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl ExactOutput {
+    fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+        }
+    }
+}
+
+impl OutputSink for ExactOutput {
+    fn push(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if self.bytes.len() + bytes.len() > self.limit {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+struct CaptureStream<S> {
+    reader: UnixStream,
+    output: S,
     eof: bool,
 }
 
-fn capture_stream() -> Result<(CaptureStream, UnixStream), RunError> {
+fn capture_stream<S>(output: S) -> Result<(CaptureStream<S>, UnixStream), RunError> {
     let (reader, writer) = UnixStream::pair().map_err(|_| RunError::before_spawn())?;
     reader
         .set_nonblocking(true)
@@ -589,27 +718,34 @@ fn capture_stream() -> Result<(CaptureStream, UnixStream), RunError> {
     Ok((
         CaptureStream {
             reader,
-            bytes: Vec::new(),
+            output,
             eof: false,
         },
         writer,
     ))
 }
 
-impl CaptureStream {
-    fn drain(&mut self, limit: usize) -> io::Result<()> {
+impl<S: OutputSink> CaptureStream<S> {
+    /// A bounded batch lets us check the deadline and stderr even if stdout never runs dry.
+    /// `true` means to poll again promptly rather than sleeping or assuming the buffer is empty.
+    fn drain(&mut self) -> io::Result<bool> {
         let mut buf = [0; 8192];
-        while !self.eof {
+        if self.eof {
+            return Ok(false);
+        }
+        for _ in 0..8 {
             match self.reader.read(&mut buf) {
-                Ok(0) => self.eof = true,
-                Ok(n) if self.bytes.len() + n <= limit => self.bytes.extend_from_slice(&buf[..n]),
-                Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Ok(0) => {
+                    self.eof = true;
+                    return Ok(false);
+                }
+                Ok(n) => self.output.push(&buf[..n])?,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -752,9 +888,11 @@ fn safe_short_id(id: &str) -> bool {
 }
 
 fn id_collision(id: &str, other: &str) -> bool {
-    let other = strip_controls(other).to_ascii_lowercase();
-    let other = other.trim();
-    !other.is_empty() && (other.starts_with(id) || id.starts_with(other))
+    let overlaps = |other: &str| {
+        let other = other.trim();
+        !other.is_empty() && (other.starts_with(id) || id.starts_with(other))
+    };
+    overlaps(&other.to_ascii_lowercase()) || overlaps(&strip_controls(other).to_ascii_lowercase())
 }
 
 fn safe_label(label: &str) -> bool {
@@ -803,11 +941,11 @@ fn workspace_not_trusted(stderr: &[u8], cwd: &Path) -> bool {
 }
 
 fn settings_unreadable() -> String {
-    "Claude Code settings could not be safely verified for subscription-only use".into()
+    "Claude Code settings could not be safely checked against Covalent's rules".into()
 }
 
 fn settings_override() -> String {
-    "Claude Code settings enable an environment, credential, provider, or executable customization that cannot be verified for subscription-only use".into()
+    "Claude Code settings include an unsupported environment, credential, provider, or executable override".into()
 }
 
 fn plain_directory(path: &Path) -> Result<bool, String> {
@@ -1034,20 +1172,23 @@ fn check_workspace_settings(cwd: &Path) -> Result<(), String> {
 
 /// Strip terminal control sequences, not just SGR color. OSC hyperlinks/titles, DCS, APC,
 /// SOS, and PM carry arbitrary payload; none of that payload belongs in a public excerpt.
-fn strip_controls(text: &str) -> String {
-    #[derive(Clone, Copy)]
-    enum State {
-        Text,
-        Escape,
-        Intermediate,
-        Csi,
-        String { osc: bool, esc: bool },
-    }
-    use State::*;
-    let mut state = Text;
-    let mut clean = std::string::String::with_capacity(text.len());
-    for ch in text.chars() {
-        state = match (state, ch) {
+#[derive(Clone, Copy, Default)]
+enum TerminalState {
+    #[default]
+    Text,
+    Escape,
+    Intermediate,
+    Csi,
+    String {
+        osc: bool,
+        esc: bool,
+    },
+}
+
+impl TerminalState {
+    fn pass(&mut self, ch: char) -> bool {
+        use TerminalState::*;
+        *self = match (*self, ch) {
             (String { osc: true, .. }, '\u{7}')
             | (String { .. }, '\u{9c}')
             | (String { esc: true, .. }, '\\') => Text,
@@ -1070,24 +1211,22 @@ fn strip_controls(text: &str) -> String {
             (Csi, _) => Csi,
             (Escape | Intermediate, '\u{20}'..='\u{2f}') => Intermediate,
             (Escape | Intermediate, _) => Text,
-            (Text, '\n' | '\t') => {
-                clean.push(ch);
-                Text
-            }
             (Text, ch) => {
-                if !ch.is_control()
-                    && !matches!(ch,
+                return matches!(ch, '\n' | '\t')
+                    || (!ch.is_control()
+                        && !matches!(ch,
                     '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
                     | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
-                    | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
-                {
-                    clean.push(ch);
-                }
-                Text
+                    | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}'));
             }
         };
+        false
     }
-    clean
+}
+
+fn strip_controls(text: &str) -> String {
+    let mut terminal = TerminalState::default();
+    text.chars().filter(|&ch| terminal.pass(ch)).collect()
 }
 
 fn collapse_space(text: &str) -> String {
@@ -1179,82 +1318,287 @@ fn likely_secret(line: &str) -> bool {
             .any(|word| word.starts_with("sk-") && word.len() >= 16)
 }
 
-fn sanitize_logs(bytes: &[u8], prompt: Option<&str>) -> Excerpt {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return Excerpt {
-            text: "[log withheld: invalid terminal text]".into(),
-            truncated: true,
-        };
-    };
-    let mut text = strip_controls(text);
-    let prompt = prompt
-        .map(strip_controls)
-        .filter(|prompt| !prompt.trim().is_empty());
-    if let Some(prompt) = &prompt {
-        text = text.replace(prompt.trim(), "[prompt redacted]");
-    }
-    let normalized_prompt = prompt.as_deref().map(collapse_space);
-    let prompt_lines: Vec<_> = prompt
-        .as_deref()
-        .unwrap_or_default()
-        .lines()
-        .map(collapse_space)
-        .filter(|line| !line.is_empty())
-        .collect();
-    let mut cleaned = String::with_capacity(text.len());
-    let mut private_key = false;
-    let mut user_block = false;
-    for line in text.lines() {
-        let lower = line.trim_start().to_ascii_lowercase();
-        let normalized = collapse_space(line);
-        let begins_private_key =
-            lower.contains("-----begin ") && lower.contains("private key-----");
-        let ends_private_key = lower.contains("-----end ") && lower.contains("private key-----");
-        let marked_prompt = lower.starts_with(['❯', '»'])
-            || [
-                "user:",
-                "prompt:",
-                "initial prompt:",
-                "input:",
-                "<user>",
-                "<prompt>",
-            ]
-            .iter()
-            .any(|prefix| lower.starts_with(prefix));
-        let known_echo = prompt_lines
-            .iter()
-            .any(|part| normalized == *part || (part.len() >= 8 && normalized.contains(part)))
-            || (normalized.len() >= 12
-                && normalized_prompt
-                    .as_deref()
-                    .is_some_and(|prompt| prompt.contains(&normalized)));
-        let start_user = lower.starts_with("<user>") || lower.starts_with("<prompt>");
-        let end_user = lower.contains("</user>") || lower.contains("</prompt>");
-        if private_key || begins_private_key || likely_secret(line) {
-            if !private_key {
-                cleaned.push_str("[sensitive line redacted]\n");
-            }
-        } else if user_block || marked_prompt || known_echo {
-            if !user_block {
-                cleaned.push_str("[prompt redacted]\n");
-            }
-        } else {
-            cleaned.push_str(line);
-            cleaned.push('\n');
-        }
-        private_key = (private_key || begins_private_key) && !ends_private_key;
-        user_block = (user_block || start_user) && !end_user;
-    }
-    let cleaned = cleaned.trim_end();
-    let mut start = cleaned.len().saturating_sub(PUBLIC_LOG_BYTES);
-    let truncated = start > 0;
-    while !cleaned.is_char_boundary(start) {
+/// Clip only text that is already public. Defer trailing whitespace so a run of blank output
+/// doesn't evict the last useful line. Amortize prefix removal instead of shifting on every line.
+#[derive(Default)]
+struct TextTail {
+    text: String,
+    clipped: bool,
+}
+
+fn tail_start(text: &str, limit: usize) -> usize {
+    let mut start = text.len().saturating_sub(limit);
+    while !text.is_char_boundary(start) {
         start += 1;
     }
-    Excerpt {
-        text: cleaned[start..].into(),
-        truncated,
+    start
+}
+
+impl TextTail {
+    fn push(&mut self, text: &str) {
+        let start = tail_start(text, PUBLIC_LOG_BYTES);
+        if start > 0 {
+            self.text.clear();
+            self.clipped = true;
+        }
+        self.text.push_str(&text[start..]);
+        if self.text.len() > 2 * PUBLIC_LOG_BYTES {
+            self.clip();
+        }
     }
+
+    fn clip(&mut self) {
+        let start = tail_start(&self.text, PUBLIC_LOG_BYTES);
+        if start > 0 {
+            self.text.drain(..start);
+            self.clipped = true;
+        }
+    }
+}
+
+#[derive(Default)]
+struct LineMarkers {
+    begin: bool,
+    end: bool,
+    private_key: bool,
+    end_user: bool,
+}
+
+impl LineMarkers {
+    // Keep enough overlap to detect even a marker split at the oversized-line cutoff.
+    const OVERLAP: usize = "private key-----".len() - 1;
+
+    fn scan(&mut self, lower: &str) {
+        self.begin |= lower.contains("-----begin ");
+        self.end |= lower.contains("-----end ");
+        self.private_key |= lower.contains("private key-----");
+        self.end_user |= lower.contains("</user>") || lower.contains("</prompt>");
+    }
+}
+
+/// Decode and strip controls from the beginning of stdout, keeping state across pipe reads and
+/// all clipping. Keep an entire bounded line for redaction; suppress overlong lines instead of
+/// assuming their suffix is public. Still scan those lines for multi-line redaction markers.
+#[derive(Default)]
+struct LogOutput {
+    seen: usize,
+    invalid: bool,
+    partial: [u8; 4],
+    partial_len: usize,
+    terminal: TerminalState,
+    line: String,
+    line_prefix: String,
+    overflow: Option<LineMarkers>,
+    private_key: bool,
+    user_block: bool,
+    prompt: String,
+    normalized_prompt: String,
+    prompt_lines: Vec<String>,
+    tail: TextTail,
+    whitespace: TextTail,
+}
+
+impl LogOutput {
+    fn new(prompt: Option<&str>) -> Self {
+        let mut output = Self::default();
+        if let Some(prompt) = prompt {
+            // Launches cannot submit a larger prompt. Withhold the excerpt if local state doesn't
+            // honor that invariant: clipping the prompt could make its echo visible.
+            if prompt.len() > MAX_PROMPT_BYTES {
+                output.invalid = true;
+            } else {
+                output.prompt = strip_controls(prompt).trim().into();
+                output.normalized_prompt = collapse_space(&output.prompt);
+                output.prompt_lines = output
+                    .prompt
+                    .lines()
+                    .map(collapse_space)
+                    .filter(|line| !line.is_empty())
+                    .collect();
+            }
+        }
+        output
+    }
+
+    fn push_text(&mut self, text: &str) {
+        for ch in text.chars() {
+            if !self.terminal.pass(ch) {
+                continue;
+            }
+            if ch == '\n' {
+                self.finish_line();
+                continue;
+            }
+            // A leading tag can follow arbitrarily much whitespace. Capture its prefix even
+            // if it starts beyond the line buffer or crosses a scan boundary.
+            if self.line_prefix.len() < "initial prompt:".len()
+                && (!self.line_prefix.is_empty() || !ch.is_whitespace())
+            {
+                self.line_prefix.push(ch);
+            }
+            if self.line.len() + ch.len_utf8() > MAX_LOG_LINE_BYTES {
+                self.overflow
+                    .get_or_insert_with(LineMarkers::default)
+                    .scan(&self.line.to_ascii_lowercase());
+                let mut start = self.line.len().saturating_sub(LineMarkers::OVERLAP);
+                // Round down here to keep *at least* the necessary overlap.
+                while !self.line.is_char_boundary(start) {
+                    start -= 1;
+                }
+                self.line.drain(..start);
+            }
+            self.line.push(ch);
+        }
+    }
+
+    fn finish_line(&mut self) {
+        let overflow = self.overflow.take();
+        let long_line = overflow.is_some();
+        let mut markers = overflow.unwrap_or_default();
+        markers.scan(&self.line.to_ascii_lowercase());
+        let prefix = self.line_prefix.to_ascii_lowercase();
+        let starts_user = prefix.starts_with("<user>") || prefix.starts_with("<prompt>");
+        let starts_key = markers.begin && markers.private_key;
+        let ends_key = markers.end && markers.private_key;
+        if self.private_key || starts_key {
+            if !self.private_key {
+                self.public_line("[sensitive line redacted]");
+            }
+        } else if self.user_block || starts_user {
+            if !self.user_block {
+                self.public_line("[prompt redacted]");
+            }
+        } else if long_line {
+            self.public_line("[overlong log line withheld]");
+        } else {
+            // Temporarily take ownership to reuse the same bounded allocation on each line.
+            let mut line = std::mem::take(&mut self.line);
+            let marked_prompt = prefix.starts_with(['❯', '»'])
+                || ["user:", "prompt:", "initial prompt:", "input:"]
+                    .iter()
+                    .any(|tag| prefix.starts_with(tag));
+            if likely_secret(&line) {
+                self.public_line("[sensitive line redacted]");
+            } else if marked_prompt {
+                self.public_line("[prompt redacted]");
+            } else if !self.prompt.is_empty()
+                && !self.prompt.contains('\n')
+                && line.contains(&self.prompt)
+            {
+                self.public_line(&line.replace(&self.prompt, "[prompt redacted]"));
+            } else if self.is_prompt_echo(&line) {
+                self.public_line("[prompt redacted]");
+            } else {
+                self.public_line(&line);
+            }
+            line.clear();
+            self.line = line;
+        }
+        self.private_key = (self.private_key || starts_key) && !ends_key;
+        self.user_block = (self.user_block || starts_user) && !markers.end_user;
+        self.line.clear();
+        self.line_prefix.clear();
+    }
+
+    fn is_prompt_echo(&self, line: &str) -> bool {
+        if self.prompt.is_empty() {
+            return false;
+        }
+        if let Some((first, rest)) = self.prompt.split_once('\n') {
+            // A verbatim multi-line echo can have surrounding text on its first and last
+            // lines, including when those pieces are too short for the normalized matcher.
+            let last = rest.rsplit('\n').next().unwrap_or(rest);
+            if line.ends_with(first) || line.starts_with(last) {
+                return true;
+            }
+        }
+        let normalized = collapse_space(line);
+        self.prompt_lines
+            .iter()
+            .any(|part| normalized == *part || (part.len() >= 8 && normalized.contains(part)))
+            || (normalized.len() >= 12 && self.normalized_prompt.contains(&normalized))
+    }
+
+    fn public_line(&mut self, line: &str) {
+        let end = line.trim_end().len();
+        if end > 0 {
+            if self.whitespace.clipped {
+                self.tail.text.clear();
+                self.tail.clipped = true;
+            }
+            self.tail.push(&self.whitespace.text);
+            self.whitespace.text.clear();
+            self.whitespace.clipped = false;
+            self.tail.push(&line[..end]);
+        }
+        self.whitespace.push(&line[end..]);
+        self.whitespace.push("\n");
+    }
+
+    fn finish(mut self) -> Excerpt {
+        if self.invalid || self.partial_len > 0 {
+            return Excerpt {
+                text: "[log withheld: invalid terminal text]".into(),
+                truncated: true,
+            };
+        }
+        self.finish_line();
+        self.tail.clip();
+        Excerpt {
+            text: self.tail.text,
+            truncated: self.seen > CONTROL_BYTES || self.tail.clipped,
+        }
+    }
+}
+
+impl OutputSink for LogOutput {
+    fn push(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+        self.seen += bytes.len();
+        if self.seen > MAX_LOG_INPUT_BYTES {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if self.invalid {
+            return Ok(());
+        }
+        // Complete a UTF-8 character split across pipe reads, then validate the rest in bulk.
+        while self.partial_len > 0 && !bytes.is_empty() {
+            self.partial[self.partial_len] = bytes[0];
+            self.partial_len += 1;
+            bytes = &bytes[1..];
+            let partial = self.partial;
+            match std::str::from_utf8(&partial[..self.partial_len]) {
+                Ok(text) => {
+                    self.partial_len = 0;
+                    self.push_text(text);
+                }
+                Err(error) if error.error_len().is_none() => {}
+                Err(_) => {
+                    self.invalid = true;
+                    return Ok(());
+                }
+            }
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(text) => self.push_text(text),
+            Err(error) if error.error_len().is_none() => {
+                let (valid, remaining) = bytes.split_at(error.valid_up_to());
+                self.push_text(std::str::from_utf8(valid).expect("validated UTF-8 prefix"));
+                if !remaining.is_empty() {
+                    self.partial[..remaining.len()].copy_from_slice(remaining);
+                    self.partial_len = remaining.len();
+                }
+            }
+            Err(_) => self.invalid = true,
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+fn sanitize_logs(bytes: &[u8], prompt: Option<&str>) -> Excerpt {
+    let mut output = LogOutput::new(prompt);
+    output.push(bytes).unwrap();
+    output.finish()
 }
 
 #[cfg(test)]
@@ -1293,12 +1637,19 @@ case "$*" in
   'auth status --help') printf '%s\n' 'Usage: claude auth status [options]' '  --text  Format as text instead of JSON';;
   'auth status')
     pwd > "$HOME/auth-cwd";
+    while test -f "$HOME/pause-auth"; do /bin/sleep 0.01; done;
     /bin/cat "$HOME/auth";;
   'agents --json --all') /bin/cat "$HOME/inventory";;
-  'logs a1b2c3d4') printf '\033[31museful result\033[0m\ninitial prompt: private task\nAPI_KEY=not-public\n';;
-  'stop a1b2c3d4') printf '%s\n' "$2" > "$HOME/stopped";;
+  'logs a1b2c3d4')
+    if test -f "$HOME/logs"; then /bin/cat "$HOME/logs";
+    else printf '\033[31museful result\033[0m\ninitial prompt: private task\nAPI_KEY=not-public\n'; fi;;
+  'stop a1b2c3d4')
+    printf '%s\n' "$2" > "$HOME/stopped";
+    if test -f "$HOME/stop-flood"; then /usr/bin/yes 'not public' >&2; fi;
+    if test -f "$HOME/stop-error"; then printf 'not public\n' >&2; exit 1; fi;;
   'slow') /bin/sleep 10;;
   'flood') /usr/bin/yes 'unbounded stderr' >&2;;
+  'stdout-flood') /usr/bin/yes 'unbounded stdout';;
   *)
     if [ "$1" = '--bg' ] && [ "$2" = '--name' ] && [ "$4" = '--' ] && [ "$#" = '5' ]; then
       pwd > "$HOME/launch-cwd";
@@ -1354,7 +1705,12 @@ esac
         assert!(Cli::new("claude".into(), fake.cli.home.clone()).is_err());
         let prompt = "--exec literal text; $(not-a-command)\nsecond line";
         fake.cli
-            .launch(&fake.workspace, "covalent-label", prompt)
+            .launch(
+                &fake.workspace,
+                "covalent-label",
+                prompt,
+                &AtomicBool::new(false),
+            )
             .unwrap();
         let cwd = fake.workspace.canonicalize().unwrap();
         for evidence in ["auth-cwd", "launch-cwd"] {
@@ -1399,6 +1755,66 @@ esac
     }
 
     #[test]
+    fn launch_cancellation_is_checked_before_and_after_preflight() {
+        let fake = Fake::new();
+        let cancelled = AtomicBool::new(true);
+        let launch = || {
+            fake.cli
+                .launch(&fake.workspace, "covalent-label", "test", &cancelled)
+        };
+        assert!(matches!(launch(), Err(LaunchError::BeforeSpawn(ref e)) if e == LAUNCH_CANCELLED));
+        assert!(!fake.file("auth-cwd").exists());
+        assert!(!fake.file("launch-cwd").exists());
+
+        cancelled.store(false, Ordering::SeqCst);
+        fs::write(fake.file("pause-auth"), "").unwrap();
+        std::thread::scope(|scope| {
+            let launch = scope.spawn(launch);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !fake.file("auth-cwd").exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "launch did not reach auth preflight"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            cancelled.store(true, Ordering::SeqCst);
+            fs::remove_file(fake.file("pause-auth")).unwrap();
+            assert!(
+                matches!(launch.join().unwrap(), Err(LaunchError::BeforeSpawn(ref e)) if e == LAUNCH_CANCELLED)
+            );
+        });
+        assert!(!fake.file("launch-cwd").exists());
+        assert!(!fake.file("prompt").exists());
+    }
+
+    #[test]
+    fn stop_distinguishes_definite_pre_spawn_from_uncertain_post_spawn() {
+        let fake = Fake::new();
+        let inventory = fake.cli.inventory().unwrap();
+        let stop = || fake.cli.stop(inventory.selector(SHORT).unwrap());
+
+        fs::create_dir_all(fake.file(".claude")).unwrap();
+        fs::write(fake.file(".claude/settings.json"), "invalid").unwrap();
+        assert!(matches!(stop(), Err(StopError::BeforeSpawn(_))));
+        assert!(!fake.file("stopped").exists());
+        fs::remove_file(fake.file(".claude/settings.json")).unwrap();
+
+        for mode in ["stop-error", "stop-flood"] {
+            fs::write(fake.file(mode), "").unwrap();
+            let error = stop().unwrap_err();
+            assert!(matches!(error, StopError::Uncertain(_)));
+            assert!(!error.to_string().contains("not public"));
+            assert!(fake.file("stopped").exists());
+            fs::remove_file(fake.file(mode)).unwrap();
+            fs::remove_file(fake.file("stopped")).unwrap();
+        }
+        fs::remove_file(&fake.cli.executable).unwrap();
+        assert!(matches!(stop(), Err(StopError::BeforeSpawn(_))));
+        assert!(!fake.file("stopped").exists());
+    }
+
+    #[test]
     fn auth_and_capability_fail_before_launch_and_hide_private_output() {
         for (field, value) in [
             ("loggedIn", json!(false)),
@@ -1416,18 +1832,27 @@ esac
             fs::write(fake.file("auth"), status.to_string()).unwrap();
             let error = fake
                 .cli
-                .launch(&fake.workspace, "covalent-label", "test")
+                .launch(
+                    &fake.workspace,
+                    "covalent-label",
+                    "test",
+                    &AtomicBool::new(false),
+                )
                 .unwrap_err();
-            assert!(
-                matches!(error, LaunchError::BeforeSpawn(ref text) if !text.contains("example.invalid"))
-            );
+            assert!(matches!(error, LaunchError::BeforeSpawn(ref text)
+                    if text.contains("auth preflight did not observe") && !text.contains("example.invalid")));
             assert!(!fake.file("launch-cwd").exists());
         }
         let fake = Fake::new();
         fs::write(fake.file("no-all"), "").unwrap();
         let error = fake
             .cli
-            .launch(&fake.workspace, "covalent-label", "test")
+            .launch(
+                &fake.workspace,
+                "covalent-label",
+                "test",
+                &AtomicBool::new(false),
+            )
             .unwrap_err();
         assert!(
             matches!(error, LaunchError::BeforeSpawn(ref text) if text.contains("complete JSON inventory"))
@@ -1502,13 +1927,23 @@ esac
         let fake = Fake::new();
         fs::write(fake.file("trust-refusal"), "").unwrap();
         assert!(matches!(
-            fake.cli.launch(&fake.workspace, "covalent-label", "test"),
+            fake.cli.launch(
+                &fake.workspace,
+                "covalent-label",
+                "test",
+                &AtomicBool::new(false)
+            ),
             Err(LaunchError::Trust)
         ));
         for mode in ["stdout", "extra"] {
             fs::write(fake.file("trust-refusal"), mode).unwrap();
             assert!(matches!(
-                fake.cli.launch(&fake.workspace, "covalent-label", "test"),
+                fake.cli.launch(
+                    &fake.workspace,
+                    "covalent-label",
+                    "test",
+                    &AtomicBool::new(false)
+                ),
                 Err(LaunchError::Uncertain(_))
             ));
         }
@@ -1516,7 +1951,12 @@ esac
         fs::write(fake.file("unknown-failure"), "").unwrap();
         let error = fake
             .cli
-            .launch(&fake.workspace, "covalent-label", "test")
+            .launch(
+                &fake.workspace,
+                "covalent-label",
+                "test",
+                &AtomicBool::new(false),
+            )
             .unwrap_err();
         assert!(
             matches!(error, LaunchError::Uncertain(ref text) if !text.contains("secret account"))
@@ -1544,14 +1984,28 @@ esac
         let now = Instant::now();
         let timeout = fake
             .cli
-            .run(&fake.workspace, &["slow"], Duration::from_millis(40), 1024)
+            .run(
+                &fake.workspace,
+                &["slow"],
+                Duration::from_millis(40),
+                1024,
+                ExactOutput::new(1024),
+                None,
+            )
             .err()
             .unwrap();
         assert!(timeout.spawned && timeout.message.contains("timed out"));
         assert!(now.elapsed() < Duration::from_secs(2));
         let flood = fake
             .cli
-            .run(&fake.workspace, &["flood"], Duration::from_secs(2), 1024)
+            .run(
+                &fake.workspace,
+                &["flood"],
+                Duration::from_secs(2),
+                1024,
+                ExactOutput::new(1024),
+                None,
+            )
             .err()
             .unwrap();
         assert!(flood.spawned && flood.message.contains("capture limit"));
@@ -1568,7 +2022,12 @@ esac
         assert_eq!(inv.rows[0].state(), "idle");
         assert_eq!(inv.rows[1].state(), "stopped");
         assert!(!inv.rows[1].is_running());
-        assert_eq!(inv.selector(SHORT).unwrap().0, SHORT);
+        let reobserved =
+            parse_inventory(&serde_json::to_vec(&json!([target, stopped])).unwrap()).unwrap();
+        let selector = inv.selector(SHORT).unwrap();
+        assert_eq!(selector.0, SHORT);
+        assert!(selector == reobserved.selector(SHORT).unwrap());
+        assert!(selector != reobserved.selector("12345678").unwrap());
         assert!(inv.selector(UUID).is_err());
         assert!(inv.selector("--all").is_err());
         assert!(inv.selector("a1b2").is_err());
@@ -1578,6 +2037,8 @@ esac
             json!({"kind":"interactive","cwd":"/other","id":"a1b2"}),
             json!({"kind":"unfamiliar","cwd":"/other","sessionId":"A1B2C3D4-aaaa-4000-a000-0123456789ab"}),
             json!({"kind":"unfamiliar","cwd":"/other","name":"job A1B2C3D4 refactor"}),
+            json!({"kind":"unfamiliar","cwd":"/other","name":"job \u{1b}]0;A1B2C3D4\u{7} refactor"}),
+            json!({"kind":"unfamiliar","cwd":"/other","name":"job A1B2\u{1b}[0mC3D4 refactor"}),
         ] {
             let inv =
                 parse_inventory(&serde_json::to_vec(&json!([target, other])).unwrap()).unwrap();
@@ -1622,6 +2083,106 @@ esac
             let inv = parse_inventory(&serde_json::to_vec(&json!([row])).unwrap()).unwrap();
             assert!(inv.managed("target", cwd, None).is_err());
         }
+    }
+
+    #[test]
+    fn verbose_logs_return_the_public_tail_without_losing_redaction_context() {
+        let fake = Fake::new();
+        let inventory = fake.cli.inventory().unwrap();
+        let raw = format!(
+            "early public line\n{fill}\u{1b}]0;{osc}opaque OSC payload\u{1b}\\\nfresh public line\n\
+             <prompt>\n{fill}opaque prompt payload\n</prompt>\n\
+             -----BEGIN OPENSSH PRIVATE KEY-----\n{fill}opaque key body\n-----END OPENSSH PRIVATE KEY-----\n\
+             password={long}opaque long line payload\n\u{1b}[31mfinal useful line é\u{1b}[0m\n{blank}",
+            fill = "verbose line\n".repeat(CONTROL_BYTES / "verbose line\n".len()),
+            osc = "control payload\n".repeat(CONTROL_BYTES / "control payload\n".len()),
+            long = "x".repeat(CONTROL_BYTES + 100),
+            blank = " \t\n".repeat(PUBLIC_LOG_BYTES),
+        );
+        assert!(raw.len() > CONTROL_BYTES);
+        fs::write(fake.file("logs"), raw).unwrap();
+        let excerpt = fake
+            .cli
+            .logs(inventory.selector(SHORT).unwrap(), None)
+            .unwrap();
+        assert!(excerpt.truncated);
+        assert!(excerpt.text.len() <= PUBLIC_LOG_BYTES);
+        assert!(excerpt.text.contains("fresh public line"));
+        assert!(excerpt.text.contains("[overlong log line withheld]"));
+        assert!(excerpt.text.ends_with("final useful line é"));
+        for withheld in [
+            "early public line",
+            "opaque",
+            "control payload",
+            "password=",
+            "\u{1b}",
+        ] {
+            assert!(
+                !excerpt.text.contains(withheld),
+                "unexpected excerpt content: {withheld}"
+            );
+        }
+    }
+
+    #[test]
+    fn log_decoder_preserves_split_controls_utf8_and_overlong_line_markers() {
+        let raw = format!(
+            "\u{9d}0;hidden title\u{9c}\u{1b}Pguest payload\u{1b}\\ok é\n\
+             {pad}-----BEGIN OPENSSH PRIVATE KEY-----\nopaque key body\n-----END OPENSSH PRIVATE KEY-----\n\
+             {space}<USER>\nopaque prompt body\n{pad}</USER>\nsafe final line",
+            pad = "x".repeat(MAX_LOG_LINE_BYTES - 4),
+            space = " ".repeat(MAX_LOG_LINE_BYTES),
+        );
+        let mut capture = LogOutput::new(None);
+        for chunk in raw.as_bytes().chunks(1) {
+            capture.push(chunk).unwrap();
+        }
+        let excerpt = capture.finish();
+        assert!(excerpt.truncated);
+        assert_eq!(
+            excerpt.text,
+            "ok é\n[sensitive line redacted]\n[prompt redacted]\nsafe final line"
+        );
+
+        let mut invalid = LogOutput::new(None);
+        invalid.push(b"safe first line\n\xc2").unwrap();
+        assert_eq!(
+            invalid.finish().text,
+            "[log withheld: invalid terminal text]"
+        );
+    }
+
+    #[test]
+    fn streaming_stdout_still_checks_deadline_and_keeps_exact_capture_bounds() {
+        let fake = Fake::new();
+        let now = Instant::now();
+        let error = fake
+            .cli
+            .run(
+                &fake.workspace,
+                &["stdout-flood"],
+                Duration::from_millis(40),
+                CONTROL_BYTES,
+                LogOutput::new(None),
+                None,
+            )
+            .err()
+            .unwrap();
+        assert!(error.spawned && error.message.contains("timed out"));
+        assert!(now.elapsed() < Duration::from_secs(2));
+        let error = fake
+            .cli
+            .run(
+                &fake.workspace,
+                &["stdout-flood"],
+                Duration::from_secs(2),
+                1024,
+                ExactOutput::new(1024),
+                None,
+            )
+            .err()
+            .unwrap();
+        assert!(error.spawned && error.message.contains("capture limit"));
     }
 
     #[test]

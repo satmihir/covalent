@@ -107,6 +107,7 @@ pub struct NativeSession {
     pub phase: NativePhase,
     pub cli_id: Option<String>,
     pub revision: i64,
+    pub launch_digest: Option<Vec<u8>>,
 }
 
 fn native_session(row: &Row<'_>) -> rusqlite::Result<NativeSession> {
@@ -130,6 +131,7 @@ fn native_session(row: &Row<'_>) -> rusqlite::Result<NativeSession> {
         phase,
         cli_id: row.get(6)?,
         revision: row.get(7)?,
+        launch_digest: row.get(8)?,
     })
 }
 
@@ -181,12 +183,36 @@ impl NativeStore {
         label: &str,
         repo: &str,
         branch: &str,
+        digest: &[u8],
     ) -> rusqlite::Result<bool> {
         self.0
             .execute(
-                "INSERT INTO native_sessions (id, label, repo, branch, phase)
-             VALUES (?1, ?2, ?3, ?4, 'preparing') ON CONFLICT(repo, branch) DO NOTHING",
-                [id, label, repo, branch],
+                "INSERT INTO native_sessions (id, label, repo, branch, phase, launch_digest)
+                 VALUES (?1, ?2, ?3, ?4, 'preparing', ?5) ON CONFLICT(repo, branch) DO NOTHING",
+                params![id, label, repo, branch, digest],
+            )
+            .map(|n| n == 1)
+    }
+
+    /// Only the caller that reserved this ID may discard it on a known pre-launch error.
+    /// This releases the registry name, not any files, worktrees, or branches.
+    pub fn release_preparation(&self, id: &str) -> rusqlite::Result<bool> {
+        self.0.execute(
+            "DELETE FROM native_sessions
+             WHERE id = ?1 AND phase = 'preparing' AND revision = 0 AND worktree IS NULL AND cli_id IS NULL",
+            [id],
+        ).map(|n| n == 1)
+    }
+
+    /// The launch claim independently requires the same immutable digest and phase/revision.
+    /// An old row without a digest can be observed but can never admit a new dispatch.
+    pub fn claim_launch(&self, session: &NativeSession, digest: &[u8]) -> rusqlite::Result<bool> {
+        self.0
+            .execute(
+                "UPDATE native_sessions SET phase = 'launch_unresolved', revision = revision + 1
+             WHERE id = ?1 AND phase = ?2 AND revision = ?3 AND launch_digest = ?4
+               AND phase IN ('ready', 'trust_required') AND cli_id IS NULL",
+                params![session.id, session.phase.as_str(), session.revision, digest],
             )
             .map(|n| n == 1)
     }
@@ -283,6 +309,7 @@ impl Store {
             ("messages", "attachments", "TEXT"),
             ("chats", "personalization", "TEXT"),
             ("chats", "effort", "TEXT"),
+            ("native_sessions", "launch_digest", "BLOB"),
         ] {
             let columns: Vec<String> = conn
                 .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?

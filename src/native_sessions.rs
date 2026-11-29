@@ -1,10 +1,12 @@
 //! Covalent ownership and launch admission. The CLI inventory is evidence, not a session store.
-use crate::native_cli::{Cli, Inventory, InventoryRow, LaunchError};
+use crate::native_cli::{Cli, Inventory, InventoryRow, LaunchError, StopError};
 use crate::repos;
 use crate::store::{NativePhase as Phase, NativeSession, NativeStore};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -52,7 +54,14 @@ impl Native {
         Ok((rows, count))
     }
 
-    pub fn start(&self, repo: &str, branch: &str, task: &str) -> Result<Value, String> {
+    pub fn start(
+        &self,
+        repo: &str,
+        branch: &str,
+        task: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<Value, String> {
+        check_cancelled(cancelled)?;
         let cli = self.cli()?;
         let prompt = format!("{task}\n\n{}", crate::coding::NOTE);
         if prompt.len() > 32 * 1024 || prompt.contains('\0') {
@@ -60,17 +69,23 @@ impl Native {
         }
         let (owner, name) = repos::repo(repo)?;
         let repo = format!("{owner}/{name}");
+        let digest = launch_digest(&repo, branch, &prompt);
         let db = self.db()?;
         let session = match db.for_branch(&repo, branch).map_err(db_error)? {
             Some(existing) => existing,
             None => {
                 cli.capabilities()?;
+                check_cancelled(cancelled)?;
                 let id = format!("native-{}", reagent::types::new_id());
                 let label = format!("covalent-{}", reagent::types::new_id());
-                if !db.reserve(&id, &label, &repo, branch).map_err(db_error)? {
+                if !db
+                    .reserve(&id, &label, &repo, branch, &digest)
+                    .map_err(db_error)?
+                {
                     return Err("This branch already has a Claude Code reservation; use session_list or session_status".into());
                 }
                 let prepare = || -> Result<_, String> {
+                    check_cancelled(cancelled)?;
                     let path = repos::add_worktree(&self.data, &repo, branch)?;
                     let canonical = path
                         .canonicalize()
@@ -89,30 +104,48 @@ impl Native {
                         phase: Phase::Ready,
                         cli_id: None,
                         revision: 1,
+                        launch_digest: Some(digest.to_vec()),
                     })
                 };
-                prepare().map_err(|e| format!("Could not prepare Claude Code reservation {id}: {e}. No Claude Code launch was attempted; the reservation was kept for inspection."))?
+                match prepare() {
+                    Ok(session) => session,
+                    Err(e) => {
+                        // Even if git left files behind (e.g. a timed-out worktree add), no
+                        // native command was attempted. Release only our registry row.
+                        let release = if db.release_preparation(&id).unwrap_or(false) {
+                            "The reservation was released; any files were left untouched."
+                        } else {
+                            "The reservation could not be released safely; inspect it before retrying."
+                        };
+                        return Err(format!("Could not prepare Claude Code reservation {id}: {e}. No Claude Code launch was attempted. {release}"));
+                    }
+                }
             }
         };
         let id = &session.id;
         if !matches!(session.phase, Phase::Ready | Phase::Trust) {
             return Err(format!("Claude Code reservation {id} already exists ({}); use session_status or session_read. It will not be relaunched.", session.phase.as_str()));
         }
+        match session.launch_digest.as_deref() {
+            None => return Err(format!("Claude Code reservation {id} predates launch binding and cannot be retried. Leave it untouched and confirm a new branch for any new task.")),
+            Some(stored) if stored != digest => return Err(format!("Claude Code reservation {id} is bound to a different launch brief. Retry only the same task and pull request intent; no Claude Code launch was attempted.")),
+            Some(_) => {}
+        }
+        check_cancelled(cancelled)?;
         let worktree = self.worktree(&session)?;
         cli.preflight(worktree)
             .map_err(|e| format!("Reservation {id}: {e}"))?;
+        check_cancelled(cancelled)?;
         let before = cli.inventory()?;
         if before.conflicts(&session.label, worktree) {
             return Err(format!("Inventory already has an entry for the label or worktree of {id}; refusing to launch or attach."));
         }
         // Recheck after the CLI probes, especially on an interactive-trust retry.
         self.worktree(&session)?;
+        check_cancelled(cancelled)?;
         // Set launch intent before the external side effect. A crash after this point must
         // reconcile, never retry by absence. A confirmed trust refusal is the sole exception.
-        if !db
-            .transition(id, session.revision, session.phase, Phase::Launching, None)
-            .map_err(db_error)?
-        {
+        if !db.claim_launch(&session, &digest).map_err(db_error)? {
             return Err(format!("Claude Code reservation {id} changed concurrently; use session_status, do not relaunch"));
         }
         if let Ok(mut prompts) = self.prompts.lock() {
@@ -121,7 +154,7 @@ impl Native {
             }
             prompts.push_back((id.clone(), prompt.clone()));
         }
-        let result = cli.launch(worktree, &session.label, &prompt);
+        let result = cli.launch(worktree, &session.label, &prompt, cancelled);
         if matches!(result, Err(LaunchError::Trust))
             && cli
                 .inventory()
@@ -136,10 +169,10 @@ impl Native {
                 )
                 .map_err(db_error)?
         {
-            return Err(format!("Claude Code requires trust for {}. Open the official Claude Code CLI interactively in that exact folder, approve trust if you trust the project, then explicitly retry session_start for the same repo and branch ({id}). Covalent has not changed trust settings.", worktree.display()));
+            return Err(format!("Claude Code requires trust for {}. Open the official Claude Code CLI interactively in that exact folder, approve trust if you trust the project, then explicitly retry session_start with the same repo, branch, task, and pull request intent ({id}). Covalent has not changed trust settings.", worktree.display()));
         }
         if let Err(LaunchError::BeforeSpawn(e)) = &result {
-            if db
+            let restored = db
                 .transition(
                     id,
                     session.revision + 1,
@@ -147,10 +180,15 @@ impl Native {
                     session.phase,
                     None,
                 )
-                .map_err(db_error)?
-            {
-                return Err(format!("Reservation {id}: {e}"));
-            }
+                .unwrap_or(false);
+            let note = if restored {
+                ""
+            } else {
+                " The registry could not restore the prior phase; inspect it with session_status."
+            };
+            return Err(format!(
+                "Reservation {id}: {e} No background command was dispatched by this request.{note}"
+            ));
         }
         // Inventory can lag a successful background launch. On error, observe once now;
         // later status/read can reconcile even if the server restarted in this window.
@@ -371,7 +409,7 @@ impl Native {
         if !entry.is_running() {
             return Err("Claude Code inventory does not verify that the bound session is running; nothing was stopped".into());
         }
-        let selector = inventory.selector(&entry.id)?;
+        inventory.selector(&entry.id)?;
         if !db
             .transition(
                 &session.id,
@@ -384,12 +422,68 @@ impl Native {
         {
             return Err("Claude Code session changed concurrently; no stop was sent".into());
         }
-        cli.stop(selector).map_err(|e| {
-            format!(
-                "Claude Code stop is unresolved for {}: {e}. Do not assume it stopped.",
-                session.id
-            )
-        })?;
+        let dispatch = || {
+            let worktree = self.worktree(session).map_err(StopError::BeforeSpawn)?;
+            // Re-observe after claiming the stop. In particular, never use a short ID
+            // that was reassigned or became ambiguous while Covalent was claiming it.
+            let fresh = cli.inventory().map_err(StopError::BeforeSpawn)?;
+            let latest = fresh
+                .managed(&session.label, worktree, Some(bound_id))
+                .map_err(StopError::BeforeSpawn)?
+                .ok_or_else(|| {
+                    StopError::BeforeSpawn("The managed session is no longer visible".into())
+                })?;
+            if latest.id != entry.id || latest.pid != entry.pid || !latest.is_running() {
+                return Err(StopError::BeforeSpawn(
+                    "The verified Claude Code session changed before stop".into(),
+                ));
+            }
+            let selector = fresh.selector(&latest.id).map_err(StopError::BeforeSpawn)?;
+            cli.stop(selector)
+        };
+        match dispatch() {
+            Ok(()) => {}
+            Err(StopError::BeforeSpawn(e)) => {
+                let restored = db
+                    .transition(
+                        &session.id,
+                        session.revision + 1,
+                        Phase::Stopping,
+                        Phase::Bound,
+                        None,
+                    )
+                    .unwrap_or(false);
+                let note = if restored {
+                    ""
+                } else {
+                    " The registry could not restore the prior phase; inspect it with session_status."
+                };
+                return Err(format!("No Claude Code stop was dispatched: {e}.{note}"));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Claude Code stop is unresolved for {}: {e}. Do not assume it stopped.",
+                    session.id
+                ))
+            }
+        }
+        // Exit zero is necessary but not sufficient: require the same retained entry
+        // without live metadata (or explicitly stopped). Absence alone is not evidence.
+        let confirmed = cli.inventory().is_ok_and(|after| {
+            after
+                .managed(&session.label, worktree, Some(bound_id))
+                .is_ok_and(|row| {
+                    row.is_some_and(|row| {
+                        row.id == entry.id
+                            && !row.pid.is_some_and(|pid| pid > 0)
+                            && (row.state() == "stopped"
+                                || (row.state.is_none() && row.status.is_none()))
+                    })
+                })
+        });
+        if !confirmed {
+            return Err(format!("Claude Code stop is unresolved for {}: the command returned success, but inventory did not confirm the bound session was stopped.", session.id));
+        }
         if !db
             .transition(
                 &session.id,
@@ -407,7 +501,7 @@ impl Native {
         value["state"] = json!("stopped");
         value["observed_at_ms"] = json!(now_ms());
         value["note"] =
-            json!("CLI acknowledged explicit stop; this does not mean the task completed.");
+            json!("The CLI acknowledged explicit stop and inventory no longer shows the bound session running; this does not mean the task completed.");
         Ok(value)
     }
 }
@@ -418,6 +512,29 @@ fn summary(session: &NativeSession) -> Value {
         "name": session.branch, "branch": session.branch, "folder": session.worktree,
         "phase": session.phase.as_str(),
     })
+}
+
+fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
+    if cancelled.load(Ordering::Acquire) {
+        Err(
+            "Claude Code start was cancelled before dispatch; no background process was launched"
+                .into(),
+        )
+    } else {
+        Ok(())
+    }
+}
+
+fn launch_digest(repo: &str, branch: &str, prompt: &str) -> [u8; 32] {
+    // PR intent is in the approved task brief. Hash the exact framed prompt sent to the CLI,
+    // plus the versioned backend/model policy and scope. Length framing avoids concatenation
+    // ambiguity. Different bytes fail closed, even if the caller means the same thing.
+    let mut hash = Sha256::new();
+    for field in ["covalent/claude-code/cli-defaults/v1", repo, branch, prompt] {
+        hash.update((field.len() as u64).to_be_bytes());
+        hash.update(field.as_bytes());
+    }
+    hash.finalize().into()
 }
 
 fn db_error(_: rusqlite::Error) -> String {
@@ -433,4 +550,4 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 #[path = "native_sessions_test.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -42,7 +42,7 @@ pub struct Coding {
     pub launcher: Vec<OsString>,
     /// idle_exit is how long a coding Session's process stays with nothing to do, such as `10m`.
     pub idle_exit: String,
-    native: Native,
+    native: Option<Native>,
 }
 
 /// Begun is a Run that a tool started in a coding Session, for its chat to watch.
@@ -90,11 +90,28 @@ impl Coding {
     pub fn new(data: PathBuf) -> Self {
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("covalent"));
         Self {
-            native: Native::new(data.clone()),
+            native: Some(Native::new(data.clone())),
             data,
             launcher: vec![exe.into(), "reagent".into()],
             idle_exit: "10m".into(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_native_fixture(data: PathBuf, native: Native) -> Self {
+        Self {
+            native: Some(native),
+            ..Self::new(data)
+        }
+    }
+
+    /// Bind a tool handler to the backends declared by this chat's own schema.
+    pub(crate) fn for_chat(&self, supports_native: bool) -> Self {
+        let mut coding = self.clone();
+        if !supports_native {
+            coding.native = None;
+        }
+        coding
     }
 
     /// List names the newest coding Sessions on this machine, working ones first, including
@@ -104,8 +121,12 @@ impl Coding {
         sessions.sort_by_key(|s| s.state != "working");
         // Leave room for both backends without shrinking the legacy list when there are no
         // native sessions. Each backend can fill space the other backend doesn't need.
-        let native_limit = LISTED - sessions.len().min(LISTED / 2);
-        let (mut rows, native_count) = self.native.list(native_limit)?;
+        let (mut rows, native_count) = if let Some(native) = &self.native {
+            let native_limit = LISTED - sessions.len().min(LISTED / 2);
+            native.list(native_limit)?
+        } else {
+            (Vec::new(), 0)
+        };
         rows.extend(
             sessions
                 .iter()
@@ -132,8 +153,8 @@ impl Coding {
     /// Status describes one coding Session: its state, its latest reply, its recent tool
     /// calls, and what git says about its worktree.
     pub fn status(&self, which: &str) -> Result<Value, String> {
-        if let Some(session) = self.find_native(which)? {
-            return self.native.status(&session);
+        if let Some((native, session)) = self.find_native(which)? {
+            return native.status(&session);
         }
         let s = self.find(which)?;
         let page = read_saved_entries(&s.saved.session_id, None, 100).map_err(|e| e.message)?;
@@ -167,8 +188,8 @@ impl Coding {
 
     /// Read pages back through a Session's history, newest last, from `before` when given.
     pub fn read(&self, which: &str, before: Option<u64>) -> Result<Value, String> {
-        if let Some(session) = self.find_native(which)? {
-            return self.native.read(&session, before);
+        if let Some((native, session)) = self.find_native(which)? {
+            return native.read(&session, before);
         }
         let s = self.find(which)?;
         let page = read_saved_entries(&s.saved.session_id, before, 30).map_err(|e| e.message)?;
@@ -196,12 +217,21 @@ impl Coding {
         }))
     }
 
-    pub fn start_native(&self, repo: &str, name: &str, task: &str) -> Result<Value, String> {
+    pub fn start_native(
+        &self,
+        repo: &str,
+        name: &str,
+        task: &str,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<Value, String> {
+        let native = self.native.as_ref().ok_or(
+            "This chat's coding tools do not support Claude Code; use a new chat for that backend",
+        )?;
         session_name(name)?;
         if task.trim().is_empty() {
             return Err("the task is empty".into());
         }
-        self.native.start(repo, name, task)
+        native.start(repo, name, task, cancelled)
     }
 
     /// Start makes a worktree on a new branch `name` in `repo`, starts a Session there with
@@ -290,8 +320,8 @@ impl Coding {
 
     /// Stop cancels the Run a coding Session is working on and waits until it has stopped.
     pub fn stop(&self, which: &str) -> Result<Value, String> {
-        if let Some(session) = self.find_native(which)? {
-            return self.native.stop(&session);
+        if let Some((native, session)) = self.find_native(which)? {
+            return native.stop(&session);
         }
         let s = self.find(which)?;
         let id = &s.saved.session_id;
@@ -357,21 +387,24 @@ impl Coding {
     }
 
     /// Exact stable IDs win. Names must be unique across both backends.
-    fn find_native(&self, which: &str) -> Result<Option<NativeSession>, String> {
+    fn find_native(&self, which: &str) -> Result<Option<(&Native, NativeSession)>, String> {
+        let Some(backend) = &self.native else {
+            return Ok(None);
+        };
         let which = which.trim();
-        let mut native = self.native.find(which)?;
+        let mut native = backend.find(which)?;
         if native.is_empty() {
             return Ok(None);
         }
         if let Some(i) = native.iter().position(|s| s.id == which) {
-            return Ok(Some(native.swap_remove(i)));
+            return Ok(Some((backend, native.swap_remove(i))));
         }
         let legacy = self.sessions()?;
         if legacy.iter().any(|s| s.saved.session_id == which) {
             return Ok(None);
         }
         if native.len() == 1 && !legacy.iter().any(|s| s.matches(which)) {
-            return Ok(native.pop());
+            return Ok(native.pop().map(|session| (backend, session)));
         }
         Err(format!(
             "Several sessions match {which}; use the exact session_id from session_list"
@@ -733,7 +766,7 @@ fn last_line(path: &Path) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -806,7 +839,11 @@ mod tests {
                 "session_send",
                 json!({"session":"fix-it","message":"SECOND_TEST_TURN"}),
             )),
-            _ => None,
+            input if input.contains("LIST_TEST_SESSIONS") => Some(("session_list", json!({}))),
+            _ => last
+                .and_then(|input| input["content"][0]["text"].as_str())
+                .and_then(|text| text.strip_prefix("STOP_TEST_SESSION "))
+                .map(|target| ("session_stop", json!({"session":target}))),
         };
         if let Some((name, args)) = call {
             let advertised = request["tools"].as_array().is_some_and(|tools| {
@@ -847,7 +884,7 @@ mod tests {
 
     /// Isolated reruns a test in a child process with its own HOME under /tmp, which keeps
     /// socket paths short enough for macOS, against a loopback server playing the model.
-    fn isolated(name: &str) -> Option<PathBuf> {
+    pub(crate) fn isolated(name: &str) -> Option<PathBuf> {
         if let Some(root) = std::env::var_os(CHILD) {
             return Some(root.into());
         }
@@ -883,6 +920,7 @@ mod tests {
             .env("OPENAI_API_KEY", "offline-coding-fixture")
             .env("REAGENT_OPENAI_BASE_URL", &endpoint)
             .env("REAGENT_OPENAI_AUTH", "key")
+            .env_remove("API_PROXY_URL")
             .env("GIT_CONFIG_GLOBAL", root.path().join("gitconfig"))
             .output()
             .unwrap();
@@ -908,10 +946,10 @@ mod tests {
         crate::store::Store::open(&db).unwrap();
         let registry = crate::store::NativeStore::open(&db).unwrap();
         registry
-            .reserve("native-demo", "covalent-a", "me/repo", "ship")
+            .reserve("native-demo", "covalent-a", "me/repo", "ship", &[0; 32])
             .unwrap();
         registry
-            .reserve("native-other", "covalent-b", "other/repo", "ship")
+            .reserve("native-other", "covalent-b", "other/repo", "ship", &[0; 32])
             .unwrap();
         let coding = Coding::new(dir.path().into());
         for which in ["native-demo", "me/repo/ship"] {
@@ -962,7 +1000,7 @@ mod tests {
         );
         let exe = std::env::current_exe().unwrap();
         Coding {
-            native: Native::new(data.clone()),
+            native: Some(Native::new(data.clone())),
             data,
             launcher: [
                 exe.as_os_str(),

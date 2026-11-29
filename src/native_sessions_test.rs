@@ -13,13 +13,25 @@ case "$*" in
   'logs --help') printf 'Usage: claude logs [options] <id>\n';;
   'stop --help') printf 'Usage: claude stop [options] <id>\n';;
   'auth status --help') printf 'Usage: claude auth status [options]\n  --json  JSON\n';;
-  'auth status'|'auth status --json') cat "$HOME/auth";;
+  'auth status'|'auth status --json')
+    if [ -f "$HOME/delay-auth" ]; then
+      echo waiting > "$HOME/auth-waiting"
+      for i in $(seq 1 100); do
+        if [ -f "$HOME/auth-go" ]; then break; fi
+        sleep .02
+      done
+    fi
+    cat "$HOME/auth";;
   'agents --json --all')
     if [ ! -f "$HOME/entry" ]; then printf '[]'; exit 0; fi
     IFS= read -r label < "$HOME/entry"
     cwd=$(cat "$HOME/cwd")
     id=$(cat "$HOME/id")
     status=$(cat "$HOME/state")
+    if [ -f "$HOME/replace-on-second-observation" ]; then
+      if [ -f "$HOME/first-observation" ]; then id=feedface
+      else echo seen > "$HOME/first-observation"; fi
+    fi
     if [ "$status" = stopped ]; then
       printf '[{"id":"%s","name":"%s","cwd":"%s","kind":"background"}]' "$id" "$label" "$cwd"
     else
@@ -41,6 +53,7 @@ case "$*" in
   'stop deadbeef')
     echo stop >> "$HOME/calls"
     if [ -f "$HOME/stop-error" ]; then exit 1; fi
+    if [ -f "$HOME/stop-no-effect" ]; then exit 0; fi
     printf 'stopped' > "$HOME/state";;
   *) exit 22;;
 esac
@@ -48,9 +61,9 @@ esac
 
 const GOOD_AUTH: &str = r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"max","email":"private@example.invalid"}"#;
 
-struct Fixture {
+pub(crate) struct Fixture {
     _root: TempDir,
-    data: PathBuf,
+    pub(crate) data: PathBuf,
     home: PathBuf,
     cli: PathBuf,
 }
@@ -69,7 +82,7 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         let cli = root.path().join("claude");
@@ -112,10 +125,10 @@ impl Fixture {
         this
     }
 
-    fn write(&self, name: &str, data: &str) {
+    pub(crate) fn write(&self, name: &str, data: &str) {
         fs::write(self.home.join(name), data).unwrap();
     }
-    fn native(&self) -> Native {
+    pub(crate) fn native(&self) -> Native {
         Native {
             data: self.data.clone(),
             cli: Ok(Cli::for_test(
@@ -126,13 +139,21 @@ impl Fixture {
             prompts: Default::default(),
         }
     }
-    fn row(&self, native: &Native) -> NativeSession {
+    pub(crate) fn row(&self, native: &Native) -> NativeSession {
         native.find("ship-it").unwrap().pop().unwrap()
     }
-    fn start(&self, native: &Native) -> Result<Value, String> {
-        native.start("me/repo", "ship-it", "Original task")
+    pub(crate) fn start(&self, native: &Native) -> Result<Value, String> {
+        self.start_with(native, "Original task", &AtomicBool::new(false))
     }
-    fn calls(&self) -> String {
+    fn start_with(
+        &self,
+        native: &Native,
+        task: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<Value, String> {
+        native.start("me/repo", "ship-it", task, cancelled)
+    }
+    pub(crate) fn calls(&self) -> String {
         fs::read_to_string(self.home.join("calls")).unwrap_or_default()
     }
     fn worktree(&self) -> PathBuf {
@@ -284,13 +305,7 @@ fn stale_trust_attempt_cannot_claim_a_new_revision() {
     assert!(!n
         .db()
         .unwrap()
-        .transition(
-            &first.id,
-            first.revision,
-            Phase::Trust,
-            Phase::Launching,
-            None
-        )
+        .claim_launch(&first, first.launch_digest.as_deref().unwrap())
         .unwrap());
     assert_eq!(f.calls(), "launch\nlaunch\n");
 }
@@ -310,5 +325,163 @@ fn failed_explicit_stop_stays_unresolved_after_restart() {
     let status = n.status(&f.row(&n)).unwrap();
     assert_eq!(status["state"], "stop_unresolved");
     assert!(n.stop(&f.row(&n)).is_err());
+    assert_eq!(f.calls(), "launch\nstop\n");
+}
+
+#[test]
+fn retry_after_restart_cannot_change_the_brief_or_pr_intent() {
+    let f = Fixture::new();
+    let n = f.native();
+    let task = "Original task. Do not open a PR.";
+    let start = |n: &Native, brief| f.start_with(n, brief, &AtomicBool::new(false));
+    start(&n, task).unwrap_err();
+    let reserved = f.row(&n);
+    assert_eq!(reserved.phase, Phase::Trust);
+    let n = f.native();
+    f.write("trusted", "");
+    for changed in [
+        "Different task. Do not open a PR.",
+        "Original task. Open a PR.",
+    ] {
+        assert!(start(&n, changed)
+            .unwrap_err()
+            .contains("different launch brief"));
+    }
+    assert_eq!(f.calls(), "launch\n");
+    assert_eq!(start(&n, task).unwrap()["session_id"], reserved.id);
+}
+
+#[test]
+fn concurrent_distinct_briefs_admit_one_dispatch_and_cannot_overwrite_its_binding() {
+    let f = Fixture::new();
+    let n = f.native();
+    f.write("trusted", "");
+    let barrier = std::sync::Barrier::new(2);
+    let briefs = ["A. No PR.", "B. Open a PR."];
+    let results = std::thread::scope(|s| {
+        let run = |brief| {
+            barrier.wait();
+            f.start_with(&n, brief, &AtomicBool::new(false))
+        };
+        let a = s.spawn(move || run(briefs[0]));
+        let b = s.spawn(move || run(briefs[1]));
+        [a.join().unwrap(), b.join().unwrap()]
+    });
+    assert_ne!(results[0].is_ok(), results[1].is_ok(), "{results:?}");
+    let winner = if results[0].is_ok() {
+        briefs[0]
+    } else {
+        briefs[1]
+    };
+    let prompt = format!("{winner}\n\n{}", crate::coding::NOTE);
+    assert_eq!(
+        f.row(&n).launch_digest.unwrap(),
+        launch_digest("me/repo", "ship-it", &prompt)
+    );
+    assert_eq!(f.calls(), "launch\n");
+}
+
+#[test]
+fn unbound_legacy_reservation_is_observable_but_not_retryable() {
+    let f = Fixture::new();
+    let n = f.native();
+    f.start(&n).unwrap_err();
+    let path = f.data.join("covalent.db");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("ALTER TABLE native_sessions DROP COLUMN launch_digest", [])
+        .unwrap();
+    Store::open(&path).unwrap();
+    let n = f.native();
+    assert!(f.row(&n).launch_digest.is_none());
+    assert_eq!(n.status(&f.row(&n)).unwrap()["state"], "trust_required");
+    f.write("trusted", "");
+    assert!(f.start(&n).unwrap_err().contains("predates launch binding"));
+    assert_eq!(f.calls(), "launch\n");
+}
+
+#[test]
+fn cancelled_auth_preflight_never_launches_background_process() {
+    let f = Fixture::new();
+    let n = f.native();
+    f.write("trusted", "");
+    f.write("delay-auth", "");
+    let flag = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let launch = s.spawn(|| f.start_with(&n, "Original task", &flag));
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while !f.home.join("auth-waiting").exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(f.home.join("auth-waiting").exists());
+        flag.store(true, Ordering::Release);
+        f.write("auth-go", "");
+        assert!(launch.join().unwrap().unwrap_err().contains("cancelled"));
+    });
+    assert!(f.calls().is_empty());
+    assert_eq!(f.row(&n).phase, Phase::Ready);
+    assert!(f.start(&n).is_ok());
+}
+
+#[test]
+fn worktree_collision_releases_only_the_reservation() {
+    let f = Fixture::new();
+    let n = f.native();
+    let existing = repos::add_worktree(&f.data, "me/repo", "ship-it").unwrap();
+    fs::write(existing.join("keep-me"), "untouched").unwrap();
+    let err = f.start(&n).unwrap_err();
+    assert!(err.contains("released"), "{err}");
+    assert!(n.find("ship-it").unwrap().is_empty());
+    assert_eq!(
+        fs::read_to_string(existing.join("keep-me")).unwrap(),
+        "untouched"
+    );
+    assert!(f.calls().is_empty());
+}
+
+#[test]
+fn failed_fetch_does_not_strand_an_unused_session_name() {
+    let f = Fixture::new();
+    let n = f.native();
+    let source = f._root.path().join("source");
+    let moved = f._root.path().join("unavailable-source");
+    fs::rename(&source, &moved).unwrap();
+    let err = f.start(&n).unwrap_err();
+    assert!(err.contains("fetch") && err.contains("released"), "{err}");
+    assert!(n.find("ship-it").unwrap().is_empty());
+    assert!(!f.worktree().exists());
+    assert!(f.calls().is_empty());
+    fs::rename(&moved, &source).unwrap();
+    f.write("trusted", "");
+    assert!(f.start(&n).is_ok());
+}
+
+#[test]
+fn replacement_between_stop_observations_restores_bound_without_dispatch() {
+    let f = Fixture::new();
+    let n = f.native();
+    f.write("trusted", "");
+    f.start(&n).unwrap();
+    f.write("replace-on-second-observation", "");
+    assert!(n
+        .stop(&f.row(&n))
+        .unwrap_err()
+        .contains("No Claude Code stop was dispatched"));
+    assert_eq!(f.calls(), "launch\n");
+    assert_eq!(f.row(&n).phase, Phase::Bound);
+    fs::remove_file(f.home.join("replace-on-second-observation")).unwrap();
+    assert_eq!(n.stop(&f.row(&n)).unwrap()["phase"], "stopped");
+}
+
+#[test]
+fn stop_exit_zero_without_inventory_confirmation_is_unresolved() {
+    let f = Fixture::new();
+    let n = f.native();
+    f.write("trusted", "");
+    f.start(&n).unwrap();
+    f.write("stop-no-effect", "");
+    let err = n.stop(&f.row(&n)).unwrap_err();
+    assert!(err.contains("inventory did not confirm"), "{err}");
+    assert_eq!(f.row(&n).phase, Phase::Stopping);
     assert_eq!(f.calls(), "launch\nstop\n");
 }
