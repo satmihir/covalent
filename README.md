@@ -1,13 +1,119 @@
+<p align="center"><img src="docs/logo.svg" width="150" alt=""></p>
+
 # Covalent
 
-A minimal web chat built on [re:agent](https://github.com/satmihir/re-agent). The
-backend is one Rust binary that embeds re:agent as a library through its Session
-API; the frontend is a small React app it serves. Each chat is a re:agent
-Session. Covalent keeps the displayed transcript and titles in its own SQLite
-file.
+**Talk to your own AI agents.** Covalent is a voice and chat app you host
+yourself: speak to it from your phone, and have it start and steer coding work
+on your own computer.
 
-It is single-user, listens on `127.0.0.1` only, and answers only a device that
-has signed in with its access token.
+It runs on a machine you own. You reach it from a browser or the iPhone app,
+type or talk, and it answers with the model you picked. Ask it to fix
+something in one of your repositories and it hands the work to a coding agent
+on its own git branch, then tells you when the agent is done. Ask how it's
+going, give it more to do, or stop it, without touching a keyboard.
+
+## What you can do with it
+
+- **Talk hands-free.** Voice mode listens, sends what you said when you pause,
+  and reads the reply aloud as it is written. Talk over it to interrupt. In
+  the iPhone app it keeps going with the phone locked.
+- **Steer coding agents by voice.** "Start a session in my-app to fix the flaky
+  login test and open a pull request." The agent works in its own git worktree,
+  keeps going after the reply, and survives a restart of Covalent. "What are my
+  sessions doing?" tells you what git shows, not only what the agent says it
+  did. The agent is [re:agent](https://github.com/satmihir/re-agent), which is
+  built in, or Claude Code if you have it installed.
+- **Pick the model for each chat.** OpenAI and Claude models, each with its
+  reasoning effort, from one grid, on a ChatGPT plan or your own API keys.
+  Switch in the middle of a chat and the history comes along.
+- **Work with files and pictures.** Every chat has a folder of its own. Drop
+  files in, and the model reads and edits them, looks at pictures, and, with
+  an OpenAI key, makes new ones.
+- **Search the web**, with the pages it used listed under the reply.
+- **Keep it yours.** One program, one data folder, on your machine. Your chats
+  and files stay there; only what a model or voice needs is sent to the
+  provider you chose.
+
+## Is it for you?
+
+Covalent is for one person, on their own Mac or Linux machine, who is at home
+in a terminal. It is not a hosted service and has no accounts: one access
+token is the whole login.
+
+A few things are rougher than they will be. For now:
+
+- You build it from source. There is no download to install yet.
+- The iPhone app is installed from Xcode, and with a free Apple ID it has to be
+  installed again every 7 days.
+- Voice needs an OpenAI API key, whichever model the chat itself uses.
+
+## Quick start
+
+You need [Rust](https://rustup.rs) (the right version installs itself), Node
+20 or newer, and a way to reach a model: a ChatGPT plan, or an OpenAI or
+Anthropic API key.
+
+```bash
+git clone https://github.com/satmihir/covalent && cd covalent
+(cd web && npm install && npm run build)
+cargo build --release
+```
+
+Sign in to a ChatGPT plan, or skip this and set `OPENAI_API_KEY` or
+`ANTHROPIC_API_KEY` instead:
+
+```bash
+./target/release/covalent reagent login
+```
+
+Start it, and print the access token it made for you:
+
+```bash
+./target/release/covalent
+```
+
+```bash
+./target/release/covalent token
+```
+
+Open <http://127.0.0.1:7420> and paste the token. That is a working chat. From
+there:
+
+- [Voice](#voice): start Covalent with `OPENAI_API_KEY` set.
+- [Your phone](#using-it-from-a-phone): reach it over Tailscale, in Safari or
+  the [iPhone app](#the-iphone-app-in-progress).
+- [Coding sessions](#coding-sessions): they need `git` and the GitHub CLI,
+  `gh`, signed in.
+- [Claude Code](#claude-code): point Covalent at the CLI you installed.
+
+## Before you reach it from anywhere else
+
+Covalent listens only on its own machine. Getting to it from your phone means
+putting something in front of it, and then these matter:
+
+- **The access token is the only lock.** Whoever has it can read every chat
+  and its files, and can start coding sessions.
+- **Coding sessions are not sandboxed.** A session runs commands as you, with
+  your git and `gh` credentials. The chat reads the task back and waits for
+  your yes before starting one, but that is the model following its
+  instructions, not a barrier.
+- **Spending is not capped** beyond the model and effort you choose.
+- **Keep it to your own devices.** [Tailscale Serve](#using-it-from-a-phone)
+  does that. Never put it on the public internet.
+- **Voice goes to OpenAI:** what you say, and the text of each reply read
+  aloud, also in chats whose model is Claude.
+
+## How it's built
+
+The backend is one Rust binary that embeds re:agent as a library through its
+Session API; the frontend is a small React app it serves. Each chat is a
+re:agent Session. Covalent keeps the displayed transcript and titles in its
+own SQLite file.
+
+Copyright 2026 Mihir Sathe. Covalent is licensed under the
+[Apache License 2.0](LICENSE).
+
+The rest of this page is the reference.
 
 ## Running it
 
@@ -38,7 +144,7 @@ cd web && npm run dev
 | `COVALENT_WEB_DIR` | `web/dist` | The built frontend. |
 | `COVALENT_MODEL`, `COVALENT_EFFORT` | `gpt-6-sol` with OpenAI credentials, else re:agent's default; the model's own effort | Model and reasoning effort for new chats whose model was not picked. |
 | `COVALENT_TITLE_MODEL`, `COVALENT_TITLE_EFFORT` | re:agent's defaults | Model and effort for writing titles. |
-| `COVALENT_CLAUDE_CODE` | unset | Absolute path to a user-installed Claude Code executable. Setting it opts in to the [Claude Code backend](#claude-code-experimental-local-opt-in). |
+| `COVALENT_CLAUDE_CODE` | unset | Absolute path to a user-installed Claude Code executable. Setting it opts in to the [Claude Code backend](#claude-code). |
 | `COVALENT_HOSTS` | none | Extra host names to answer to, separated by commas, such as a Tailscale name. |
 
 re:agent's own settings, such as `REAGENT_OPENAI_BASE_URL`, apply as usual.
@@ -160,8 +266,8 @@ so keep Covalent to your own devices all the same: never publish it with
 
 `ios/` holds a native app that shows Covalent's own page, so the chat is the
 same one. Voice mode alone is the app's: the page's voice button starts it, and
-it is meant to keep talking with the phone locked or another app in front,
-which Safari cannot. It has run on one iPhone, with rough edges left. See
+it keeps talking with the phone locked or another app in front, which Safari
+cannot. It has run on one iPhone, with rough edges left for now. See
 [the iPhone design](docs/covalent-ios-design.md).
 
 1. Open `ios/Covalent.xcodeproj` in Xcode.
@@ -292,7 +398,7 @@ isolated: a session runs commands as you, with your git and `gh` credentials,
 and any device signed in to Covalent can start one. Their spend is not capped
 beyond the model and effort you choose; `session_status` reports tokens used.
 
-### Claude Code (experimental local opt-in)
+### Claude Code
 
 Install Anthropic's Claude Code CLI yourself and sign in to it directly with an
 eligible Anthropic subscription under the same OS account that runs Covalent.

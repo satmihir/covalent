@@ -2,6 +2,7 @@
 name = "covalent"
 version = "0.1.0"
 edition = "2021"
+license = "Apache-2.0"
 
 [dependencies]
 reagent = { git = "https://github.com/satmihir/re-agent", rev = "3cb353440844122fa2aec18933b96fb7001024ce" }
