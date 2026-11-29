@@ -48,6 +48,46 @@ private func run(_ detector: inout SpeechDetector, _ frames: [[Float]]) -> [Spee
     #expect(run(&detector, frames(8, decibels: -15)) == [.started])
 }
 
+/// Ended returns the utterances among events.
+private func ended(_ events: [SpeechDetector.Event]) -> [[Float]] {
+    events.compactMap { if case .ended(let utterance) = $0 { utterance } else { nil } }
+}
+
+/// Names says which events happened, so a failure does not print minutes of samples.
+private func names(_ events: [SpeechDetector.Event]) -> [String] {
+    events.map { if case .started = $0 { "started" } else { "ended" } }
+}
+
+@Test func talkingWithBreathsPastThirtySecondsIsOneUtterance() {
+    var detector = SpeechDetector(rate: 16000)
+    let loud = frames(1, decibels: -20)[0]
+    let quiet = frames(1, decibels: -60)[0]
+    _ = run(&detector, Array(repeating: quiet, count: 20))
+    // 44.7 seconds of talking, past the old 30 s cutoff: 4.7 s of speech and a 0.3 s breath,
+    // nine times over, without the last breath.
+    let cycle = Array(repeating: loud, count: 94) + Array(repeating: quiet, count: 6)
+    let talking = Array(Array(repeating: cycle, count: 9).joined().dropLast(6))
+    #expect(names(run(&detector, talking)) == ["started"])
+    let utterances = ended(run(&detector, Array(repeating: quiet, count: 16)))
+    #expect(utterances.count == 1)
+    // The half second held when the fifth loud frame confirmed speech, everything after that
+    // frame, and the closing pause: 10 + (894 - 5) + 16 frames of 50 ms.
+    #expect(utterances.first?.count == (10 + 889 + 16) * 800)
+}
+
+@Test func anUtteranceThatNeverPausesEndsAtFiveMinutes() {
+    var detector = SpeechDetector(rate: 16000)
+    #expect(detector.longest == 300)
+    let loud = frames(1, decibels: -20)[0]
+    _ = run(&detector, frames(20, decibels: -60))
+    // Speech is confirmed on the fifth loud frame with half a second in hand, so the
+    // utterance reaches 300 s, 6000 frames, on loud frame 5 + 5990.
+    #expect(names(run(&detector, Array(repeating: loud, count: 5994))) == ["started"])
+    let utterances = ended(run(&detector, [loud]))
+    #expect(utterances.count == 1)
+    #expect(utterances.first?.count == 300 * 16000)
+}
+
 @Test func anUtteranceThatNeverPausesEndsAtTheLongestLength() {
     var detector = SpeechDetector(rate: 16000)
     detector.longest = 2
