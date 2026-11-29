@@ -21,8 +21,10 @@ public struct SpeechDetector {
     public var margin: Float = 15
     /// quietest is the threshold in a silent room, so hiss never counts as speech.
     public var quietest: Float = -45
-    /// longest ends an utterance that never pauses, in seconds.
-    public var longest = 30.0
+    /// longest ends an utterance that never pauses, in seconds. It is a guard against sound
+    /// that never stops, not a limit on a turn: ending a turn here sends it mid-sentence. Five
+    /// minutes of it as a 16 kHz WAV is 9.6 MB, inside Covalent's 10 MiB recording limit.
+    public var longest = 300.0
 
     /// floor is the room's noise level, starting from the first frame heard.
     private var floor: Float?
