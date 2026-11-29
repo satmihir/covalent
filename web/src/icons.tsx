@@ -6,16 +6,15 @@ const stroke = {
   strokeLinejoin: "round" as const,
 };
 
-/** Logo is Covalent's mark, the drawing in docs/logo.svg, `size` pixels wide. Small, it leaves
- *  out the bubbles' tails, which vanish at that size. */
-export function Logo({ size = 26, tails = false }: { size?: number; tails?: boolean }) {
-  const [box, ratio] = tails ? ["176 216 672 592", 592 / 672] : ["140 268 744 488", 488 / 744];
+/** Logo is Covalent's mark, the drawing in docs/logo.svg, `size` pixels wide. Its box is the
+ *  drawing's own edges: the circles left and right, the tails' tips above and below. */
+export function Logo({ size = 32 }: { size?: number }) {
   return (
-    <svg className="logo" width={size} height={size * ratio} viewBox={box} aria-hidden="true">
+    <svg className="logo" width={size} height={(size * 592) / 752} viewBox="136 216 752 592" aria-hidden="true">
       <path className="logo-a" d="M512 309A240 240 0 1 0 512 715A240 240 0 0 1 512 309Z" />
       <path className="logo-b" d="M512 309A240 240 0 1 1 512 715A240 240 0 0 0 512 309Z" />
-      {tails && <polygon className="logo-a" points="294.1,723.7 224.2,677.4 191,791" />}
-      {tails && <polygon className="logo-b" points="729.9,300.3 799.8,346.6 833,233" />}
+      <polygon className="logo-a" points="294.1,723.7 224.2,677.4 191,791" />
+      <polygon className="logo-b" points="729.9,300.3 799.8,346.6 833,233" />
       <circle className="logo-a" cx="463" cy="512" r="38" />
       <circle className="logo-a" cx="561" cy="512" r="38" />
     </svg>

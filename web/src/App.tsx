@@ -534,7 +534,7 @@ export function App() {
         </header>
         {empty ? (
           <div className="welcome">
-            <Logo size={64} tails />
+            <Logo size={76} />
             <h1>What can I help with?</h1>
           </div>
         ) : (
