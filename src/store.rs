@@ -3,9 +3,10 @@ use crate::coding::Outcome;
 use crate::files::Attachment;
 use crate::personalization::Personalization;
 use reagent::session_api::{RunRef, Source};
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::time::Duration;
 
 /// Chat is one conversation as the sidebar lists it; its id is the re:agent Session ID.
 #[derive(Clone, Debug, Serialize)]
@@ -71,6 +72,182 @@ pub struct Store {
     conn: Connection,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativePhase {
+    Preparing,
+    Ready,
+    Trust,
+    Launching,
+    Bound,
+    Stopping,
+    Stopped,
+}
+
+impl NativePhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Preparing => "preparing",
+            Self::Ready => "ready",
+            Self::Trust => "trust_required",
+            Self::Launching => "launch_unresolved",
+            Self::Bound => "bound",
+            Self::Stopping => "stop_unresolved",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct NativeSession {
+    pub id: String,
+    pub label: String,
+    pub repo: String,
+    pub branch: String,
+    pub worktree: Option<String>,
+    pub phase: NativePhase,
+    pub cli_id: Option<String>,
+    pub revision: i64,
+    pub launch_digest: Option<Vec<u8>>,
+}
+
+fn native_session(row: &Row<'_>) -> rusqlite::Result<NativeSession> {
+    use NativePhase::*;
+    let phase = match row.get::<_, String>(5)?.as_str() {
+        "preparing" => Preparing,
+        "ready" => Ready,
+        "trust_required" => Trust,
+        "launch_unresolved" => Launching,
+        "bound" => Bound,
+        "stop_unresolved" => Stopping,
+        "stopped" => Stopped,
+        _ => return Err(rusqlite::Error::InvalidQuery),
+    };
+    Ok(NativeSession {
+        id: row.get(0)?,
+        label: row.get(1)?,
+        repo: row.get(2)?,
+        branch: row.get(3)?,
+        worktree: row.get(4)?,
+        phase,
+        cli_id: row.get(6)?,
+        revision: row.get(7)?,
+        launch_digest: row.get(8)?,
+    })
+}
+
+/// Separate short-lived connections share the chat DB without holding its mutex during CLI calls.
+/// Opening one must not run the chat-startup recovery in `Store::open`.
+pub struct NativeStore(Connection);
+
+impl NativeStore {
+    pub fn open(path: &Path) -> rusqlite::Result<Self> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        Ok(Self(conn))
+    }
+
+    pub fn list(&self, limit: usize) -> rusqlite::Result<(Vec<NativeSession>, usize)> {
+        let count = self
+            .0
+            .query_row("SELECT count(*) FROM native_sessions", [], |r| r.get(0))?;
+        let mut stmt = self
+            .0
+            .prepare("SELECT * FROM native_sessions ORDER BY rowid DESC LIMIT ?1")?;
+        let rows = stmt
+            .query_map([limit], native_session)?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok((rows, count))
+    }
+
+    pub fn find(&self, which: &str) -> rusqlite::Result<Vec<NativeSession>> {
+        let mut stmt = self.0.prepare(
+            "SELECT * FROM native_sessions WHERE id = ?1 OR branch = ?1 OR repo || '/' || branch = ?1",
+        )?;
+        let rows = stmt.query_map([which], native_session)?.collect();
+        rows
+    }
+
+    pub fn for_branch(&self, repo: &str, branch: &str) -> rusqlite::Result<Option<NativeSession>> {
+        self.0
+            .query_row(
+                "SELECT * FROM native_sessions WHERE repo = ?1 AND branch = ?2",
+                [repo, branch],
+                native_session,
+            )
+            .optional()
+    }
+
+    pub fn reserve(
+        &self,
+        id: &str,
+        label: &str,
+        repo: &str,
+        branch: &str,
+        digest: &[u8],
+    ) -> rusqlite::Result<bool> {
+        self.0
+            .execute(
+                "INSERT INTO native_sessions (id, label, repo, branch, phase, launch_digest)
+                 VALUES (?1, ?2, ?3, ?4, 'preparing', ?5) ON CONFLICT(repo, branch) DO NOTHING",
+                params![id, label, repo, branch, digest],
+            )
+            .map(|n| n == 1)
+    }
+
+    /// Only the caller that reserved this ID may discard it on a known pre-launch error.
+    /// This releases the registry name, not any files, worktrees, or branches.
+    pub fn release_preparation(&self, id: &str) -> rusqlite::Result<bool> {
+        self.0.execute(
+            "DELETE FROM native_sessions
+             WHERE id = ?1 AND phase = 'preparing' AND revision = 0 AND worktree IS NULL AND cli_id IS NULL",
+            [id],
+        ).map(|n| n == 1)
+    }
+
+    /// The launch claim independently requires the same immutable digest and phase/revision.
+    /// An old row without a digest can be observed but can never admit a new dispatch.
+    pub fn claim_launch(&self, session: &NativeSession, digest: &[u8]) -> rusqlite::Result<bool> {
+        self.0
+            .execute(
+                "UPDATE native_sessions SET phase = 'launch_unresolved', revision = revision + 1
+             WHERE id = ?1 AND phase = ?2 AND revision = ?3 AND launch_digest = ?4
+               AND phase IN ('ready', 'trust_required') AND cli_id IS NULL",
+                params![session.id, session.phase.as_str(), session.revision, digest],
+            )
+            .map(|n| n == 1)
+    }
+
+    pub fn prepared(&self, id: &str, path: &str) -> rusqlite::Result<()> {
+        let n = self.0.execute(
+            "UPDATE native_sessions SET worktree = ?2, phase = 'ready', revision = revision + 1
+             WHERE id = ?1 AND phase = 'preparing'",
+            [id, path],
+        )?;
+        if n == 1 {
+            Ok(())
+        } else {
+            Err(rusqlite::Error::QueryReturnedNoRows)
+        }
+    }
+
+    /// Compare-and-set is the admission lock across chats and processes. In-flight work is
+    /// never made retryable by startup recovery or by inventory absence.
+    pub fn transition(
+        &self,
+        id: &str,
+        revision: i64,
+        from: NativePhase,
+        to: NativePhase,
+        cli_id: Option<&str>,
+    ) -> rusqlite::Result<bool> {
+        self.0.execute(
+            "UPDATE native_sessions SET phase = ?3, cli_id = coalesce(?4, cli_id), revision = revision + 1
+             WHERE id = ?1 AND phase = ?2 AND revision = ?5",
+            params![id, from.as_str(), to.as_str(), cli_id, revision],
+        ).map(|n| n == 1)
+    }
+}
+
 impl Store {
     /// Open creates the schema if needed and marks replies left pending by an earlier process.
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
@@ -108,6 +285,17 @@ impl Store {
             CREATE TABLE IF NOT EXISTS personalization (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 fields TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS native_sessions (
+                id TEXT PRIMARY KEY NOT NULL,
+                label TEXT NOT NULL UNIQUE,
+                repo TEXT NOT NULL,
+                branch TEXT NOT NULL,
+                worktree TEXT UNIQUE,
+                phase TEXT NOT NULL,
+                cli_id TEXT UNIQUE,
+                revision INTEGER NOT NULL DEFAULT 0,
+                UNIQUE (repo, branch)
             );",
         )?;
         // Columns added after the first release; SQLite has no ADD COLUMN IF NOT EXISTS.
@@ -121,6 +309,7 @@ impl Store {
             ("messages", "attachments", "TEXT"),
             ("chats", "personalization", "TEXT"),
             ("chats", "effort", "TEXT"),
+            ("native_sessions", "launch_digest", "BLOB"),
         ] {
             let columns: Vec<String> = conn
                 .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?

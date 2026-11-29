@@ -3,6 +3,8 @@ mod chats;
 mod coding;
 mod files;
 mod http;
+mod native_cli;
+mod native_sessions;
 mod personalization;
 mod repos;
 mod speakable;

@@ -37,6 +37,7 @@ cd web && npm run dev
 | `COVALENT_WEB_DIR` | `web/dist` | The built frontend. |
 | `COVALENT_MODEL`, `COVALENT_EFFORT` | `gpt-6-sol` with OpenAI credentials, else re:agent's default; the model's own effort | Model and reasoning effort for new chats whose model was not picked. |
 | `COVALENT_TITLE_MODEL`, `COVALENT_TITLE_EFFORT` | re:agent's defaults | Model and effort for writing titles. |
+| `COVALENT_CLAUDE_CODE` | unset | Absolute path to a user-installed Claude Code executable. Setting it opts in to the one-shot [Claude Code backend](#claude-code-opt-in). |
 | `COVALENT_HOSTS` | none | Extra host names to answer to, separated by commas, such as a Tailscale name. |
 
 re:agent's own settings, such as `REAGENT_OPENAI_BASE_URL`, apply as usual.
@@ -213,8 +214,8 @@ before chats had folders stay in `images/` in the data folder.
 New chats can start and control coding work on this machine, typed or spoken:
 "start a session in re-agent on Sol 6.2 high to fix the flaky auth test and
 open a pull request", "what are my sessions doing?", "ask it why it changed the
-retry count", "stop it". The chat only controls. The work is done by a
-**re:agent session**: an ordinary re:agent Session in its own git worktree, on
+retry count", "stop it". The chat only controls. By default the work is done by
+a **re:agent session**: an ordinary re:agent Session in its own git worktree, on
 a branch named after the session, running as `covalent reagent serve` in a
 process of its own, so it keeps going after the reply and through a restart of
 Covalent.
@@ -222,15 +223,16 @@ Covalent.
 The chat's model has nine tools: `repo_find` and `repo_clone` (through `gh`),
 `session_start`, `session_list`, `session_status`, `session_read`,
 `session_send`, `session_ask` and `session_stop`. Before starting a session
-it repeats back the repository, name, model, effort and task, and asks for a
-model and effort when you did not say them; there is no default. Clones live in
-`repos/<owner>/<name>/` and worktrees in `worktrees/<owner>/<repo>/<name>/` in
+it repeats back the backend, repository, branch name, task, and whether to open
+a pull request. For re:agent it also confirms the model and effort; there is
+no default for either. Clones live in `repos/<owner>/<name>/` and worktrees in
+`worktrees/<owner>/<repo>/<name>/` in
 Covalent's data folder, and each session process logs to `coding-logs/`.
 Nothing outside those folders is cloned into or branched from. Sessions started
 in a terminal appear in the list too, and can be read but not sent to while the
 terminal has them open.
 
-A session's process listens on a Unix socket in its re:agent session folder
+A re:agent session's process listens on a Unix socket in its session folder
 and exits after ten minutes with nothing to do; the next message or question
 starts it again. When a coding turn ends, the chat that issued that particular
 turn shows a short notice (stopped turns are silent). A confirmed completion
@@ -249,12 +251,80 @@ The browser remembers which replies you've viewed across reloads, independently
 of the notices offered to the chat's model. Read state is specific to the browser;
 older notices that only stored a summary don't get a dot.
 
-Coding sessions use the same credentials as chats: OpenAI models the ChatGPT
+re:agent coding sessions use the same credentials as chats: OpenAI models the ChatGPT
 plan first and `OPENAI_API_KEY` second, Claude models `ANTHROPIC_API_KEY`.
 They can open pull requests when asked and never merge. They are not
 isolated: a session runs commands as you, with your git and `gh` credentials,
 and every device on your tailnet can start one. Their spend is not capped
 beyond the model and effort you choose; `session_status` reports tokens used.
+
+### Claude Code (experimental local opt-in)
+
+Install Anthropic's Claude Code CLI yourself and sign in to it directly with an
+eligible Anthropic subscription under the same OS account that runs Covalent.
+Start Covalent with `COVALENT_CLAUDE_CODE` set to the executable's absolute
+path, for example `COVALENT_CLAUDE_CODE=/Users/me/.local/bin/claude`. Covalent
+never installs the CLI or signs in on your behalf. Preflight checks the CLI's
+capabilities and requires its auth status to report an eligible first-party
+subscription with no conflicting settings. Auth status and background dispatch
+are separate CLI processes. Login state can change between them; Covalent
+cannot guarantee the active account, provider, or quota at dispatch. Covalent
+supplies no API key, proxy, alternate provider, billing fallback, or re:agent
+fallback. The child process
+starts with a clean environment and receives only the trusted home, fixed
+system tool search path, and locale. Covalent refuses unverifiable settings
+such as settings-supplied environment variables and credential helpers; it
+does not edit them.
+
+In a **new chat**, explicitly ask to use Claude Code for a coding task. Asking
+for a Claude model alone does not select this backend. The chat confirms the
+backend, repository, branch, task and pull request intent before starting. The
+local CLI chooses the model and effort; the chat's model picker and re:agent's
+catalog do not configure it. Existing chats keep their saved instructions and
+tool schemas. A chat that predates this feature cannot discover or control
+native sessions; use a new chat. If Covalent cannot verify a saved tool schema,
+it refuses coding-session changes rather than choosing a backend by name. The
+new chat's availability hint records whether the path was configured at
+creation; actual launch checks still apply.
+
+If Claude Code requires the worktree to be trusted, Covalent reports its exact
+path. Open Claude Code interactively in that directory and review the trust
+prompt yourself. After approving it, ask to retry the same repository, branch
+name, exact task brief and pull request intent. The reservation only admits
+that same brief; a changed brief requires confirming a new branch. Do not
+change the branch in the existing worktree or blindly retry an uncertain start.
+A pre-update reservation without a launch binding can be observed, not retried.
+
+A Claude Code task is one-shot. Use `session_list`, `session_status`, and
+`session_read`, preferably with the stable `native-…` ID, to check on it.
+`session_read` returns only a bounded, rolling output excerpt, not a paged
+transcript. Redaction is best-effort; an excerpt returned to a chat can be
+retained in that chat's checkpoint. Treat it as the CLI's untrusted report and
+check git facts in
+`session_status` before claiming changes were committed, pushed, or opened as a
+pull request. Claude Code tasks have no chat completion notices or sidebar
+indicators. `session_ask` and `session_send` do not work for them. If you
+explicitly ask to stop a verified running task, `session_stop` can request a
+stop; it cannot resume the task. An unresolved start or stop means Covalent
+cannot determine the outcome, not that the task stopped or completed. Check
+locally before taking further action; Covalent does not replay unresolved work.
+Covalent checks inventory twice before dispatch and refuses a changed or
+ambiguous short ID. The CLI provides no atomic verify-and-stop operation, so
+a race remains after the last pre-dispatch observation. Do not make
+simultaneous changes to the same session directly in Claude Code. Cancellation
+observed before dispatch prevents the stop; it cannot undo a dispatched stop.
+An exit code of zero without corroborating inventory still leaves the stop
+unresolved.
+
+The worktree is not a sandbox. Claude Code runs as your OS user using its own
+permissions and policies, subject to your account's eligibility, limits, and
+billing. This is not a guarantee of zero charges or a Covalent spending cap.
+This local experiment does not establish that redistribution or a hosted
+integration is permitted, or that usage counts against any particular quota.
+Broader release requires an independent product-policy and billing review.
+Covalent does not bypass Claude Code's trust or permission checks. Requesting a
+pull request is an instruction to the CLI, not authorization to merge or a
+git-level enforcement mechanism. Review the branch and any pull request yourself.
 
 ## Models and archiving
 
