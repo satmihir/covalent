@@ -72,7 +72,8 @@ private func names(_ events: [SpeechDetector.Event]) -> [String] {
     #expect(utterances.count == 1)
     // The half second held when the fifth loud frame confirmed speech, everything after that
     // frame, and the closing pause: 10 + (894 - 5) + 16 frames of 50 ms.
-    #expect(utterances.first?.count == (10 + 889 + 16) * 800)
+    let samples = (10 + 889 + 16) * 800
+    #expect(utterances.first?.count == samples)
 }
 
 @Test func anUtteranceThatNeverPausesEndsAtFiveMinutes() {
