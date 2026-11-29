@@ -1,3 +1,4 @@
+mod access;
 mod activity;
 mod chats;
 mod coding;
@@ -24,6 +25,17 @@ fn main() {
         reagent::terminal::install_panic_hook();
         std::process::exit(reagent::cli::main_os(args[1..].to_vec()));
     }
+    // `covalent token` prints the access token a new device signs in with.
+    if args.first().is_some_and(|arg| arg == "token") {
+        match data_dir().and_then(|data| access::Token::load(&data)) {
+            Ok(token) => println!("{}", token.0),
+            Err(error) => {
+                eprintln!("covalent: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -43,12 +55,19 @@ fn default_model() -> Option<String> {
         .map(|_| "gpt-6-sol".to_owned())
 }
 
-async fn serve() -> Result<(), String> {
+/// Data_dir is where Covalent keeps its store, chat folders and access token.
+fn data_dir() -> Result<PathBuf, String> {
     let data = match std::env::var_os("COVALENT_DATA_DIR") {
         Some(dir) => PathBuf::from(dir),
         None => PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?).join(".covalent"),
     };
     std::fs::create_dir_all(&data).map_err(|e| format!("create {}: {e}", data.display()))?;
+    Ok(data)
+}
+
+async fn serve() -> Result<(), String> {
+    let data = data_dir()?;
+    let token = access::Token::load(&data)?;
     let store =
         store::Store::open(&data.join("covalent.db")).map_err(|e| format!("open store: {e}"))?;
     let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
@@ -70,6 +89,7 @@ async fn serve() -> Result<(), String> {
         .await
         .map_err(|e| format!("listen on {address}: {e}"))?;
     println!("covalent: serving http://{address}");
+    println!("covalent: a device signs in once with the access token `covalent token` prints");
     let voice = speech::Voice::from_env();
     if voice.is_none() {
         println!("covalent: voice is off; set OPENAI_API_KEY to turn it on");
@@ -83,7 +103,7 @@ async fn serve() -> Result<(), String> {
                 .collect()
         })
         .unwrap_or_default();
-    let app = http::router(chats::Chats::new(store, launch), voice, &web, &hosts);
+    let app = http::router(chats::Chats::new(store, launch), voice, &web, &hosts, token);
     // No graceful shutdown: open event streams never finish, and re:agent has already saved
     // every accepted step, so Ctrl-C ending the process loses nothing a restart cannot report.
     axum::serve(listener, app)

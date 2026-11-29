@@ -202,10 +202,10 @@ addressed to a loopback name.
 - **Covalent** gains one setting, `COVALENT_HOSTS`, a list of extra host names
   it answers to. The loopback check accepts those names in `Host` and
   `Origin` and still refuses everything else.
-- **Covalent has no login.** With this on, every device on the tailnet can
+- **Covalent's access token is its only login.** A device that has it can
   read and drive every chat and its files. Tailscale Funnel, which publishes
-  to the whole internet, must never be pointed at Covalent. The README will
-  say both.
+  to the whole internet, must never be pointed at Covalent. The README says
+  both.
 
 To verify: that Tailscale Serve passes the `ts.net` name through as `Host`,
 and that server-sent events and the streamed speech pass through it unbuffered.
@@ -331,6 +331,11 @@ saves it. A wrong or unreachable address says which it is. Afterwards the
 address can be changed only from the screen shown when Covalent can't be
 reached. That screen also appears when the address answers with an error, as a
 proxy does when the Covalent behind it has moved.
+
+Covalent's own sign-in page then asks for the access token, in the web view,
+which keeps the cookie. The app's voice requests travel apart from the page's,
+so each time voice mode starts the app copies the page's cookies for Covalent's
+host into the store its own requests use.
 
 ## What it needs from you
 

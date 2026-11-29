@@ -109,7 +109,16 @@ private struct WebPage: UIViewRepresentable {
                 return
             }
             guard let chatId = body["voice"] as? String else { return voice.stop() }
-            Task { await voice.start(server: server, chatId: chatId) }
+            let cookies = message.webView?.configuration.websiteDataStore.httpCookieStore
+            Task {
+                // The app's own requests travel apart from the page's, so they are given the
+                // page's sign-in.
+                let host = server.base.host()?.lowercased()
+                for cookie in await cookies?.allCookies() ?? [] where cookie.domain == host {
+                    HTTPCookieStorage.shared.setCookie(cookie)
+                }
+                await voice.start(server: server, chatId: chatId)
+            }
         }
 
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async

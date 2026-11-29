@@ -6,7 +6,8 @@ API; the frontend is a small React app it serves. Each chat is a re:agent
 Session. Covalent keeps the displayed transcript and titles in its own SQLite
 file.
 
-It is single-user and listens on `127.0.0.1` only.
+It is single-user, listens on `127.0.0.1` only, and answers only a device that
+has signed in with its access token.
 
 ## Running it
 
@@ -19,7 +20,7 @@ cd web && npm install && npm run build && cd ..
 cargo run --release
 ```
 
-Then open <http://127.0.0.1:7420>.
+Then open <http://127.0.0.1:7420> and [sign in](#signing-in).
 
 For frontend work, keep the binary running and start Vite, which proxies `/api`
 to it and reloads on save:
@@ -43,6 +44,26 @@ cd web && npm run dev
 re:agent's own settings, such as `REAGENT_OPENAI_BASE_URL`, apply as usual.
 Sessions are saved in re:agent's session store with the origin label
 `covalent`, which keeps them out of the CLI's session picker and `--continue`.
+
+## Signing in
+
+Covalent makes a random access token the first time it starts and keeps it in
+its data folder as `token`, readable only by you. Print it with:
+
+```bash
+./target/release/covalent token
+```
+
+A browser asks for it once and then remembers for a year, in a cookie the page's
+scripts cannot read. Any other client sends it with each request as
+`Authorization: Bearer <token>`. Every request needs it, including ones from
+this machine: behind a proxy, every request looks like one of those.
+
+The token is the whole of Covalent's access control. There are no accounts, and
+anyone who has it can read and use every chat, its files, and the coding
+sessions. To sign every device out, delete the `token` file and restart; the
+next start makes a new one. You may also write a token of your own into the
+file, at least 32 letters, digits, `-` or `_`.
 
 ## Personalization
 
@@ -130,9 +151,10 @@ opening Covalent to anyone else:
 
 4. Open the address in Safari on the phone.
 
-Covalent has no login. Every device on your tailnet can then read and use
-every chat and its files. Never publish it with `tailscale funnel`, which puts
-it on the public internet.
+The phone then asks for the [access token](#signing-in), as every device does
+once. The token is all that stands between Covalent and whatever can reach it,
+so keep Covalent to your own devices all the same: never publish it with
+`tailscale funnel`, which puts it on the public internet.
 
 ### The iPhone app (in progress)
 
@@ -147,10 +169,11 @@ which Safari cannot. It has run on one iPhone, with rough edges left. See
    Xcode says the bundle identifier is taken, change `local.covalent.app` to
    something of your own.
 3. Connect the iPhone, choose it as the destination, and run.
-4. Enter Covalent's Tailscale address and tap Connect.
+4. Enter Covalent's Tailscale address and tap Connect, then sign in with the
+   [access token](#signing-in).
 
 Links to other sites, pictures opened at full size and downloads open in
-Safari.
+Safari, which keeps its own sign-in and asks for the token once too.
 
 With a free Apple ID the app stops opening after 7 days; run it from Xcode
 again. The parts that need no phone are a Swift package with tests:
@@ -192,8 +215,9 @@ search query. Folders are never deleted, including when a chat is archived.
 Chats created before folders existed keep working as they did, without files.
 
 Covalent answers only requests addressed to this machine (`127.0.0.1`,
-`localhost` or `[::1]`) and refuses a request a browser sends from another
-site.
+`localhost` or `[::1]`) or to a name in `COVALENT_HOSTS`, refuses a request a
+browser sends from another site, and of the rest answers only those that carry
+the [access token](#signing-in).
 
 ## Images
 
@@ -255,7 +279,7 @@ re:agent coding sessions use the same credentials as chats: OpenAI models the Ch
 plan first and `OPENAI_API_KEY` second, Claude models `ANTHROPIC_API_KEY`.
 They can open pull requests when asked and never merge. They are not
 isolated: a session runs commands as you, with your git and `gh` credentials,
-and every device on your tailnet can start one. Their spend is not capped
+and any device signed in to Covalent can start one. Their spend is not capped
 beyond the model and effort you choose; `session_status` reports tokens used.
 
 ### Claude Code (experimental local opt-in)

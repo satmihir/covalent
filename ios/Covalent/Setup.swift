@@ -48,6 +48,9 @@ struct Setup: View {
             do {
                 _ = try await server.voice()
                 done(server.base.absoluteString)
+            } catch let failure as Server.Failure where failure.code == "unauthorized" {
+                // Covalent is there and wants its access token, which its own page asks for.
+                done(server.base.absoluteString)
             } catch {
                 self.error = error.localizedDescription
             }

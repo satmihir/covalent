@@ -1,3 +1,4 @@
+use crate::access::{self, Token};
 use crate::chats::{Chats, Failure, Reply};
 use crate::personalization::Personalization;
 use crate::speech::{self, Voice};
@@ -7,9 +8,9 @@ use axum::extract::{DefaultBodyLimit, FromRef, Path, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Form, Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::convert::Infallible;
@@ -21,11 +22,19 @@ use tower_http::services::{ServeDir, ServeFile};
 /// RECORDING caps one dictated turn, several minutes of compressed speech.
 const RECORDING: usize = 10 * 1024 * 1024;
 
-/// App is what handlers share: the chats, and voice when an OpenAI key is configured.
+/// App is what handlers share: the chats, voice when an OpenAI key is configured, and the
+/// access token.
 #[derive(Clone)]
 struct App {
     chats: Arc<Chats>,
     voice: Option<Voice>,
+    token: Token,
+}
+
+impl FromRef<App> for Token {
+    fn from_ref(app: &App) -> Self {
+        app.token.clone()
+    }
 }
 
 impl FromRef<App> for Arc<Chats> {
@@ -35,12 +44,14 @@ impl FromRef<App> for Arc<Chats> {
 }
 
 /// Router serves the JSON API under `/api` and the built frontend from `web` for every other path.
-/// It answers requests addressed to this machine's loopback names and to `hosts`.
+/// It answers requests addressed to this machine's loopback names and to `hosts`, and of those
+/// only the ones that carry `token`.
 pub fn router(
     chats: Arc<Chats>,
     voice: Option<Voice>,
     web: &std::path::Path,
     hosts: &[String],
+    token: Token,
 ) -> Router {
     let frontend = ServeDir::new(web).fallback(ServeFile::new(web.join("index.html")));
     Router::new()
@@ -73,7 +84,11 @@ pub fn router(
         .route("/api/chats/{id}/model", post(switch_model))
         .route("/api/chats/{id}/archive", post(archive))
         .route("/api/events", get(events))
+        .route("/login", get(login_page).post(login))
         .fallback_service(frontend)
+        // The later layer runs first: a request from another site is refused before its
+        // token is looked at.
+        .layer(middleware::from_fn_with_state(token.clone(), signed_in))
         .layer(middleware::from_fn_with_state(
             hosts
                 .iter()
@@ -81,7 +96,11 @@ pub fn router(
                 .collect::<Arc<[String]>>(),
             local,
         ))
-        .with_state(App { chats, voice })
+        .with_state(App {
+            chats,
+            voice,
+            token,
+        })
 }
 
 /// Local refuses a request a browser addressed to, or sent from, any site but this machine
@@ -94,6 +113,51 @@ async fn local(State(hosts): State<Arc<[String]>>, request: Request, next: Next)
     }
     let body = json!({"error": "forbidden", "message": "Covalent answers only this machine."});
     (StatusCode::FORBIDDEN, Json(body)).into_response()
+}
+
+/// Signed_in refuses a request that carries no access token: the API with an error, anything
+/// else by sending the browser to the sign-in page. Only that page is exempt. This machine's
+/// own requests are not, because behind a proxy every request arrives as one of them.
+async fn signed_in(State(token): State<Token>, request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    if path == "/login" || token.admits(request.headers()) {
+        return next.run(request).await;
+    }
+    if !path.starts_with("/api/") {
+        return Redirect::to("/login").into_response();
+    }
+    let body = json!({
+        "error": "unauthorized",
+        "message": "Sign in to Covalent with its access token.",
+    });
+    (StatusCode::UNAUTHORIZED, Json(body)).into_response()
+}
+
+async fn login_page() -> Html<String> {
+    Html(access::page(false))
+}
+
+#[derive(Deserialize)]
+struct Login {
+    token: String,
+}
+
+/// Login signs a browser in with a cookie when the token it posts is the right one.
+async fn login(
+    State(token): State<Token>,
+    headers: HeaderMap,
+    Form(given): Form<Login>,
+) -> Response {
+    if !token.matches(given.token.trim()) {
+        // A page, not an error status: the iPhone app shows an error status as an unreachable
+        // server.
+        return Html(access::page(true)).into_response();
+    }
+    // A browser keeps a Secure cookie only from HTTPS, which is how every name but this
+    // machine's own is reached.
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    let cookie = token.cookie(!known(host.unwrap_or(""), &[]));
+    ([(header::SET_COOKIE, cookie)], Redirect::to("/")).into_response()
 }
 
 fn addressed_here(headers: &HeaderMap, hosts: &[String]) -> bool {
@@ -468,6 +532,23 @@ mod tests {
         false
     }
 
+    const TOKEN: &str = "a-token-only-these-tests-know";
+
+    /// Open is the router as a signed-in client meets it: every request carries the token.
+    fn open(
+        chats: Arc<Chats>,
+        voice: Option<Voice>,
+        web: &std::path::Path,
+        hosts: &[String],
+    ) -> Router {
+        let signed = |mut request: axum::extract::Request, next: Next| async move {
+            let bearer = format!("Bearer {TOKEN}").parse().unwrap();
+            request.headers_mut().insert(header::AUTHORIZATION, bearer);
+            next.run(request).await
+        };
+        router(chats, voice, web, hosts, Token(TOKEN.into())).layer(middleware::from_fn(signed))
+    }
+
     /// Launch is a chat launch that keeps its folders in `dir` and makes no images.
     fn launch(dir: &std::path::Path) -> Launch {
         Launch {
@@ -493,7 +574,7 @@ mod tests {
             ..launch(dir)
         };
         let chats = Chats::new(Store::open(&dir.join("covalent.db")).unwrap(), launch);
-        (router(chats.clone(), None, &dir.join("web"), &[]), chats)
+        (open(chats.clone(), None, &dir.join("web"), &[]), chats)
     }
 
     async fn call(app: &Router, method: &str, uri: &str, body: Value) -> (StatusCode, Value) {
@@ -552,7 +633,7 @@ mod tests {
             Store::open(&dir.path().join("covalent.db")).unwrap(),
             launch,
         );
-        let app = router(chats, None, &dir.path().join("web"), &[]);
+        let app = open(chats, None, &dir.path().join("web"), &[]);
         let (_, created) = call(&app, "POST", "/api/chats", Value::Null).await;
         let id = created["chat"]["id"].as_str().unwrap().to_owned();
         let message = json!({"request_id": "r1", "text": "What are my sessions doing?"});
@@ -951,7 +1032,7 @@ mod tests {
             Store::open(&dir.path().join("covalent.db")).unwrap(),
             launch,
         );
-        let app = router(chats.clone(), None, &dir.path().join("web"), &[]);
+        let app = open(chats.clone(), None, &dir.path().join("web"), &[]);
         let a = chats.create(None, None).unwrap().id;
         let b = chats.create(None, None).unwrap().id;
         // The fixture starts with an idle completion; seed the title from the earlier chat work.
@@ -1219,7 +1300,7 @@ mod tests {
             Store::open(&dir.path().join("covalent.db")).unwrap(),
             launch,
         );
-        let app = router(chats.clone(), None, &dir.path().join("web"), &[]);
+        let app = open(chats.clone(), None, &dir.path().join("web"), &[]);
         let mut events = chats.subscribe();
         let (_, created) = call(&app, "POST", "/api/chats", Value::Null).await;
         let id = created["chat"]["id"].as_str().unwrap().to_owned();
@@ -1342,7 +1423,7 @@ mod tests {
             Store::open(&dir.path().join("covalent.db")).unwrap(),
             launch(dir.path()),
         );
-        let app = router(chats, None, &dir.path().join("web"), &[]);
+        let app = open(chats, None, &dir.path().join("web"), &[]);
         let (_, models) = call(&app, "GET", "/api/models", Value::Null).await;
         let ids: Vec<_> = models["models"]
             .as_array()
@@ -1582,7 +1663,7 @@ mod tests {
             };
             store.insert_message(&message).unwrap();
         }
-        router(Chats::new(store, launch(dir)), voice, &dir.join("web"), &[])
+        open(Chats::new(store, launch(dir)), voice, &dir.join("web"), &[])
     }
 
     async fn upload(app: &Router, media_type: &str, audio: &[u8]) -> (StatusCode, String) {
@@ -1863,7 +1944,7 @@ mod tests {
             Store::open(&dir.path().join("covalent.db")).unwrap(),
             launch,
         );
-        let app = router(
+        let app = open(
             chats,
             Some(Voice::new("k".into(), base)),
             &dir.path().join("web"),
@@ -1933,7 +2014,7 @@ mod tests {
             Store::open(&dir.path().join("covalent.db")).unwrap(),
             launch,
         );
-        let app = router(chats, None, &dir.path().join("web"), &[]);
+        let app = open(chats, None, &dir.path().join("web"), &[]);
         let (_, created) = call(&app, "POST", "/api/chats", Value::Null).await;
         let id = created["chat"]["id"].as_str().unwrap().to_owned();
         let uri = format!("/api/chats/{id}/messages");
@@ -2118,7 +2199,7 @@ mod tests {
             ..launch(dir)
         };
         let chats = Chats::new(Store::open(&dir.join("covalent.db")).unwrap(), launch);
-        let app = router(chats.clone(), None, &dir.join("web"), &[]);
+        let app = open(chats.clone(), None, &dir.join("web"), &[]);
         let (_, created) = call(&app, "POST", "/api/chats", Value::Null).await;
         let id = created["chat"]["id"].as_str().unwrap().to_owned();
         (app, chats, id)
@@ -2279,7 +2360,7 @@ mod tests {
             height: 1,
         }];
         store.finish_message(&reply, false).unwrap();
-        let app = router(
+        let app = open(
             Chats::new(store, launch(dir.path())),
             None,
             &dir.path().join("web"),
@@ -2492,7 +2573,7 @@ mod tests {
             Store::open(&dir.path().join("covalent.db")).unwrap(),
             launch,
         );
-        let app = router(chats, None, &dir.path().join("web"), &[]);
+        let app = open(chats, None, &dir.path().join("web"), &[]);
         let (status, models) = call(&app, "GET", "/api/models", Value::Null).await;
         assert_eq!(status, StatusCode::OK, "{models}");
         assert!(!models["models"]
@@ -2602,7 +2683,7 @@ mod tests {
         // A name Covalent was given is answered too, in Host and Origin, and only that name.
         let (_, chats) = super::tests::app(dir.path(), &[]);
         let given = ["Mac.Tail1234.ts.net".to_owned()];
-        let named = router(chats, None, &dir.path().join("web"), &given);
+        let named = open(chats, None, &dir.path().join("web"), &given);
         let tailnet = [
             ("host", "mac.tail1234.ts.net"),
             ("origin", "https://mac.tail1234.ts.net"),
@@ -2612,5 +2693,96 @@ mod tests {
         let other = [("host", "other.tail1234.ts.net")];
         let (status, _, _) = fetch(&named, "/api/chats", &other).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn without_the_token_the_api_refuses_and_a_page_goes_to_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, chats) = app(dir.path(), &[]);
+        let guarded = router(
+            chats,
+            None,
+            &dir.path().join("web"),
+            &[],
+            Token(TOKEN.into()),
+        );
+        let bearer = format!("Bearer {TOKEN}");
+        let cookie = format!("theme=dark; covalent_token={TOKEN}");
+
+        // This machine's own name earns nothing: behind a proxy every request carries it.
+        for headers in [
+            &[][..],
+            &[("host", "127.0.0.1:7420")],
+            &[("authorization", "Bearer another-token")],
+            &[("cookie", "covalent_token=another-token")],
+            &[("cookie", "not_covalent_token=a-token-only-these-tests-know")],
+        ] {
+            let (status, _, body) = fetch(&guarded, "/api/chats", headers).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{headers:?}");
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"], "unauthorized");
+            let (status, headers, _) = fetch(&guarded, "/", headers).await;
+            assert_eq!(status, StatusCode::SEE_OTHER);
+            assert_eq!(headers[header::LOCATION], "/login");
+        }
+        for headers in [
+            &[("authorization", bearer.as_str())][..],
+            &[("cookie", cookie.as_str())],
+        ] {
+            let (status, _, _) = fetch(&guarded, "/api/chats", headers).await;
+            assert_eq!(status, StatusCode::OK, "{headers:?}");
+        }
+
+        let (status, _, page) = fetch(&guarded, "/login", &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&page).contains("name=\"token\""));
+    }
+
+    #[tokio::test]
+    async fn signing_in_with_the_token_sets_the_cookie_that_opens_the_api() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, chats) = app(dir.path(), &[]);
+        let given = ["mac.tail1234.ts.net".to_owned()];
+        let guarded = router(
+            chats,
+            None,
+            &dir.path().join("web"),
+            &given,
+            Token(TOKEN.into()),
+        );
+        let post = |host: &'static str, token: &str| {
+            let request = Request::post("/login")
+                .header("host", host)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("token={token}")))
+                .unwrap();
+            guarded.clone().oneshot(request)
+        };
+
+        let wrong = post("127.0.0.1:7420", "another-token").await.unwrap();
+        assert_eq!(wrong.status(), StatusCode::OK);
+        assert!(!wrong.headers().contains_key(header::SET_COOKIE));
+        let page = wrong.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&page).contains("not this Covalent's token"));
+
+        // Pasted text often brings a space or a line end with it.
+        let local = post("127.0.0.1:7420", &format!("+{TOKEN}%0A"))
+            .await
+            .unwrap();
+        assert_eq!(local.status(), StatusCode::SEE_OTHER);
+        assert_eq!(local.headers()[header::LOCATION], "/");
+        let cookie = local.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(
+            cookie.contains("HttpOnly") && !cookie.contains("Secure"),
+            "{cookie}"
+        );
+        let pair = cookie.split(';').next().unwrap();
+        let (status, _, _) = fetch(&guarded, "/api/chats", &[("cookie", pair)]).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // A name other than this machine's own is reached over HTTPS, and the cookie stays there.
+        let named = post("mac.tail1234.ts.net", TOKEN).await.unwrap();
+        let cookie = named.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(cookie.ends_with("; Secure"), "{cookie}");
     }
 }

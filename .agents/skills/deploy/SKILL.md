@@ -40,8 +40,13 @@ the new build.
 ssh HOST 'systemctl --user is-active covalent; journalctl --user -u covalent -n 5 --no-pager -o cat; curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:7420/api/models'
 ```
 
-Expect `active`, a line saying it is serving, and `200`. Say which commit is
-now running (`git -C ~/src/covalent log --oneline -1`).
+Expect `active`, a line saying it is serving, and `401`: the server is up and
+refusing a request without its access token, which this check never needs to
+handle. Say which commit is now running (`git -C ~/src/covalent log --oneline -1`).
+
+A device that has not signed in asks for the token, which
+`~/src/covalent/target/release/covalent token` prints on the desktop. Do not
+copy it into a file, a commit or a chat.
 
 ## What is set up there
 

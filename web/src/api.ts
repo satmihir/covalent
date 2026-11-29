@@ -130,6 +130,8 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     headers: body === undefined ? undefined : { "content-type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
+  // The access token is missing or was changed; the sign-in page sets it again.
+  if (response.status === 401) location.assign("/login");
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
     throw new ApiError(data.error ?? "http", data.message ?? `Request failed (${response.status})`);

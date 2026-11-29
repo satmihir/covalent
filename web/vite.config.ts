@@ -39,7 +39,11 @@ function vad(): Plugin {
 export default defineConfig({
   plugins: [react(), vad()],
   server: {
-    proxy: { "/api": { target: "http://127.0.0.1:7420", ws: true } },
+    proxy: {
+      "/api": { target: "http://127.0.0.1:7420", ws: true },
+      // The sign-in page is the binary's own.
+      "/login": "http://127.0.0.1:7420",
+    },
   },
   // ONNX Runtime loads its WebAssembly glue at run time from /vad/; pre-bundling breaks that.
   optimizeDeps: { exclude: ["onnxruntime-web"] },

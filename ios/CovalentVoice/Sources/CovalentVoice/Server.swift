@@ -13,13 +13,16 @@ public struct Server: Sendable {
         }
     }
 
-    /// Failure is a refused request, in the words Covalent gave.
+    /// Failure is a refused request, in the words Covalent gave. Its code is Covalent's name
+    /// for the refusal, such as "unauthorized" from one that wants its access token.
     public struct Failure: LocalizedError {
         public let message: String
+        public let code: String?
         public var errorDescription: String? { message }
 
-        public init(message: String) {
+        public init(message: String, code: String? = nil) {
             self.message = message
+            self.code = code
         }
     }
 
@@ -157,7 +160,9 @@ public struct Server: Sendable {
             for: request(method, path, body: body, type: type))
         let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         if let status = (response as? HTTPURLResponse)?.statusCode, !(200..<300).contains(status) {
-            throw Failure(message: object["message"] as? String ?? "Covalent answered \(status).")
+            throw Failure(
+                message: object["message"] as? String ?? "Covalent answered \(status).",
+                code: object["error"] as? String)
         }
         return object
     }
