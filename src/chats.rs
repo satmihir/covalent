@@ -110,6 +110,9 @@ impl Launch {
             instructions.push_str(IMAGES);
         }
         instructions.push_str(crate::tools::CODING);
+        // An absolute setting opts in. Do not run the CLI just to describe a tool.
+        let claude_code_configured = std::env::var_os("COVALENT_CLAUDE_CODE")
+            .is_some_and(|path| std::path::Path::new(&path).is_absolute());
         SessionOptions {
             workspace,
             model,
@@ -123,7 +126,7 @@ impl Launch {
             max_steps: MAX_STEPS,
             max_tool_calls: MAX_TOOL_CALLS,
             origin: Some("covalent".into()),
-            host_tools: crate::tools::declarations(&crate::tools::models()),
+            host_tools: crate::tools::declarations(&crate::tools::models(), claude_code_configured),
             ..SessionOptions::default()
         }
     }
@@ -793,6 +796,7 @@ impl Chats {
         if let Some(api) = live.get(chat_id) {
             return Ok(api.clone());
         }
+        // Reuse the saved instructions and tool schema, including older session_start schemas.
         let api = session_api::resume_session(chat_id)?;
         self.attach(chat_id, &api);
         live.insert(chat_id.into(), api.clone());
@@ -1333,6 +1337,149 @@ pub fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn new_and_resumed_chats_keep_their_own_coding_tool_schema() {
+        const CHILD: &str = "COVALENT_SCHEMA_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "chats::tests::new_and_resumed_chats_keep_their_own_coding_tool_schema",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("HOME", home.path())
+                .env("XDG_CACHE_HOME", home.path().join("cache"))
+                .env("OPENAI_API_KEY", "test-key")
+                .env("REAGENT_OPENAI_AUTH", "key")
+                .env_remove("API_PROXY_URL")
+                .env("REAGENT_OPENAI_BASE_URL", "http://127.0.0.1:1")
+                .env("COVALENT_CLAUDE_CODE", home.path().join("not-installed"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let launch = Launch {
+            model: Some("gpt-6-sol".into()),
+            effort: Some("low".into()),
+            title_model: None,
+            title_effort: None,
+            scripted: None,
+            data: dir.path().to_owned(),
+            images: false,
+        };
+        let checkpoint = |id: &str| -> Value {
+            let path = reagent::checkpoint::directory(id)
+                .unwrap()
+                .join("checkpoint.json");
+            let envelope: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            envelope["state"].clone()
+        };
+        let session_start = |cp: &Value| {
+            cp["host_tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == "session_start")
+                .unwrap()
+                .clone()
+        };
+        // Save a legacy-shaped chat, with an explicit fixture rather than deriving its
+        // schema from the current declarations.
+        let old_tool = session_api::HostTool {
+            name: "session_start".into(),
+            description: "Start a re:agent session.".into(),
+            input_schema: json!({
+                "type":"object",
+                "properties":{
+                    "repo":{"type":"string"}, "name":{"type":"string"},
+                    "task":{"type":"string"}, "model":{"type":"string"},
+                    "effort":{"type":"string"}
+                },
+                "required":["repo", "name", "task", "model", "effort"],
+                "additionalProperties":false
+            }),
+            read_only: false,
+        };
+        let old_instructions =
+            "Only start re:agent sessions after confirming the model and effort.";
+        let old = session_api::open_session(SessionOptions {
+            instructions: Some(old_instructions.into()),
+            host_tools: vec![old_tool.clone()],
+            ..launch.chat_options(None, dir.path().to_owned())
+        })
+        .unwrap();
+        let old_id = old.get_snapshot().unwrap().session.session_id;
+        old.close().unwrap();
+        let store = Store::open(&dir.path().join("covalent.db")).unwrap();
+        let chats = Chats::new(store, launch);
+        let reopened = chats.session(&old_id).unwrap();
+        // This local control writes a fresh checkpoint from the resumed configuration.
+        apply(
+            &reopened,
+            SessionChange::SetEffort {
+                effort: ReasoningEffort::Named("high".into()),
+            },
+        )
+        .unwrap();
+        let saved = checkpoint(&old_id);
+        assert_eq!(saved["effort"], "high");
+        assert_eq!(session_start(&saved), json!(old_tool));
+        assert_eq!(saved["instructions"], old_instructions);
+        reopened.close().unwrap();
+
+        let new_id = chats.create(None, None).unwrap().id;
+        let saved = checkpoint(&new_id);
+        let start = session_start(&saved);
+        assert_eq!(
+            start["input_schema"]["required"],
+            json!(["repo", "name", "task"])
+        );
+        assert_eq!(
+            start["input_schema"]["properties"]["backend"]["enum"],
+            json!(["claude-code"])
+        );
+        assert!(start["description"]
+            .as_str()
+            .unwrap()
+            .contains("launch still checks"));
+        assert!(saved["instructions"]
+            .as_str()
+            .unwrap()
+            .contains(crate::tools::CODING.trim_start()));
+        chats
+            .live
+            .lock()
+            .unwrap()
+            .remove(&new_id)
+            .unwrap()
+            .close()
+            .unwrap();
+        let reopened = chats.session(&new_id).unwrap();
+        apply(
+            &reopened,
+            SessionChange::SetEffort {
+                effort: ReasoningEffort::Named("high".into()),
+            },
+        )
+        .unwrap();
+        let resumed = checkpoint(&new_id);
+        assert_eq!(resumed["effort"], "high");
+        assert_eq!(resumed["host_tools"], saved["host_tools"]);
+        assert_eq!(resumed["instructions"], saved["instructions"]);
+        reopened.close().unwrap();
+    }
 
     #[test]
     fn a_note_counts_escaped_utf8_and_preserves_spoken_and_attachment_context() {

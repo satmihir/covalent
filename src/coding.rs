@@ -1,4 +1,6 @@
+use crate::native_sessions::Native;
 use crate::repos;
+use crate::store::NativeSession;
 use reagent::session_api::{
     read_saved_entries, saved_sessions, BlockView, CommandInfo, ContentBytes, EntryContent,
     EntryView, RunInfo, RunKind, RunRef, RunState, SavedSession, SessionSnapshot,
@@ -23,7 +25,8 @@ const REPLY: usize = 2000;
 const READ: usize = 12_000;
 
 /// NOTE goes with every message to a coding Session, which nobody is watching.
-const NOTE: &str = "This message comes from Covalent, a chat the user may be speaking to from \
+pub(crate) const NOTE: &str =
+    "This message comes from Covalent, a chat the user may be speaking to from \
     their phone; they are not watching this terminal. Work in this worktree on its own branch \
     and commit your work there. Push and open a pull request only when the message asks for \
     one, and never merge. When you finish, or need the user to decide something, end with a \
@@ -39,6 +42,7 @@ pub struct Coding {
     pub launcher: Vec<OsString>,
     /// idle_exit is how long a coding Session's process stays with nothing to do, such as `10m`.
     pub idle_exit: String,
+    native: Native,
 }
 
 /// Begun is a Run that a tool started in a coding Session, for its chat to watch.
@@ -73,11 +77,20 @@ struct Listed {
     state: &'static str,
 }
 
+impl Listed {
+    fn matches(&self, which: &str) -> bool {
+        self.name == which
+            || (!self.repo.is_empty() && format!("{}/{}", self.repo, self.name) == which)
+            || self.saved.session_id == which
+    }
+}
+
 impl Coding {
     /// New runs coding Sessions with this same binary.
     pub fn new(data: PathBuf) -> Self {
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("covalent"));
         Self {
+            native: Native::new(data.clone()),
             data,
             launcher: vec![exe.into(), "reagent".into()],
             idle_exit: "10m".into(),
@@ -89,28 +102,39 @@ impl Coding {
     pub fn list(&self) -> Result<Value, String> {
         let mut sessions = self.sessions()?;
         sessions.sort_by_key(|s| s.state != "working");
-        let rows: Vec<Value> = sessions
-            .iter()
-            .take(LISTED)
-            .map(|s| {
-                json!({
-                    "name": s.name,
-                    "session_id": s.saved.session_id,
-                    "repo": s.repo,
-                    "folder": s.saved.workspace,
-                    "state": s.state,
-                    "model": s.saved.model,
-                    "last_saved": ago(s.saved.modified_at_ms),
-                    "first_message": s.saved.first_message,
-                })
-            })
-            .collect();
-        Ok(json!({"sessions": rows, "more": sessions.len().saturating_sub(LISTED)}))
+        // Leave room for both backends without shrinking the legacy list when there are no
+        // native sessions. Each backend can fill space the other backend doesn't need.
+        let native_limit = LISTED - sessions.len().min(LISTED / 2);
+        let (mut rows, native_count) = self.native.list(native_limit)?;
+        rows.extend(
+            sessions
+                .iter()
+                .take(LISTED.saturating_sub(rows.len()))
+                .map(|s| {
+                    json!({
+                        "name": s.name,
+                        "backend": "re:agent",
+                        "session_id": s.saved.session_id,
+                        "repo": s.repo,
+                        "folder": s.saved.workspace,
+                        "state": s.state,
+                        "model": s.saved.model,
+                        "last_saved": ago(s.saved.modified_at_ms),
+                        "first_message": s.saved.first_message,
+                    })
+                }),
+        );
+        Ok(
+            json!({"sessions": rows, "more": (sessions.len() + native_count).saturating_sub(LISTED)}),
+        )
     }
 
     /// Status describes one coding Session: its state, its latest reply, its recent tool
     /// calls, and what git says about its worktree.
     pub fn status(&self, which: &str) -> Result<Value, String> {
+        if let Some(session) = self.find_native(which)? {
+            return self.native.status(&session);
+        }
         let s = self.find(which)?;
         let page = read_saved_entries(&s.saved.session_id, None, 100).map_err(|e| e.message)?;
         let reply = page.entries.iter().rev().find_map(|e| assistant_text(e));
@@ -143,6 +167,9 @@ impl Coding {
 
     /// Read pages back through a Session's history, newest last, from `before` when given.
     pub fn read(&self, which: &str, before: Option<u64>) -> Result<Value, String> {
+        if let Some(session) = self.find_native(which)? {
+            return self.native.read(&session, before);
+        }
         let s = self.find(which)?;
         let page = read_saved_entries(&s.saved.session_id, before, 30).map_err(|e| e.message)?;
         let mut lines: Vec<String> = Vec::new();
@@ -167,6 +194,14 @@ impl Coding {
             "history": lines,
             "before": (first > 0).then_some(first),
         }))
+    }
+
+    pub fn start_native(&self, repo: &str, name: &str, task: &str) -> Result<Value, String> {
+        session_name(name)?;
+        if task.trim().is_empty() {
+            return Err("the task is empty".into());
+        }
+        self.native.start(repo, name, task)
     }
 
     /// Start makes a worktree on a new branch `name` in `repo`, starts a Session there with
@@ -216,6 +251,7 @@ impl Coding {
     /// Send gives a coding Session a new message, starting its process if it has none. A
     /// message sent while it works waits for the Run in progress.
     pub fn send(&self, which: &str, message: &str) -> Result<(Value, Begun), String> {
+        self.only_reagent(which, "session_send")?;
         let s = self.find(which)?;
         self.serve(&s)?;
         let run = self.send_to(&s.saved.session_id, message)?;
@@ -229,6 +265,7 @@ impl Coding {
     /// Ask puts a question to a coding Session's model about its own work, without tools and
     /// without interrupting it, and returns the answer.
     pub fn ask(&self, which: &str, question: &str) -> Result<Value, String> {
+        self.only_reagent(which, "session_ask")?;
         let s = self.find(which)?;
         self.serve(&s)?;
         let id = &s.saved.session_id;
@@ -253,6 +290,9 @@ impl Coding {
 
     /// Stop cancels the Run a coding Session is working on and waits until it has stopped.
     pub fn stop(&self, which: &str) -> Result<Value, String> {
+        if let Some(session) = self.find_native(which)? {
+            return self.native.stop(&session);
+        }
         let s = self.find(which)?;
         let id = &s.saved.session_id;
         let Ok(snapshot) = call::<SessionSnapshot>(id, &Request::GetSnapshot) else {
@@ -309,18 +349,46 @@ impl Coding {
             .collect())
     }
 
-    /// Find picks one Session by its name, `repo/name`, or Session ID.
+    fn only_reagent(&self, which: &str, action: &str) -> Result<(), String> {
+        if self.find_native(which)?.is_some() {
+            return Err(format!("{action} is unsupported for Claude Code sessions; use session_status or session_read for progress"));
+        }
+        Ok(())
+    }
+
+    /// Exact stable IDs win. Names must be unique across both backends.
+    fn find_native(&self, which: &str) -> Result<Option<NativeSession>, String> {
+        let which = which.trim();
+        let mut native = self.native.find(which)?;
+        if native.is_empty() {
+            return Ok(None);
+        }
+        if let Some(i) = native.iter().position(|s| s.id == which) {
+            return Ok(Some(native.swap_remove(i)));
+        }
+        let legacy = self.sessions()?;
+        if legacy.iter().any(|s| s.saved.session_id == which) {
+            return Ok(None);
+        }
+        if native.len() == 1 && !legacy.iter().any(|s| s.matches(which)) {
+            return Ok(native.pop());
+        }
+        Err(format!(
+            "Several sessions match {which}; use the exact session_id from session_list"
+        ))
+    }
+
+    /// Find picks one re:agent Session by its name, `repo/name`, or Session ID.
     fn find(&self, which: &str) -> Result<Listed, String> {
         let which = which.trim();
-        let found: Vec<Listed> = self
+        let mut found: Vec<Listed> = self
             .sessions()?
             .into_iter()
-            .filter(|s| {
-                s.name == which
-                    || (!s.repo.is_empty() && format!("{}/{}", s.repo, s.name) == which)
-                    || s.saved.session_id == which
-            })
+            .filter(|s| s.matches(which))
             .collect();
+        if let Some(i) = found.iter().position(|s| s.saved.session_id == which) {
+            return Ok(found.swap_remove(i));
+        }
         match found.len() {
             0 => Err(format!(
                 "there is no re:agent session named {which}; session_list names them"
@@ -833,6 +901,43 @@ mod tests {
         repos::run("git", args, dir, Duration::from_secs(30)).unwrap();
     }
 
+    #[test]
+    fn native_ask_and_send_do_not_reach_either_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("covalent.db");
+        crate::store::Store::open(&db).unwrap();
+        let registry = crate::store::NativeStore::open(&db).unwrap();
+        registry
+            .reserve("native-demo", "covalent-a", "me/repo", "ship")
+            .unwrap();
+        registry
+            .reserve("native-other", "covalent-b", "other/repo", "ship")
+            .unwrap();
+        let coding = Coding::new(dir.path().into());
+        for which in ["native-demo", "me/repo/ship"] {
+            assert!(coding
+                .ask(which, "progress?")
+                .unwrap_err()
+                .contains("unsupported"));
+            let Err(message) = coding.send(which, "continue") else {
+                panic!("native send was accepted")
+            };
+            assert!(message.contains("unsupported"));
+        }
+        assert!(coding
+            .ask("ship", "progress?")
+            .unwrap_err()
+            .contains("exact session_id"));
+        let listed = coding.list().unwrap();
+        let native = listed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["backend"] == "claude-code")
+            .count();
+        assert_eq!(native, 2);
+    }
+
     /// Coding keeps its area in `root/data`, where `me/proj` is already cloned from a local
     /// origin, and runs coding Sessions as this test binary.
     fn coding(root: &Path) -> Coding {
@@ -857,6 +962,7 @@ mod tests {
         );
         let exe = std::env::current_exe().unwrap();
         Coding {
+            native: Native::new(data.clone()),
             data,
             launcher: [
                 exe.as_os_str(),

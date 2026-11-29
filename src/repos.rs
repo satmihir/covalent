@@ -238,6 +238,46 @@ pub fn add_worktree(data: &Path, text: &str, session: &str) -> Result<PathBuf, S
     Ok(path)
 }
 
+/// Verify that a native reservation still names the same registered worktree of Covalent's
+/// clone, on the original branch. Never use a substituted directory or a nested checkout.
+pub fn verify_worktree(
+    data: &Path,
+    text: &str,
+    branch: &str,
+    canonical: &Path,
+) -> Result<(), String> {
+    let (owner, name) = repo(text)?;
+    let refuse = || {
+        format!(
+            "Cannot verify the reserved worktree and branch at {}",
+            canonical.display()
+        )
+    };
+    let expected = worktree_path(data, owner, name, branch);
+    // Canonicalize the configured data root only, not descendant aliases.
+    let root = data.canonicalize().map_err(|_| refuse())?;
+    let relative = expected.strip_prefix(data).map_err(|_| refuse())?;
+    if root.join(relative) != canonical
+        || canonical.canonicalize().ok().as_deref() != Some(canonical)
+    {
+        return Err(refuse());
+    }
+    let clone_git = clone_path(&root, owner, name).join(".git");
+    let limit = Duration::from_secs(5);
+    let field = |args: &[&str]| git(canonical, args, limit).map_err(|_| refuse());
+    if Path::new(&field(&["rev-parse", "--show-toplevel"])?) != canonical
+        || Path::new(&field(&[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+        ])?) != clone_git
+        || field(&["symbolic-ref", "HEAD"])? != format!("refs/heads/{branch}")
+    {
+        return Err(refuse());
+    }
+    Ok(())
+}
+
 /// Remove_worktree takes back a worktree and its branch that no Session ever used.
 pub fn remove_worktree(data: &Path, text: &str, session: &str) {
     let Ok((owner, name)) = repo(text) else {
