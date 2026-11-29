@@ -107,7 +107,7 @@ function CodingReply({ notice, onViewed, onClose }: { notice: Message; onViewed:
 function SessionNotice({ message, onViewed }: { message: Message; onViewed: (id: string) => void }) {
   const [open, setOpen] = useState(false);
   return (
-    <div className="row notice">
+    <div className="row session-notice">
       {message.text}
       {message.has_coding_reply && (
         <>
