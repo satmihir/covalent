@@ -21,7 +21,7 @@ import { accept } from "./attachments";
 import { Files } from "./Files";
 import { nativeApp, VOICE_ENDED } from "./nativeApp";
 import { touched } from "./fileView";
-import { FolderIcon, MenuIcon, NewChatIcon } from "./icons";
+import { FolderIcon, Logo, MenuIcon, NewChatIcon } from "./icons";
 import { ModelPicker } from "./ModelPicker";
 import type { Choice } from "./modelGrid";
 import { pairedReply } from "./pairedReply";
@@ -534,6 +534,7 @@ export function App() {
         </header>
         {empty ? (
           <div className="welcome">
+            <Logo size={64} tails />
             <h1>What can I help with?</h1>
           </div>
         ) : (

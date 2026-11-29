@@ -8,6 +8,9 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
+/// LOGO is Covalent's mark, drawn into the sign-in page.
+const LOGO: &str = include_str!("../docs/logo.svg");
+
 /// COOKIE names the cookie a browser carries the token in.
 const COOKIE: &str = "covalent_token";
 
@@ -107,12 +110,27 @@ pub fn page(wrong: bool) -> String {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Covalent</title>
 <style>
-  :root {{ color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }}
-  body {{ max-width: 22rem; margin: 20vh auto 0; padding: 0 1rem; }}
-  input, button {{ font: inherit; width: 100%; box-sizing: border-box; padding: 0.5rem; margin-top: 0.5rem; }}
+  :root {{
+    color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif;
+    --bg: #ffffff; --text: #18181b; --border: #d4d2da; --fill: #2d0e44; --on: #ffffff; --ring: #5e2edc;
+  }}
+  @media (prefers-color-scheme: dark) {{
+    :root {{ --bg: #18181b; --text: #ececef; --border: #3f3d47; --fill: #e9e1fb; --on: #18181b; --ring: #a78bfa; }}
+  }}
+  body {{ max-width: 22rem; margin: 14vh auto 0; padding: 0 1rem; background: var(--bg); color: var(--text); }}
+  svg {{ display: block; width: 7rem; margin: 0 auto -0.5rem; }}
+  h1 {{ margin: 0 0 1.5rem; text-align: center; font-size: 1.6rem; letter-spacing: -0.02em; }}
+  input, button {{
+    font: inherit; width: 100%; box-sizing: border-box; padding: 0.6rem 0.75rem; margin-top: 0.5rem;
+    border-radius: 0.6rem;
+  }}
+  input {{ border: 1px solid var(--border); background: transparent; color: inherit; }}
+  input:focus {{ outline: 2px solid var(--ring); outline-offset: 1px; }}
+  button {{ border: 0; background: var(--fill); color: var(--on); font-weight: 600; }}
   .wrong {{ color: #c0392b; }}
   small {{ opacity: 0.7; }}
 </style>
+{LOGO}
 <h1>Covalent</h1>
 <form method="post" action="/login">
   <label for="token">Access token</label>
