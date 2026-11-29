@@ -27,10 +27,12 @@ export type VoiceDeps = {
  *  which happens when the model starts the reply over. */
 const RETRIES = 5;
 
+type Turn = { interrupted: boolean };
+
 export class VoiceLoop {
   status: VoiceStatus = "listening";
-  /** turn changes whenever the user starts over, so late results of an older turn are ignored. */
-  private turn = 0;
+  /** Replacing a turn silences late results. Only an interruption also cancels a late reply. */
+  private turn: Turn = { interrupted: false };
   private speech: Speech | null = null;
   private reply: Reply | null = null;
 
@@ -43,7 +45,8 @@ export class VoiceLoop {
 
   /** Heard takes one finished utterance; it starts a new turn, replacing any unfinished one. */
   async heard(audio: Float32Array): Promise<void> {
-    const turn = this.interrupt();
+    this.interrupt();
+    const turn = this.turn;
     this.set("transcribing");
     let text: string;
     try {
@@ -62,8 +65,7 @@ export class VoiceLoop {
     }
     if (!reply) return this.fail(turn, null);
     if (turn !== this.turn) {
-      // The user spoke again while this message was on its way; its reply is not wanted.
-      if (this.deps.pending(reply.replyId)) this.deps.cancel(reply.chatId);
+      if (turn.interrupted && this.deps.pending(reply.replyId)) this.deps.cancel(reply.chatId);
       return;
     }
     this.reply = reply;
@@ -76,20 +78,20 @@ export class VoiceLoop {
   }
 
   /** Interrupt stops the current turn's reply, cancelling it if still being written. */
-  interrupt(): number {
-    this.turn += 1;
+  interrupt(): void {
+    this.turn.interrupted = true;
+    this.turn = { interrupted: false };
     this.speech?.stop();
     this.speech = null;
     if (this.reply && this.deps.pending(this.reply.replyId)) this.deps.cancel(this.reply.chatId);
     this.reply = null;
     this.set("listening");
-    return this.turn;
   }
 
   /** Close stops listening for this loop's results and the speech, and lets a reply still being
    *  written finish as text. */
   close(): void {
-    this.turn += 1;
+    this.turn = { interrupted: false };
     this.speech?.stop();
     this.speech = null;
     this.reply = null;
@@ -102,7 +104,7 @@ export class VoiceLoop {
     this.set("listening");
   }
 
-  private play(turn: number, reply: Reply, retries: number): void {
+  private play(turn: Turn, reply: Reply, retries: number): void {
     const speech = this.deps.speak(reply, () => {
       if (turn === this.turn) this.set("speaking");
     });
@@ -119,7 +121,7 @@ export class VoiceLoop {
     );
   }
 
-  private fail(turn: number, error: unknown): void {
+  private fail(turn: Turn, error: unknown): void {
     if (turn !== this.turn) return;
     if (error !== null) this.deps.onError(error);
     this.speech = null;

@@ -178,6 +178,34 @@ test("pausing stops the speech, lets the reply finish as text, and the next turn
   assert.equal(f.loop.status, "thinking");
 });
 
+for (const action of ["close", "pause"] as const) {
+  test(`${action} lets a reply finish as text even if the send is still in flight`, async () => {
+    const f = fake();
+    const heard = f.loop.heard(audio);
+    f.transcripts[0].resolve("hi");
+    await settle();
+    assert.equal(f.sends.length, 1);
+
+    f.loop[action]();
+    const resumed = action === "pause" ? f.loop.heard(audio) : null;
+    f.pending.add("r1");
+    f.sends[0].reply.resolve({ chatId: "chat", replyId: "r1" });
+    await heard;
+
+    assert.deepEqual(f.cancelled, []);
+    assert.equal(f.speeches.length, 0);
+
+    if (resumed) {
+      f.transcripts[1].resolve("again");
+      await settle();
+      const next = { chatId: "chat", replyId: "r2" };
+      f.sends[1].reply.resolve(next);
+      await resumed;
+      assert.deepEqual(f.speeches.map((s) => s.reply), [next]);
+    }
+  });
+}
+
 test("a failure is reported and the loop listens again", async () => {
   const f = fake();
   void f.loop.heard(audio);
