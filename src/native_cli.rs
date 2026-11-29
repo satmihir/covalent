@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 const TRUSTED_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 const LOCALE: &str = "en_US.UTF-8";
 const LAUNCH_CANCELLED: &str = "Claude Code launch was cancelled before dispatch";
+pub(crate) const STOP_CANCELLED: &str = "Claude Code stop was canceled before dispatch";
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(20);
 const CONTROL_BYTES: usize = 128 * 1024;
@@ -355,7 +356,7 @@ impl Cli {
                 self.launch_timeout,
                 CONTROL_BYTES,
                 ExactOutput::new(CONTROL_BYTES),
-                Some(cancelled),
+                Some((cancelled, LAUNCH_CANCELLED)),
             )
             .map_err(|error| {
                 if error.spawned {
@@ -413,7 +414,10 @@ impl Cli {
         Ok(output.stdout.finish())
     }
 
-    pub fn stop(&self, selector: Selector<'_>) -> Result<(), StopError> {
+    pub fn stop(&self, selector: Selector<'_>, cancelled: &AtomicBool) -> Result<(), StopError> {
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(StopError::BeforeSpawn(STOP_CANCELLED.into()));
+        }
         self.capabilities().map_err(StopError::BeforeSpawn)?;
         let output = self
             .run(
@@ -422,7 +426,7 @@ impl Cli {
                 CONTROL_TIMEOUT,
                 CONTROL_BYTES,
                 ExactOutput::new(CONTROL_BYTES),
-                None,
+                Some((cancelled, STOP_CANCELLED)),
             )
             .map_err(|error| {
                 if error.spawned {
@@ -506,7 +510,7 @@ impl Cli {
         timeout: Duration,
         stderr_limit: usize,
         stdout_sink: S,
-        cancelled: Option<&AtomicBool>,
+        cancellation: Option<(&AtomicBool, &'static str)>,
     ) -> Result<Captured<S>, RunError> {
         // Do not use cached capabilities to run a different binary at the same path.
         if self.executable_identity.as_ref().is_some_and(|expected| {
@@ -534,8 +538,10 @@ impl Cli {
             .stderr(Stdio::from(OwnedFd::from(stderr_peer)))
             .process_group(0);
         let deadline = Instant::now() + timeout;
-        if cancelled.is_some_and(|cancelled| cancelled.load(Ordering::SeqCst)) {
-            return Err(RunError::before_spawn_with(LAUNCH_CANCELLED));
+        if let Some((cancelled, message)) = cancellation {
+            if cancelled.load(Ordering::SeqCst) {
+                return Err(RunError::before_spawn_with(message));
+            }
         }
         let mut child = command.spawn().map_err(|_| RunError::before_spawn())?;
         drop(command);
@@ -1356,23 +1362,93 @@ impl TextTail {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PemDelimiter {
+    Begin,
+    End,
+}
+
 #[derive(Default)]
 struct LineMarkers {
-    begin: bool,
-    end: bool,
-    private_key: bool,
+    pending_pem: Option<PemDelimiter>,
+    pending_label: Option<Vec<u8>>,
+    last_key: Option<PemDelimiter>,
+    saw_key_begin: bool,
     end_user: bool,
 }
 
 impl LineMarkers {
-    // Keep enough overlap to detect even a marker split at the oversized-line cutoff.
-    const OVERLAP: usize = "private key-----".len() - 1;
+    const PEM_BEGIN: &'static [u8] = b"-----begin ";
+    const PEM_END: &'static [u8] = b"-----end ";
+    const KEY_SUFFIX: &'static [u8] = b"private key-----";
+    const MAX_KEY_LABEL_PREFIX_BYTES: usize = 64;
+    // Longest token minus one: enough lookahead to finish a token starting before the cutoff.
+    const OVERLAP: usize = Self::KEY_SUFFIX.len() - 1;
 
-    fn scan(&mut self, lower: &str) {
-        self.begin |= lower.contains("-----begin ");
-        self.end |= lower.contains("-----end ");
-        self.private_key |= lower.contains("private key-----");
+    // Return the first unprocessed byte so no PEM event gets replayed in the next window.
+    // `limit` is a character boundary, and consuming a whole ASCII token also ends at one.
+    fn scan(&mut self, lower: &str, limit: usize, open_label: &mut Option<Vec<u8>>) -> usize {
         self.end_user |= lower.contains("</user>") || lower.contains("</prompt>");
+        let mut cursor = 0;
+        while cursor < limit {
+            let rest = &lower.as_bytes()[cursor..];
+            cursor += match rest[0] {
+                b'-' if rest.starts_with(Self::PEM_BEGIN) => {
+                    self.pending_pem = Some(PemDelimiter::Begin);
+                    self.pending_label = Some(Vec::new());
+                    Self::PEM_BEGIN.len()
+                }
+                b'-' if rest.starts_with(Self::PEM_END) => {
+                    self.pending_pem = Some(PemDelimiter::End);
+                    self.pending_label = Some(Vec::new());
+                    Self::PEM_END.len()
+                }
+                b'-' if rest.starts_with(b"-----") => {
+                    // A non-key delimiter must not pick up a later, unrelated key suffix.
+                    self.pending_pem = None;
+                    self.pending_label = None;
+                    1
+                }
+                b'p' if self.pending_pem.is_some() && rest.starts_with(Self::KEY_SUFFIX) => {
+                    // Match the whole label case-insensitively. An arbitrary END and a stray
+                    // suffix must not close a key. An untrackable BEGIN still opens redaction.
+                    let label = self.pending_label.take().filter(|label| {
+                        label.is_empty()
+                            || label.strip_suffix(b" ").is_some_and(|prefix| {
+                                prefix
+                                    .split(|&byte| matches!(byte, b' ' | b'-'))
+                                    .all(|word| !word.is_empty())
+                            })
+                    });
+                    match self.pending_pem.take() {
+                        Some(PemDelimiter::Begin) => {
+                            self.last_key = Some(PemDelimiter::Begin);
+                            self.saw_key_begin = true;
+                            *open_label = label;
+                        }
+                        Some(PemDelimiter::End) if label.is_some() && label == *open_label => {
+                            self.last_key = Some(PemDelimiter::End);
+                            *open_label = None;
+                        }
+                        _ => {}
+                    }
+                    Self::KEY_SUFFIX.len()
+                }
+                byte => {
+                    if let Some(label) = &mut self.pending_label {
+                        if label.len() < Self::MAX_KEY_LABEL_PREFIX_BYTES
+                            && (byte.is_ascii_graphic() || byte == b' ')
+                        {
+                            label.push(byte);
+                        } else {
+                            self.pending_label = None;
+                        }
+                    }
+                    1
+                }
+            };
+        }
+        cursor
     }
 }
 
@@ -1390,6 +1466,7 @@ struct LogOutput {
     line_prefix: String,
     overflow: Option<LineMarkers>,
     private_key: bool,
+    open_key_label: Option<Vec<u8>>,
     user_block: bool,
     prompt: String,
     normalized_prompt: String,
@@ -1437,15 +1514,17 @@ impl LogOutput {
                 self.line_prefix.push(ch);
             }
             if self.line.len() + ch.len_utf8() > MAX_LOG_LINE_BYTES {
-                self.overflow
-                    .get_or_insert_with(LineMarkers::default)
-                    .scan(&self.line.to_ascii_lowercase());
-                let mut start = self.line.len().saturating_sub(LineMarkers::OVERLAP);
-                // Round down here to keep *at least* the necessary overlap.
-                while !self.line.is_char_boundary(start) {
-                    start -= 1;
+                let mut limit = self.line.len().saturating_sub(LineMarkers::OVERLAP);
+                // Round down here to keep *at least* the necessary lookahead.
+                while !self.line.is_char_boundary(limit) {
+                    limit -= 1;
                 }
-                self.line.drain(..start);
+                let consumed = self.overflow.get_or_insert_with(LineMarkers::default).scan(
+                    &self.line.to_ascii_lowercase(),
+                    limit,
+                    &mut self.open_key_label,
+                );
+                self.line.drain(..consumed);
             }
             self.line.push(ch);
         }
@@ -1455,12 +1534,14 @@ impl LogOutput {
         let overflow = self.overflow.take();
         let long_line = overflow.is_some();
         let mut markers = overflow.unwrap_or_default();
-        markers.scan(&self.line.to_ascii_lowercase());
+        markers.scan(
+            &self.line.to_ascii_lowercase(),
+            self.line.len(),
+            &mut self.open_key_label,
+        );
         let prefix = self.line_prefix.to_ascii_lowercase();
         let starts_user = prefix.starts_with("<user>") || prefix.starts_with("<prompt>");
-        let starts_key = markers.begin && markers.private_key;
-        let ends_key = markers.end && markers.private_key;
-        if self.private_key || starts_key {
+        if self.private_key || markers.saw_key_begin {
             if !self.private_key {
                 self.public_line("[sensitive line redacted]");
             }
@@ -1494,7 +1575,10 @@ impl LogOutput {
             line.clear();
             self.line = line;
         }
-        self.private_key = (self.private_key || starts_key) && !ends_key;
+        if let Some(delimiter) = markers.last_key {
+            // A redraw can put multiple delimiters on one logical line; the last one wins.
+            self.private_key = matches!(delimiter, PemDelimiter::Begin);
+        }
         self.user_block = (self.user_block || starts_user) && !markers.end_user;
         self.line.clear();
         self.line_prefix.clear();
@@ -1747,7 +1831,12 @@ esac
             logs.text,
             "useful result\n[prompt redacted]\n[sensitive line redacted]"
         );
-        fake.cli.stop(inventory.selector(&row.id).unwrap()).unwrap();
+        fake.cli
+            .stop(
+                inventory.selector(&row.id).unwrap(),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
         assert_eq!(
             fs::read_to_string(fake.file("stopped")).unwrap().trim(),
             SHORT
@@ -1792,7 +1881,14 @@ esac
     fn stop_distinguishes_definite_pre_spawn_from_uncertain_post_spawn() {
         let fake = Fake::new();
         let inventory = fake.cli.inventory().unwrap();
-        let stop = || fake.cli.stop(inventory.selector(SHORT).unwrap());
+        let cancelled = AtomicBool::new(true);
+        let stop = || {
+            fake.cli
+                .stop(inventory.selector(SHORT).unwrap(), &cancelled)
+        };
+        assert!(matches!(stop(), Err(StopError::BeforeSpawn(ref e)) if e == STOP_CANCELLED));
+        assert!(!fake.file("stopped").exists());
+        cancelled.store(false, Ordering::SeqCst);
 
         fs::create_dir_all(fake.file(".claude")).unwrap();
         fs::write(fake.file(".claude/settings.json"), "invalid").unwrap();
@@ -2150,6 +2246,67 @@ esac
             invalid.finish().text,
             "[log withheld: invalid terminal text]"
         );
+    }
+
+    #[test]
+    fn pem_redraw_uses_the_last_private_key_delimiter() {
+        let raw = concat!(
+            "safe first line\n",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nfirst dummy body\n",
+            "-----END OPENSSH PRIVATE KEY-----\r\x1b[2K-----BeGiN RSA PRIVATE KEY-----\n",
+            "second dummy body\n",
+            "-----END CERTIFICATE----- unrelated private key-----\nthird dummy body\n",
+            "-----END report from /unrelated/endpoint: private key-----\nfourth dummy body\n",
+            "-----END OPENSSH PRIVATE KEY-----\nfifth dummy body\n",
+            "-----END RsA PRIVATE KEY-----\nsafe after close\n",
+            "-----BEGIN PRIVATE KEY----- inline dummy body -----END PRIVATE KEY-----\n",
+            "safe final line",
+        );
+        let excerpt = sanitize_logs(raw.as_bytes(), None);
+        assert!(!excerpt.truncated);
+        assert_eq!(
+            excerpt.text,
+            "safe first line\n[sensitive line redacted]\nsafe after close\n\
+             [sensitive line redacted]\nsafe final line"
+        );
+    }
+
+    #[test]
+    fn pem_redraw_keeps_delimiter_order_across_line_cutoffs_and_reads() {
+        let begin = "-----BEGIN OPENSSH PRIVATE KEY-----";
+        let end = "-----END OPENSSH PRIVATE KEY-----";
+        let tail = "x".repeat(64);
+        // Exercise a split in the second delimiter's prefix and suffix, a delimiter just
+        // inside the first window, and one that appears after multiple overflow scans.
+        for second_at in [
+            MAX_LOG_LINE_BYTES - 3,
+            MAX_LOG_LINE_BYTES - begin.len() + 3,
+            MAX_LOG_LINE_BYTES - begin.len() - 3,
+            2 * MAX_LOG_LINE_BYTES + 3,
+        ] {
+            let pad = "x".repeat(second_at - end.len());
+            let raw = format!(
+                "{begin}\n{end}\r{pad}{begin}{tail}\nnext dummy body\n{end}\nsafe after close\n\
+                 {begin}\r{pad}{end}{tail}\nsafe final line é"
+            );
+            let mut capture = LogOutput::new(None);
+            // End the first read exactly at the line cap, counting the first line and the
+            // stripped CR separately. In the first two cases this also divides a token.
+            let cutoff = begin.len() + "\n\r".len() + MAX_LOG_LINE_BYTES;
+            let (first_read, remaining) = raw.as_bytes().split_at(cutoff);
+            capture.push(first_read).unwrap();
+            for chunk in remaining.chunks(1) {
+                capture.push(chunk).unwrap();
+            }
+            let excerpt = capture.finish();
+            assert!(excerpt.truncated);
+            assert_eq!(
+                excerpt.text,
+                "[sensitive line redacted]\nsafe after close\n\
+                 [sensitive line redacted]\nsafe final line é",
+                "second delimiter after byte {second_at}"
+            );
+        }
     }
 
     #[test]

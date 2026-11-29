@@ -12,7 +12,7 @@ use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{atomic::AtomicBool, mpsc};
 use std::time::Duration;
 
 /// LISTED bounds how many Sessions a list names, so it can be read aloud.
@@ -42,7 +42,16 @@ pub struct Coding {
     pub launcher: Vec<OsString>,
     /// idle_exit is how long a coding Session's process stays with nothing to do, such as `10m`.
     pub idle_exit: String,
-    native: Option<Native>,
+    native: Native,
+    chat_schema: ChatToolSchema,
+}
+
+/// The coding tool contract that was verified for this chat opening.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChatToolSchema {
+    Legacy,
+    Native,
+    Unknown,
 }
 
 /// Begun is a Run that a tool started in a coding Session, for its chat to watch.
@@ -90,7 +99,8 @@ impl Coding {
     pub fn new(data: PathBuf) -> Self {
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("covalent"));
         Self {
-            native: Some(Native::new(data.clone())),
+            native: Native::new(data.clone()),
+            chat_schema: ChatToolSchema::Native,
             data,
             launcher: vec![exe.into(), "reagent".into()],
             idle_exit: "10m".into(),
@@ -100,18 +110,28 @@ impl Coding {
     #[cfg(test)]
     pub(crate) fn with_native_fixture(data: PathBuf, native: Native) -> Self {
         Self {
-            native: Some(native),
+            native,
             ..Self::new(data)
         }
     }
 
     /// Bind a tool handler to the backends declared by this chat's own schema.
-    pub(crate) fn for_chat(&self, supports_native: bool) -> Self {
-        let mut coding = self.clone();
-        if !supports_native {
-            coding.native = None;
+    pub(crate) fn for_chat(&self, chat_schema: ChatToolSchema) -> Self {
+        Self {
+            chat_schema,
+            ..self.clone()
         }
-        coding
+    }
+
+    fn native(&self) -> Option<&Native> {
+        (self.chat_schema == ChatToolSchema::Native).then_some(&self.native)
+    }
+
+    fn require_session_mutations(&self) -> Result<(), String> {
+        if self.chat_schema == ChatToolSchema::Unknown {
+            return Err("Covalent could not verify this chat's coding tool schema. This chat can only read re:agent sessions; use a new chat to start, stop, send to, or ask a coding session.".into());
+        }
+        Ok(())
     }
 
     /// List names the newest coding Sessions on this machine, working ones first, including
@@ -121,7 +141,7 @@ impl Coding {
         sessions.sort_by_key(|s| s.state != "working");
         // Leave room for both backends without shrinking the legacy list when there are no
         // native sessions. Each backend can fill space the other backend doesn't need.
-        let (mut rows, native_count) = if let Some(native) = &self.native {
+        let (mut rows, native_count) = if let Some(native) = self.native() {
             let native_limit = LISTED - sessions.len().min(LISTED / 2);
             native.list(native_limit)?
         } else {
@@ -222,9 +242,10 @@ impl Coding {
         repo: &str,
         name: &str,
         task: &str,
-        cancelled: &std::sync::atomic::AtomicBool,
+        cancelled: &AtomicBool,
     ) -> Result<Value, String> {
-        let native = self.native.as_ref().ok_or(
+        self.require_session_mutations()?;
+        let native = self.native().ok_or(
             "This chat's coding tools do not support Claude Code; use a new chat for that backend",
         )?;
         session_name(name)?;
@@ -244,6 +265,7 @@ impl Coding {
         model: &str,
         effort: &str,
     ) -> Result<(Value, Begun), String> {
+        self.require_session_mutations()?;
         session_name(name)?;
         offered(model, effort)?;
         if task.trim().is_empty() {
@@ -281,6 +303,7 @@ impl Coding {
     /// Send gives a coding Session a new message, starting its process if it has none. A
     /// message sent while it works waits for the Run in progress.
     pub fn send(&self, which: &str, message: &str) -> Result<(Value, Begun), String> {
+        self.require_session_mutations()?;
         self.only_reagent(which, "session_send")?;
         let s = self.find(which)?;
         self.serve(&s)?;
@@ -295,6 +318,7 @@ impl Coding {
     /// Ask puts a question to a coding Session's model about its own work, without tools and
     /// without interrupting it, and returns the answer.
     pub fn ask(&self, which: &str, question: &str) -> Result<Value, String> {
+        self.require_session_mutations()?;
         self.only_reagent(which, "session_ask")?;
         let s = self.find(which)?;
         self.serve(&s)?;
@@ -319,9 +343,10 @@ impl Coding {
     }
 
     /// Stop cancels the Run a coding Session is working on and waits until it has stopped.
-    pub fn stop(&self, which: &str) -> Result<Value, String> {
+    pub fn stop(&self, which: &str, cancelled: &AtomicBool) -> Result<Value, String> {
+        self.require_session_mutations()?;
         if let Some((native, session)) = self.find_native(which)? {
-            return native.stop(&session);
+            return native.stop(&session, cancelled);
         }
         let s = self.find(which)?;
         let id = &s.saved.session_id;
@@ -388,7 +413,7 @@ impl Coding {
 
     /// Exact stable IDs win. Names must be unique across both backends.
     fn find_native(&self, which: &str) -> Result<Option<(&Native, NativeSession)>, String> {
-        let Some(backend) = &self.native else {
+        let Some(backend) = self.native() else {
             return Ok(None);
         };
         let which = which.trim();
@@ -815,9 +840,13 @@ pub(crate) mod tests {
     }
 
     /// Answer plays the coding model: a request naming HOLD_ME (and no later FOLLOW_UP) is
-    /// held open until the client goes away, one naming ASK_ME is answered as a question, and
-    /// normal coding turns get "Done." (plus some detail for the second routing test turn).
-    fn answer(mut stream: TcpStream, stop: &AtomicBool) {
+    /// held open until the client goes away or the test releases the fixture. A request
+    /// naming ASK_ME is answered as a question, and normal coding turns get "Done."
+    /// (plus some detail for the second routing test turn).
+    fn answer(mut stream: TcpStream, stop: &AtomicBool, release_hold: &Path) {
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         let body = read_request(&mut stream);
         let _ = write!(
             stream,
@@ -825,7 +854,15 @@ pub(crate) mod tests {
         );
         // Only the chat model advertises the host tools used in the routing test.
         let request: Value = serde_json::from_str(&body).unwrap();
-        let last = request["input"].as_array().and_then(|input| input.last());
+        let inputs = request["input"].as_array();
+        let last = inputs.and_then(|input| input.last());
+        let user_texts = || {
+            inputs
+                .into_iter()
+                .flatten()
+                .filter(|input| input["role"] == "user")
+                .filter_map(|input| input["content"][0]["text"].as_str())
+        };
         let call = match last.map(Value::to_string).unwrap_or_default().as_str() {
             input if input.contains("START_TEST_SESSION") => Some((
                 "session_start",
@@ -842,8 +879,16 @@ pub(crate) mod tests {
             input if input.contains("LIST_TEST_SESSIONS") => Some(("session_list", json!({}))),
             _ => last
                 .and_then(|input| input["content"][0]["text"].as_str())
-                .and_then(|text| text.strip_prefix("STOP_TEST_SESSION "))
-                .map(|target| ("session_stop", json!({"session":target}))),
+                .and_then(|text| text.split_once(' '))
+                .and_then(|(command, target)| {
+                    let name = match command {
+                        "STOP_TEST_SESSION" => "session_stop",
+                        "STATUS_TEST_SESSION" => "session_status",
+                        "READ_TEST_SESSION" => "session_read",
+                        _ => return None,
+                    };
+                    Some((name, json!({"session":target})))
+                }),
         };
         if let Some((name, args)) = call {
             let advertised = request["tools"].as_array().is_some_and(|tools| {
@@ -860,11 +905,16 @@ pub(crate) mod tests {
         }
         let text = if body.contains("ASK_ME") {
             "Still working on it."
-        } else if body.contains("HOLD_ME") && !body.contains("FOLLOW_UP") {
-            while !stop.load(Ordering::Acquire) && stream.write_all(b": held\n\n").is_ok() {
+        } else if user_texts().any(|text| text.contains("HOLD_ME"))
+            && !user_texts().any(|text| text.contains("FOLLOW_UP"))
+        {
+            while !release_hold.exists() {
+                if stop.load(Ordering::Acquire) || stream.write_all(b": held\n\n").is_err() {
+                    return;
+                }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            return;
+            "Done."
         } else if last.is_some_and(|line| line.to_string().contains("SECOND_TEST_TURN")) {
             "Done.\n\nThe full coding reply contains this detail."
         } else {
@@ -895,6 +945,7 @@ pub(crate) mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let server = {
             let stop = stop.clone();
+            let release_hold = root.path().join("release-held-model");
             std::thread::spawn(move || {
                 let mut answers = vec![];
                 while !stop.load(Ordering::Acquire) {
@@ -902,7 +953,10 @@ pub(crate) mod tests {
                         Ok((stream, _)) => {
                             stream.set_nonblocking(false).unwrap();
                             let stop = stop.clone();
-                            answers.push(std::thread::spawn(move || answer(stream, &stop)));
+                            let release_hold = release_hold.clone();
+                            answers.push(std::thread::spawn(move || {
+                                answer(stream, &stop, &release_hold)
+                            }));
                         }
                         Err(_) => std::thread::sleep(Duration::from_millis(2)),
                     }
@@ -1000,7 +1054,8 @@ pub(crate) mod tests {
         );
         let exe = std::env::current_exe().unwrap();
         Coding {
-            native: Some(Native::new(data.clone())),
+            native: Native::new(data.clone()),
+            chat_schema: ChatToolSchema::Native,
             data,
             launcher: [
                 exe.as_os_str(),
@@ -1016,7 +1071,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    pub(crate) fn eventually(what: &str, mut done: impl FnMut() -> bool) {
         let end = Instant::now() + Duration::from_secs(20);
         while !done() {
             assert!(Instant::now() < end, "timed out waiting for {what}");
@@ -1114,7 +1169,7 @@ pub(crate) mod tests {
         assert!(active[&b].active);
         assert!(!active[&a].active);
         assert_eq!(active[&b].reply_ids, [both[1].clone()]);
-        coding.stop("fix-it").unwrap();
+        coding.stop("fix-it", &AtomicBool::new(false)).unwrap();
         eventually("the stopped watch to clear", || {
             !chats.coding_status().unwrap()[&b].active
         });
@@ -1185,7 +1240,10 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(asked["answer"], "Still working on it.");
 
-        assert_eq!(coding.stop("fix-it").unwrap()["state"], "stopped");
+        assert_eq!(
+            coding.stop("fix-it", &AtomicBool::new(false)).unwrap()["state"],
+            "stopped"
+        );
         assert_eq!(ended(&begun), None, "a stopped Run needs no notice");
         let stopped = coding.status("fix-it").unwrap();
         assert_eq!(stopped["state"], "stopped");
@@ -1232,7 +1290,9 @@ pub(crate) mod tests {
                 == 2
         });
         eventually("the resumed process to exit", || !open());
-        assert!(coding.stop("fix-it").unwrap()["note"] == "it was not working");
+        assert!(
+            coding.stop("fix-it", &AtomicBool::new(false)).unwrap()["note"] == "it was not working"
+        );
         assert!(coding
             .status("nothing")
             .unwrap_err()

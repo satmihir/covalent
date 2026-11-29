@@ -117,7 +117,7 @@ pub fn answer(coding: &Coding, call: &HostToolCall) -> (HostToolOutcome, Option<
         "session_read" => plain(coding.read(text("session"), args["before"].as_u64())),
         "session_send" => begun(coding.send(text("session"), text("message"))),
         "session_ask" => plain(coding.ask(text("session"), text("question"))),
-        "session_stop" => plain(coding.stop(text("session"))),
+        "session_stop" => plain(coding.stop(text("session"), &call.cancelled)),
         name => Err(format!("Covalent has no tool named {name}")),
     };
     match result {

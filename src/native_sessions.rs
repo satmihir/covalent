@@ -1,5 +1,5 @@
 //! Covalent ownership and launch admission. The CLI inventory is evidence, not a session store.
-use crate::native_cli::{Cli, Inventory, InventoryRow, LaunchError, StopError};
+use crate::native_cli::{Cli, Inventory, InventoryRow, LaunchError, StopError, STOP_CANCELLED};
 use crate::repos;
 use crate::store::{NativePhase as Phase, NativeSession, NativeStore};
 use serde_json::{json, Value};
@@ -391,7 +391,10 @@ impl Native {
         Ok(value)
     }
 
-    pub fn stop(&self, session: &NativeSession) -> Result<Value, String> {
+    pub fn stop(&self, session: &NativeSession, cancelled: &AtomicBool) -> Result<Value, String> {
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(STOP_CANCELLED.into());
+        }
         if session.phase != Phase::Bound {
             return Err("Claude Code stop requires an already bound session without a pending stop; use session_status to check it first".into());
         }
@@ -410,6 +413,9 @@ impl Native {
             return Err("Claude Code inventory does not verify that the bound session is running; nothing was stopped".into());
         }
         inventory.selector(&entry.id)?;
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(STOP_CANCELLED.into());
+        }
         if !db
             .transition(
                 &session.id,
@@ -423,6 +429,9 @@ impl Native {
             return Err("Claude Code session changed concurrently; no stop was sent".into());
         }
         let dispatch = || {
+            if cancelled.load(Ordering::SeqCst) {
+                return Err(StopError::BeforeSpawn(STOP_CANCELLED.into()));
+            }
             let worktree = self.worktree(session).map_err(StopError::BeforeSpawn)?;
             // Re-observe after claiming the stop. In particular, never use a short ID
             // that was reassigned or became ambiguous while Covalent was claiming it.
@@ -439,7 +448,9 @@ impl Native {
                 ));
             }
             let selector = fresh.selector(&latest.id).map_err(StopError::BeforeSpawn)?;
-            cli.stop(selector)
+            // Cancellation after spawn doesn't undo a stop. Finish observing and recording
+            // the actual outcome even if the calling chat no longer waits for it.
+            cli.stop(selector, cancelled)
         };
         match dispatch() {
             Ok(()) => {}

@@ -1,5 +1,5 @@
 use crate::activity::Action;
-use crate::coding::{Begun, Ended};
+use crate::coding::{Begun, ChatToolSchema, Ended};
 use crate::files::Attachment;
 use crate::personalization::{Personalization, CLEARED, MESSAGE};
 use crate::store::{Chat, Image, Message, NoticeContext, Store};
@@ -454,7 +454,7 @@ impl Chats {
             Failure::new(500, "workspace", format!("create the chat's folder: {e}"))
         })?;
         let options = self.launch.chat_options(chosen, workspace.clone());
-        let supports_native = supports_native_tools(&options.host_tools);
+        let tool_schema = chat_tool_schema(&options.host_tools);
         let api = match session_api::open_session(options) {
             Ok(api) => api,
             Err(error) => {
@@ -464,7 +464,7 @@ impl Chats {
         };
         let snapshot = api.get_snapshot()?;
         let id = snapshot.session.session_id;
-        self.attach(&id, &api, supports_native);
+        self.attach(&id, &api, tool_schema);
         let chat = self.store.lock().unwrap().create_chat(
             &id,
             &snapshot.model,
@@ -799,20 +799,21 @@ impl Chats {
             return Ok(api.clone());
         }
         // Reuse the saved instructions and tool schema, including older session_start schemas.
-        let saved = saved_native_tools(chat_id);
+        let saved = saved_host_tools(chat_id);
         let api = session_api::resume_session(chat_id)?;
         // Resume now holds the checkpoint lease. Recovery may rewrite the checkpoint but
-        // preserves host_tools. If the declarations changed across opening, fail closed.
-        let supports_native = saved
-            .is_some_and(|before| saved_native_tools(chat_id).is_some_and(|after| before == after));
-        self.attach(chat_id, &api, supports_native);
+        // preserves host_tools. Unreadable or changed declarations cannot authorize mutations.
+        let tool_schema = saved
+            .filter(|before| saved_host_tools(chat_id).as_ref() == Some(before))
+            .map_or(ChatToolSchema::Unknown, |tools| chat_tool_schema(&tools));
+        self.attach(chat_id, &api, tool_schema);
         live.insert(chat_id.into(), api.clone());
         Ok(api)
     }
 
     /// Attach makes Covalent answer this chat's coding tool calls.
-    fn attach(&self, chat_id: &str, api: &SessionApi, supports_native: bool) {
-        let coding = self.coding.for_chat(supports_native);
+    fn attach(&self, chat_id: &str, api: &SessionApi, tool_schema: ChatToolSchema) {
+        let coding = self.coding.for_chat(tool_schema);
         let (me, chat_id) = (self.me.clone(), chat_id.to_owned());
         api.set_host_tools(move |call| {
             let (outcome, begun) = crate::tools::answer(&coding, call);
@@ -1321,27 +1322,65 @@ fn offered(model: &str, effort: Option<&str>) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Claude Code dispatch requires one unambiguous declaration of the current backend marker.
-fn supports_native_tools(tools: &[HostTool]) -> bool {
+/// Identify the two known session_start signatures, ignoring descriptive text. In particular,
+/// an absent backend property alone is not evidence that a declaration is the legacy schema.
+fn chat_tool_schema(tools: &[HostTool]) -> ChatToolSchema {
     let mut starts = tools.iter().filter(|tool| tool.name == "session_start");
     let Some(tool) = starts.next() else {
-        return false;
+        return ChatToolSchema::Unknown;
     };
     let schema = &tool.input_schema;
-    let backend = &schema["properties"]["backend"];
-    starts.next().is_none()
-        && schema["type"] == "object"
-        && backend["type"] == "string"
-        && backend["enum"].as_array().is_some_and(|values| {
-            matches!(values.as_slice(), [value] if value == crate::native_sessions::BACKEND)
+    let Some(properties) = schema["properties"].as_object() else {
+        return ChatToolSchema::Unknown;
+    };
+    let Some(required) = schema["required"].as_array() else {
+        return ChatToolSchema::Unknown;
+    };
+    let base = ["repo", "name", "task", "model", "effort"];
+    if starts.next().is_some()
+        || tool.read_only
+        || !schema.as_object().is_some_and(|schema| schema.len() == 4)
+        || schema["type"] != "object"
+        || schema["additionalProperties"] != false
+        || !base.iter().all(|name| {
+            let field = &schema["properties"][*name];
+            field["type"] == "string"
+                && field.as_object().is_some_and(|field| {
+                    field
+                        .keys()
+                        .all(|key| matches!(key.as_str(), "type" | "description"))
+                })
         })
+    {
+        return ChatToolSchema::Unknown;
+    }
+    let requires = |fields: &[&str]| {
+        required.len() == fields.len()
+            && fields
+                .iter()
+                .all(|name| required.iter().any(|v| v == *name))
+    };
+    match properties.get("backend") {
+        None if properties.len() == base.len() && requires(&base) => ChatToolSchema::Legacy,
+        Some(backend)
+            if properties.len() == base.len() + 1
+                && requires(&base[..3])
+                && backend.as_object().is_some_and(|property| {
+                    property.keys().all(|key| matches!(key.as_str(), "type" | "enum" | "description"))
+                })
+                && backend["type"] == "string"
+                && backend["enum"].as_array().is_some_and(|values| {
+                    matches!(values.as_slice(), [value] if value == crate::native_sessions::BACKEND)
+                }) => ChatToolSchema::Native,
+        _ => ChatToolSchema::Unknown,
+    }
 }
 
 /// The pinned Session API does not expose host_tools, and checkpoint::load takes a lease
 /// that must be released before resume_session can acquire its own. Read the v2 envelope
 /// independently without opening the legacy lease, with the same payload digest check.
-/// Unknown or oversized checkpoints can still resume with re:agent-only dispatch.
-fn saved_native_tools(chat_id: &str) -> Option<Vec<HostTool>> {
+/// Checkpoints we cannot inspect can still resume, but their coding tools cannot mutate sessions.
+fn saved_host_tools(chat_id: &str) -> Option<Vec<HostTool>> {
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
@@ -1378,10 +1417,10 @@ fn saved_native_tools(chat_id: &str) -> Option<Vec<HostTool>> {
     if bytes.len() as u64 > LIMIT {
         return None;
     }
-    native_checkpoint_tools(chat_id, &bytes)
+    checkpoint_host_tools(chat_id, &bytes)
 }
 
-fn native_checkpoint_tools(chat_id: &str, bytes: &[u8]) -> Option<Vec<HostTool>> {
+fn checkpoint_host_tools(chat_id: &str, bytes: &[u8]) -> Option<Vec<HostTool>> {
     use serde_json::value::RawValue;
 
     #[derive(serde::Deserialize)]
@@ -1406,8 +1445,7 @@ fn native_checkpoint_tools(chat_id: &str, bytes: &[u8]) -> Option<Vec<HostTool>>
         return None;
     }
     let state: State = serde_json::from_str(saved.state.get()).ok()?;
-    (state.version == 2 && state.id == chat_id && supports_native_tools(&state.host_tools))
-        .then_some(state.host_tools)
+    (state.version == 2 && state.id == chat_id).then_some(state.host_tools)
 }
 
 /// Apply makes one change to an idle Session and waits until it has taken effect.
@@ -1437,7 +1475,7 @@ mod tests {
     use serde_json::{json, Value};
 
     #[test]
-    fn native_checkpoint_marker_requires_integrity_and_a_single_declaration() {
+    fn checkpoint_schema_requires_integrity_and_a_known_declaration() {
         let id = "0123456789abcdef";
         let tools = crate::tools::declarations("", false);
         let state = json!({"version":2,"id":id,"host_tools":tools,"phase":"idle"});
@@ -1447,11 +1485,16 @@ mod tests {
             format!(r#"{{"version":2,"id":"{id}","state":{state},"sha256":"{sha256}"}}"#)
         };
         let valid = envelope(&state);
-        assert_eq!(native_checkpoint_tools(id, valid.as_bytes()), Some(tools));
+        assert_eq!(checkpoint_host_tools(id, valid.as_bytes()), Some(tools));
+        let schema = |state: &Value| {
+            let tools = checkpoint_host_tools(id, envelope(state).as_bytes()).unwrap();
+            chat_tool_schema(&tools)
+        };
+        assert_eq!(schema(&state), ChatToolSchema::Native);
         let corrupted = valid.replacen(r#""phase":"idle""#, r#""phase":"terminal""#, 1);
         assert_ne!(corrupted, valid);
-        assert!(native_checkpoint_tools(id, corrupted.as_bytes()).is_none());
-        assert!(native_checkpoint_tools("fedcba9876543210", valid.as_bytes()).is_none());
+        assert!(checkpoint_host_tools(id, corrupted.as_bytes()).is_none());
+        assert!(checkpoint_host_tools("fedcba9876543210", valid.as_bytes()).is_none());
 
         let start = state["host_tools"]
             .as_array()
@@ -1464,11 +1507,26 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(start.clone());
-        assert!(native_checkpoint_tools(id, envelope(&ambiguous).as_bytes()).is_none());
+        assert_eq!(schema(&ambiguous), ChatToolSchema::Unknown);
         let mut mixed = start.clone();
         mixed["input_schema"]["properties"]["backend"]["enum"] = json!(["claude-code", "re:agent"]);
         ambiguous["host_tools"] = json!([mixed]);
-        assert!(native_checkpoint_tools(id, envelope(&ambiguous).as_bytes()).is_none());
+        assert_eq!(schema(&ambiguous), ChatToolSchema::Unknown);
+
+        // A missing marker can also be an unknown shape. Only the old required fields
+        // and closed property set positively identify a legacy declaration.
+        let mut legacy = start.clone();
+        legacy["input_schema"]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("backend");
+        ambiguous["host_tools"] = json!([legacy]);
+        assert_eq!(schema(&ambiguous), ChatToolSchema::Unknown);
+        ambiguous["host_tools"][0]["input_schema"]["required"] =
+            json!(["name", "task", "repo", "effort", "model"]);
+        assert_eq!(schema(&ambiguous), ChatToolSchema::Legacy);
+        ambiguous["host_tools"] = json!([]);
+        assert_eq!(schema(&ambiguous), ChatToolSchema::Unknown);
     }
 
     #[test]
@@ -1674,6 +1732,152 @@ mod tests {
         assert_eq!(fake.calls(), "launch\nstop\n");
         assert_eq!(fake.row(&native).phase, crate::store::NativePhase::Stopped);
         reopened.close().unwrap();
+    }
+
+    #[test]
+    fn resumed_unknown_schema_cannot_stop_either_same_named_session() {
+        use crate::coding::tests::{eventually, isolated};
+        use crate::native_sessions::tests::Fixture;
+        use reagent::session_socket::{self, Request};
+        use std::time::Duration;
+
+        let Some(root) =
+            isolated("chats::tests::resumed_unknown_schema_cannot_stop_either_same_named_session")
+        else {
+            return;
+        };
+        let fake = Fixture::new();
+        let native = fake.native();
+        fake.write("trusted", "");
+        let started = fake.start(&native).unwrap();
+        let native_id = started["session_id"].as_str().unwrap();
+        let launch = Launch {
+            model: Some("gpt-6-sol".into()),
+            effort: Some("low".into()),
+            title_model: None,
+            title_effort: None,
+            scripted: None,
+            data: fake.data.clone(),
+            images: false,
+        };
+        let legacy_workspace = root.join("ship-it");
+        std::fs::create_dir(&legacy_workspace).unwrap();
+        let legacy = session_api::open_session(SessionOptions {
+            origin: None,
+            host_tools: vec![],
+            ..launch.chat_options(None, legacy_workspace)
+        })
+        .unwrap();
+        let held = legacy
+            .send_message(&reagent::types::new_id(), b"HOLD_ME", PlanMode::Keep)
+            .unwrap()
+            .run
+            .unwrap();
+        let legacy_id = &held.session.session_id;
+        let (socket_done, socket_result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = session_socket::serve(legacy, Duration::from_millis(100));
+            let _ = socket_done.send(result);
+        });
+        let working = || {
+            session_socket::call::<SessionSnapshot>(legacy_id, &Request::GetSnapshot).is_ok_and(
+                |snapshot| {
+                    snapshot.live_runs.iter().any(|run| {
+                        run.run == held && run.state == RunState::Running && !run.cancel_requested
+                    })
+                },
+            )
+        };
+        eventually(
+            "the same-named re:agent run to be working over its socket",
+            working,
+        );
+
+        // re:agent accepts and persists this schema, but Covalent cannot interpret its
+        // backend marker. No large or invalid checkpoint is needed to test real resume.
+        let release_hold = root.join("release-held-model");
+        let mut options = launch.chat_options(None, root);
+        let start = options
+            .host_tools
+            .iter_mut()
+            .find(|tool| tool.name == "session_start")
+            .unwrap();
+        start.input_schema["properties"]["backend"]["enum"] = json!(["claude-code", "re:agent"]);
+        let declared = options.host_tools.clone();
+        let instructions = options.instructions.clone().unwrap();
+        let original = session_api::open_session(options).unwrap();
+        let chat_id = original.get_snapshot().unwrap().session.session_id;
+        let before = original
+            .send_message(
+                &reagent::types::new_id(),
+                b"Before reopening",
+                PlanMode::Keep,
+            )
+            .unwrap()
+            .run
+            .unwrap();
+        assert_eq!(
+            original.wait_run(&before).unwrap().result.unwrap().status,
+            "completed"
+        );
+        original.close().unwrap();
+
+        let store = Store::open(&fake.data.join("covalent.db")).unwrap();
+        let coding = crate::coding::Coding::with_native_fixture(fake.data.clone(), native.clone());
+        let chats = Chats::with_coding(store, launch, coding);
+        let resumed = chats.session(&chat_id).unwrap();
+        for target in ["ship-it", legacy_id, native_id] {
+            let outcome = call_coding_tool(
+                &resumed,
+                &format!("STOP_TEST_SESSION {target}"),
+                "session_stop",
+            );
+            assert!(!outcome.ok, "{outcome:?}");
+            assert_eq!(outcome.code.bytes, b"host_tool_failed");
+            let message = String::from_utf8_lossy(&outcome.message.bytes);
+            assert!(
+                message.contains("could not verify this chat's coding tool schema"),
+                "{message}"
+            );
+            assert!(message.contains("use a new chat"), "{message}");
+        }
+        assert!(working(), "the re:agent run must not be stopped");
+        assert_eq!(fake.row(&native).phase, crate::store::NativePhase::Bound);
+        assert_eq!(fake.calls(), "launch\n");
+
+        let listed = call_coding_tool(&resumed, "LIST_TEST_SESSIONS", "session_list");
+        assert!(listed.ok, "{listed:?}");
+        let data: Value = serde_json::from_slice(&listed.data.bytes).unwrap();
+        let rows = data["sessions"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["session_id"], legacy_id.as_str());
+        assert_eq!(rows[0]["state"], "working");
+        for (command, tool) in [
+            ("STATUS_TEST_SESSION", "session_status"),
+            ("READ_TEST_SESSION", "session_read"),
+        ] {
+            let outcome = call_coding_tool(&resumed, &format!("{command} {native_id}"), tool);
+            assert!(!outcome.ok, "{outcome:?}");
+        }
+        assert_eq!(fake.calls(), "launch\n");
+        assert!(resumed.read_entries(None, 100).unwrap().entries.iter().any(|entry| matches!(
+            &entry.content, session_api::EntryContent::User { text, .. } if text.bytes == b"Before reopening"
+        )));
+        let path = reagent::checkpoint::directory(&chat_id)
+            .unwrap()
+            .join("checkpoint.json");
+        let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved["state"]["host_tools"], json!(declared));
+        assert_eq!(saved["state"]["instructions"], instructions);
+
+        // Keep the run live through all assertions. End the mock SSE stream normally
+        // so teardown does not depend on cancelling a request that is still streaming.
+        std::fs::write(release_hold, []).unwrap();
+        socket_result
+            .recv_timeout(Duration::from_secs(5))
+            .expect("legacy session socket did not shut down after releasing its model")
+            .unwrap();
+        resumed.close().unwrap();
     }
 
     fn call_coding_tool(

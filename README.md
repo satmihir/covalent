@@ -282,8 +282,10 @@ backend, repository, branch, task and pull request intent before starting. The
 local CLI chooses the model and effort; the chat's model picker and re:agent's
 catalog do not configure it. Existing chats keep their saved instructions and
 tool schemas. A chat that predates this feature cannot discover or control
-native sessions; use a new chat. The new chat's availability hint records whether
-the path was configured at creation; actual launch checks still apply.
+native sessions; use a new chat. If Covalent cannot verify a saved tool schema,
+it refuses coding-session changes rather than choosing a backend by name. The
+new chat's availability hint records whether the path was configured at
+creation; actual launch checks still apply.
 
 If Claude Code requires the worktree to be trusted, Covalent reports its exact
 path. Open Claude Code interactively in that directory and review the trust
@@ -309,8 +311,10 @@ locally before taking further action; Covalent does not replay unresolved work.
 Covalent checks inventory twice before dispatch and refuses a changed or
 ambiguous short ID. The CLI provides no atomic verify-and-stop operation, so
 a race remains after the last pre-dispatch observation. Do not make
-simultaneous changes to the same session directly in Claude Code. An exit
-code of zero without corroborating inventory still leaves the stop unresolved.
+simultaneous changes to the same session directly in Claude Code. Cancellation
+observed before dispatch prevents the stop; it cannot undo a dispatched stop.
+An exit code of zero without corroborating inventory still leaves the stop
+unresolved.
 
 The worktree is not a sandbox. Claude Code runs as your OS user using its own
 permissions and policies, subject to your account's eligibility, limits, and
