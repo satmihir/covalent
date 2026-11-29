@@ -19,10 +19,10 @@ use std::time::Duration;
 const LISTED: usize = 15;
 
 /// REPLY bounds the reply text one status returns.
-const REPLY: usize = 2000;
+pub(crate) const REPLY: usize = 2000;
 
 /// READ bounds the text one page of a Session's history returns.
-const READ: usize = 12_000;
+pub(crate) const READ: usize = 12_000;
 
 /// NOTE goes with every message to a coding Session, which nobody is watching.
 pub(crate) const NOTE: &str =
@@ -66,6 +66,8 @@ pub enum Outcome {
     Completed,
     Failed,
     Unknown,
+    /// The session is waiting on something only the user can answer.
+    NeedsInput,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -237,13 +239,16 @@ impl Coding {
         }))
     }
 
+    /// Start_native starts a Claude Code session on `task` in a new worktree of `repo`.
     pub fn start_native(
         &self,
         repo: &str,
         name: &str,
         task: &str,
+        model: &str,
+        effort: &str,
         cancelled: &AtomicBool,
-    ) -> Result<Value, String> {
+    ) -> Result<(Value, Begun), String> {
         self.require_session_mutations()?;
         let native = self.native().ok_or(
             "This chat's coding tools do not support Claude Code; use a new chat for that backend",
@@ -252,7 +257,7 @@ impl Coding {
         if task.trim().is_empty() {
             return Err("the task is empty".into());
         }
-        native.start(repo, name, task, cancelled)
+        native.start(repo, name, task, model, effort, cancelled)
     }
 
     /// Start makes a worktree on a new branch `name` in `repo`, starts a Session there with
@@ -302,9 +307,16 @@ impl Coding {
 
     /// Send gives a coding Session a new message, starting its process if it has none. A
     /// message sent while it works waits for the Run in progress.
-    pub fn send(&self, which: &str, message: &str) -> Result<(Value, Begun), String> {
+    pub fn send(
+        &self,
+        which: &str,
+        message: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<(Value, Begun), String> {
         self.require_session_mutations()?;
-        self.only_reagent(which, "session_send")?;
+        if let Some((native, session)) = self.find_native(which)? {
+            return native.send(&session, message, cancelled);
+        }
         let s = self.find(which)?;
         self.serve(&s)?;
         let run = self.send_to(&s.saved.session_id, message)?;
@@ -319,7 +331,9 @@ impl Coding {
     /// without interrupting it, and returns the answer.
     pub fn ask(&self, which: &str, question: &str) -> Result<Value, String> {
         self.require_session_mutations()?;
-        self.only_reagent(which, "session_ask")?;
+        if let Some((native, session)) = self.find_native(which)? {
+            return native.ask(&session, question);
+        }
         let s = self.find(which)?;
         self.serve(&s)?;
         let id = &s.saved.session_id;
@@ -402,13 +416,6 @@ impl Coding {
                 }
             })
             .collect())
-    }
-
-    fn only_reagent(&self, which: &str, action: &str) -> Result<(), String> {
-        if self.find_native(which)?.is_some() {
-            return Err(format!("{action} is unsupported for Claude Code sessions; use session_status or session_read for progress"));
-        }
-        Ok(())
     }
 
     /// Exact stable IDs win. Names must be unique across both backends.
@@ -546,16 +553,19 @@ impl Coding {
             .run
             .ok_or_else(|| "the message was admitted without a Run".into())
     }
-}
 
-/// Ended waits until a Run that a tool started ends, and says how, as a chat's notice
-/// should. A Run the user stopped needs no notice.
-pub fn ended(begun: &Begun) -> Option<Ended> {
-    let run = Request::WaitRun {
-        run: begun.run.clone(),
-    };
-    let info = call::<RunInfo>(&begun.run.session.session_id, &run).ok();
-    describe_end(begun, info)
+    /// Ended waits until a turn that a tool started ends, and says how, as a chat's notice
+    /// should. A turn the user stopped needs no notice.
+    pub fn ended(&self, begun: &Begun) -> Option<Ended> {
+        let session = &begun.run.session.session_id;
+        if session.starts_with("native-") {
+            return self.native.ended(session, begun.run.run_id.parse().ok()?);
+        }
+        let run = Request::WaitRun {
+            run: begun.run.clone(),
+        };
+        describe_end(begun, call::<RunInfo>(session, &run).ok())
+    }
 }
 
 fn describe_end(begun: &Begun, info: Option<RunInfo>) -> Option<Ended> {
@@ -994,27 +1004,30 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn native_ask_and_send_do_not_reach_either_backend() {
+    fn a_claude_code_session_that_never_started_takes_no_message_or_question() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("covalent.db");
         crate::store::Store::open(&db).unwrap();
         let registry = crate::store::NativeStore::open(&db).unwrap();
-        registry
-            .reserve("native-demo", "covalent-a", "me/repo", "ship", &[0; 32])
-            .unwrap();
-        registry
-            .reserve("native-other", "covalent-b", "other/repo", "ship", &[0; 32])
-            .unwrap();
+        for (id, label, repo) in [
+            ("native-demo", "covalent-a", "me/repo"),
+            ("native-other", "covalent-b", "other/repo"),
+        ] {
+            registry
+                .reserve(id, label, repo, "ship", &[0; 32], "opus", "high")
+                .unwrap();
+        }
         let coding = Coding::new(dir.path().into());
+        let go = AtomicBool::new(false);
         for which in ["native-demo", "me/repo/ship"] {
             assert!(coding
                 .ask(which, "progress?")
                 .unwrap_err()
-                .contains("unsupported"));
-            let Err(message) = coding.send(which, "continue") else {
-                panic!("native send was accepted")
+                .contains("has not started"));
+            let Err(message) = coding.send(which, "continue", &go) else {
+                panic!("a session that never started took a message")
             };
-            assert!(message.contains("unsupported"));
+            assert!(message.contains("is preparing"), "{message}");
         }
         assert!(coding
             .ask("ship", "progress?")
@@ -1244,15 +1257,17 @@ pub(crate) mod tests {
             coding.stop("fix-it", &AtomicBool::new(false)).unwrap()["state"],
             "stopped"
         );
-        assert_eq!(ended(&begun), None, "a stopped Run needs no notice");
+        assert_eq!(coding.ended(&begun), None, "a stopped Run needs no notice");
         let stopped = coding.status("fix-it").unwrap();
         assert_eq!(stopped["state"], "stopped");
         assert_eq!(stopped["git"]["pushed"], false);
         assert_eq!(stopped["git"]["commits_ahead_of_default_branch"], 0);
 
-        let (_, follow_up) = coding.send("fix-it", "FOLLOW_UP: carry on").unwrap();
+        let (_, follow_up) = coding
+            .send("fix-it", "FOLLOW_UP: carry on", &AtomicBool::new(false))
+            .unwrap();
         assert_eq!(
-            ended(&follow_up),
+            coding.ended(&follow_up),
             Some(Ended {
                 outcome: Outcome::Completed,
                 text: "re:agent session fix-it finished: Done.".into(),
@@ -1280,7 +1295,9 @@ pub(crate) mod tests {
         };
         eventually("the idle process to exit", || !open());
         assert_eq!(coding.status("fix-it").unwrap()["state"], "waiting");
-        coding.send("fix-it", "FOLLOW_UP: once more").unwrap();
+        coding
+            .send("fix-it", "FOLLOW_UP: once more", &AtomicBool::new(false))
+            .unwrap();
         eventually("the resumed session to answer", || {
             let page = read_saved_entries(&id, None, 100).unwrap();
             page.entries

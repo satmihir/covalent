@@ -32,9 +32,8 @@ const CONTROL_BYTES: usize = 128 * 1024;
 const INVENTORY_BYTES: usize = 1024 * 1024;
 const SETTINGS_BYTES: usize = 256 * 1024;
 const MAX_PROMPT_BYTES: usize = 32 * 1024;
-const PUBLIC_LOG_BYTES: usize = 12_000;
-const MAX_LOG_INPUT_BYTES: usize = 32 * 1024 * 1024;
-const MAX_LOG_LINE_BYTES: usize = CONTROL_BYTES;
+const ASK_TIMEOUT: Duration = Duration::from_secs(180);
+const ASK_BYTES: usize = 1024 * 1024;
 
 #[cfg(target_os = "macos")]
 const MANAGED_DIR: &str = "/Library/Application Support/ClaudeCode";
@@ -51,6 +50,8 @@ pub struct Cli {
     managed_dir: PathBuf,
     capabilities: Arc<Mutex<bool>>,
     launch_timeout: Duration,
+    /// The PATH a session's commands run with: Covalent's own, as re:agent sessions get.
+    path: String,
 }
 
 /// A failed dispatch isn't necessarily a dispatch that didn't happen. Reconcile inventory
@@ -91,11 +92,6 @@ impl fmt::Display for StopError {
 #[derive(PartialEq, Eq)]
 pub struct Selector<'a>(&'a str);
 
-pub struct Excerpt {
-    pub text: String,
-    pub truncated: bool,
-}
-
 #[derive(Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct InventoryRow {
@@ -108,6 +104,7 @@ pub struct InventoryRow {
     pub state: Option<String>,
     pub status: Option<String>,
     pub pid: Option<u32>,
+    pub waiting_for: Option<String>,
 }
 
 /// Keeps every inventory row, including interactive, unfamiliar, and stopped rows. Do not
@@ -157,6 +154,8 @@ impl InventoryRow {
             && !matches!(self.state.as_deref(), Some("failed" | "stopped"))
     }
 
+    /// State is the session's state in the words the coding tools use for either backend.
+    /// The CLI's own `state` outlives the process; `status` describes a live process only.
     pub fn state(&self) -> &'static str {
         match (
             self.state.as_deref(),
@@ -165,10 +164,9 @@ impl InventoryRow {
         ) {
             (Some("stopped"), _, _) => "stopped",
             (Some("failed"), _, _) => "failed",
-            (_, Some("busy"), true) => "working",
-            (_, Some("idle"), true) => "idle",
-            (_, Some("waiting"), true) => "waiting",
-            (Some("blocked"), _, _) => "blocked",
+            (Some("blocked"), _, _) | (_, Some("waiting"), true) => "needs_input",
+            (Some("working"), _, _) | (_, Some("busy"), true) => "working",
+            (Some("done"), _, _) | (_, Some("idle"), true) => "waiting",
             _ => "unknown",
         }
     }
@@ -295,6 +293,7 @@ impl Cli {
             managed_dir: PathBuf::from(MANAGED_DIR),
             capabilities: Arc::new(Mutex::new(false)),
             launch_timeout: LAUNCH_TIMEOUT,
+            path: std::env::var("PATH").unwrap_or_else(|_| TRUSTED_PATH.into()),
         })
     }
 
@@ -308,7 +307,13 @@ impl Cli {
             managed_dir,
             capabilities: Default::default(),
             launch_timeout,
+            path: TRUSTED_PATH.into(),
         }
+    }
+
+    /// Home is the directory whose `.claude` folder holds the CLI's sessions.
+    pub fn home(&self) -> &Path {
+        &self.home
     }
 
     /// Check CLI capabilities and settings and observe the CLI's auth status, without issuing a
@@ -322,40 +327,172 @@ impl Cli {
             .map_err(|error| {
                 format!("Could not check Claude Code auth status during preflight: {error}")
             })?;
-        if !output.status.success() || !subscription_auth(&output.stdout.bytes, &self.home) {
+        if !output.status.success() || !subscription_auth(&output.stdout, &self.home) {
             return Err("Claude Code auth preflight did not observe an eligible first-party subscription in `claude auth status`. Sign in through the official CLI; Console, API-key, and third-party auth are not accepted".into());
         }
         // Recheck settings after auth status as well, before sending any prompt.
         self.check_settings(cwd)
     }
 
+    /// Launch starts a background session on `prompt`. Its commands get Covalent's PATH through
+    /// settings: the background service would otherwise hand them the bare one this adapter uses.
     pub fn launch(
         &self,
         cwd: &Path,
         label: &str,
         prompt: &str,
+        model: &str,
+        effort: &str,
         cancelled: &AtomicBool,
     ) -> Result<(), LaunchError> {
+        if !safe_label(label) || !safe_model(model) || !safe_effort(effort) {
+            return Err(LaunchError::BeforeSpawn(
+                "invalid Claude Code dispatch label, model or effort".into(),
+            ));
+        }
+        let settings = serde_json::json!({"env": {"PATH": self.path}}).to_string();
+        self.dispatch(
+            cwd,
+            &[
+                "--bg",
+                "--name",
+                label,
+                "--model",
+                model,
+                "--effort",
+                effort,
+                "--settings",
+                &settings,
+                "--",
+                prompt,
+            ],
+            prompt,
+            cancelled,
+        )
+        .map(|_| ())
+    }
+
+    /// Resume gives a session whose process has stopped a new message, under the same ID and
+    /// with the options it was started with. A session whose process is running would be
+    /// copied instead, so stop it first.
+    pub fn resume(
+        &self,
+        cwd: &Path,
+        session_id: &str,
+        prompt: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<(), LaunchError> {
+        if !is_uuid(session_id) {
+            return Err(LaunchError::BeforeSpawn(
+                "Claude Code can only continue a session by its full ID".into(),
+            ));
+        }
+        let stdout = self.dispatch(
+            cwd,
+            &["--resume", session_id, "--bg", "--", prompt],
+            prompt,
+            cancelled,
+        )?;
+        // The CLI reports the short ID it ran under, which is the start of the full one.
+        let ran = strip_controls(&String::from_utf8_lossy(&stdout));
+        if !ran
+            .lines()
+            .next()
+            .is_some_and(|line| line.split_whitespace().any(|word| word == &session_id[..8]))
+        {
+            return Err(LaunchError::Uncertain(
+                "Claude Code did not continue this session under its own ID; it may have started a copy. Check `claude agents` before sending again".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Ask puts a question to a copy of a session that is never saved and has no tools, so the
+    /// session itself neither sees the question nor is interrupted by it.
+    pub fn ask(
+        &self,
+        cwd: &Path,
+        session_id: &str,
+        model: &str,
+        effort: &str,
+        question: &str,
+    ) -> Result<String, String> {
+        if !is_uuid(session_id) || !safe_model(model) || !safe_effort(effort) {
+            return Err(
+                "Claude Code can only be asked by full session ID, model and effort".into(),
+            );
+        }
+        if question.trim().is_empty()
+            || question.contains('\0')
+            || question.len() > MAX_PROMPT_BYTES
+        {
+            return Err("the question is empty or too long".into());
+        }
+        self.preflight(cwd)?;
+        let output = self
+            .run(
+                cwd,
+                &[
+                    "-p",
+                    "--resume",
+                    session_id,
+                    "--fork-session",
+                    "--no-session-persistence",
+                    "--tools",
+                    "",
+                    "--strict-mcp-config",
+                    "--model",
+                    model,
+                    "--effort",
+                    effort,
+                    "--output-format",
+                    "json",
+                    "--",
+                    question,
+                ],
+                ASK_TIMEOUT,
+                ASK_BYTES,
+                None,
+            )
+            .map_err(|error| error.message.to_string())?;
+        #[derive(Deserialize)]
+        struct Answer {
+            #[serde(default)]
+            is_error: bool,
+            result: Option<String>,
+        }
+        match serde_json::from_slice::<Answer>(&output.stdout) {
+            Ok(Answer {
+                is_error: false,
+                result: Some(result),
+            }) if output.status.success() => Ok(strip_controls(&result)),
+            _ => Err("Claude Code did not answer the question".into()),
+        }
+    }
+
+    /// Dispatch sends a prompt to a background session and returns what the CLI printed.
+    fn dispatch(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        prompt: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<u8>, LaunchError> {
         if cancelled.load(Ordering::SeqCst) {
             return Err(LaunchError::BeforeSpawn(LAUNCH_CANCELLED.into()));
         }
-        if !safe_label(label)
-            || prompt.trim().is_empty()
-            || prompt.contains('\0')
-            || prompt.len() > MAX_PROMPT_BYTES
-        {
+        if prompt.trim().is_empty() || prompt.contains('\0') || prompt.len() > MAX_PROMPT_BYTES {
             return Err(LaunchError::BeforeSpawn(
-                "invalid Claude Code dispatch label or prompt".into(),
+                "invalid Claude Code dispatch prompt".into(),
             ));
         }
         self.preflight(cwd).map_err(LaunchError::BeforeSpawn)?;
         let output = self
             .run(
                 cwd,
-                &["--bg", "--name", label, "--", prompt],
+                args,
                 self.launch_timeout,
                 CONTROL_BYTES,
-                ExactOutput::new(CONTROL_BYTES),
                 Some((cancelled, LAUNCH_CANCELLED)),
             )
             .map_err(|error| {
@@ -366,12 +503,12 @@ impl Cli {
                 }
             })?;
         if output.status.success() {
-            return Ok(());
+            return Ok(output.stdout);
         }
         // A retryable trust refusal must be the complete startup diagnostic on stderr,
         // with no stdout. Never look for it in prompt echoes or scrubbed terminal output.
         if output.status.code() == Some(1)
-            && output.stdout.bytes.is_empty()
+            && output.stdout.is_empty()
             && workspace_not_trusted(&output.stderr, cwd)
         {
             return Err(LaunchError::Trust);
@@ -393,25 +530,7 @@ impl Cli {
         if !output.status.success() {
             return Err("Claude Code did not return an inventory".into());
         }
-        parse_inventory(&output.stdout.bytes)
-    }
-
-    pub fn logs(&self, selector: Selector<'_>, prompt: Option<&str>) -> Result<Excerpt, String> {
-        self.capabilities()?;
-        let output = self
-            .run(
-                &self.home,
-                &["logs", selector.0],
-                CONTROL_TIMEOUT,
-                CONTROL_BYTES,
-                LogOutput::new(prompt),
-                None,
-            )
-            .map_err(|error| error.message.to_string())?;
-        if !output.status.success() {
-            return Err("Claude Code could not read logs for this session".into());
-        }
-        Ok(output.stdout.finish())
+        parse_inventory(&output.stdout)
     }
 
     pub fn stop(&self, selector: Selector<'_>, cancelled: &AtomicBool) -> Result<(), StopError> {
@@ -425,7 +544,6 @@ impl Cli {
                 &["stop", selector.0],
                 CONTROL_TIMEOUT,
                 CONTROL_BYTES,
-                ExactOutput::new(CONTROL_BYTES),
                 Some((cancelled, STOP_CANCELLED)),
             )
             .map_err(|error| {
@@ -452,16 +570,26 @@ impl Cli {
             return Ok(());
         }
         let root = self.help(cwd, &[], "background launch")?;
-        if !has_option(&root, "--bg") || !has_option(&root, "--name") {
-            return Err(unsupported("background launch"));
+        if ![
+            "--bg",
+            "--name",
+            "--model",
+            "--effort",
+            "--settings",
+            "--resume",
+            "--fork-session",
+            "--no-session-persistence",
+        ]
+        .iter()
+        .all(|option| has_option(&root, option))
+        {
+            return Err(unsupported(
+                "background launch with a model, an effort and resuming",
+            ));
         }
         let agents = self.help(cwd, &["agents"], "complete JSON inventory")?;
         if !has_option(&agents, "--json") || !has_option(&agents, "--all") {
             return Err(unsupported("complete JSON inventory"));
-        }
-        let logs = self.help(cwd, &["logs"], "logs by short ID")?;
-        if !has_id_argument(&logs, &["logs"]) {
-            return Err(unsupported("logs by short ID"));
         }
         let stop = self.help(cwd, &["stop"], "stop by short ID")?;
         if !has_id_argument(&stop, &["stop"]) {
@@ -479,39 +607,27 @@ impl Cli {
         let mut args = command.to_vec();
         args.push("--help");
         let output = self.control(cwd, &args, CONTROL_BYTES)?;
-        let text = strip_controls(&String::from_utf8_lossy(&output.stdout.bytes));
+        let text = strip_controls(&String::from_utf8_lossy(&output.stdout));
         if !output.status.success() || !has_usage(&text, command) {
             return Err(unsupported(feature));
         }
         Ok(text)
     }
 
-    fn control(
-        &self,
-        cwd: &Path,
-        args: &[&str],
-        limit: usize,
-    ) -> Result<Captured<ExactOutput>, String> {
-        self.run(
-            cwd,
-            args,
-            CONTROL_TIMEOUT,
-            limit,
-            ExactOutput::new(limit),
-            None,
-        )
-        .map_err(|error| error.message.into())
+    fn control(&self, cwd: &Path, args: &[&str], limit: usize) -> Result<Captured, String> {
+        self.run(cwd, args, CONTROL_TIMEOUT, limit, None)
+            .map_err(|error| error.message.into())
     }
 
-    fn run<S: OutputSink>(
+    /// Run captures up to `limit` bytes of each of the command's output streams.
+    fn run(
         &self,
         cwd: &Path,
         args: &[&str],
         timeout: Duration,
-        stderr_limit: usize,
-        stdout_sink: S,
+        limit: usize,
         cancellation: Option<(&AtomicBool, &'static str)>,
-    ) -> Result<Captured<S>, RunError> {
+    ) -> Result<Captured, RunError> {
         // Do not use cached capabilities to run a different binary at the same path.
         if self.executable_identity.as_ref().is_some_and(|expected| {
             !fs::symlink_metadata(&self.executable).is_ok_and(|metadata| {
@@ -523,8 +639,8 @@ impl Cli {
                 spawned: false,
             });
         }
-        let (mut stdout, stdout_peer) = capture_stream(stdout_sink)?;
-        let (mut stderr, stderr_peer) = capture_stream(ExactOutput::new(stderr_limit))?;
+        let (mut stdout, stdout_peer) = capture_stream(limit)?;
+        let (mut stderr, stderr_peer) = capture_stream(limit)?;
         let mut command = Command::new(&self.executable);
         command
             .args(args)
@@ -585,8 +701,8 @@ impl Cli {
                     }
                     return Ok(Captured {
                         status,
-                        stdout: stdout.output,
-                        stderr: stderr.output.bytes,
+                        stdout: stdout.bytes,
+                        stderr: stderr.bytes,
                     });
                 }
                 std::thread::sleep(remaining.min(Duration::from_millis(10)));
@@ -651,9 +767,9 @@ fn native_binary(magic: [u8; 4]) -> bool {
     }
 }
 
-struct Captured<S> {
+struct Captured {
     status: ExitStatus,
-    stdout: S,
+    stdout: Vec<u8>,
     stderr: Vec<u8>,
 }
 
@@ -682,41 +798,14 @@ impl RunError {
     }
 }
 
-trait OutputSink {
-    fn push(&mut self, bytes: &[u8]) -> io::Result<()>;
-}
-
-struct ExactOutput {
+struct CaptureStream {
+    reader: UnixStream,
     bytes: Vec<u8>,
     limit: usize,
-}
-
-impl ExactOutput {
-    fn new(limit: usize) -> Self {
-        Self {
-            bytes: Vec::new(),
-            limit,
-        }
-    }
-}
-
-impl OutputSink for ExactOutput {
-    fn push(&mut self, bytes: &[u8]) -> io::Result<()> {
-        if self.bytes.len() + bytes.len() > self.limit {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        self.bytes.extend_from_slice(bytes);
-        Ok(())
-    }
-}
-
-struct CaptureStream<S> {
-    reader: UnixStream,
-    output: S,
     eof: bool,
 }
 
-fn capture_stream<S>(output: S) -> Result<(CaptureStream<S>, UnixStream), RunError> {
+fn capture_stream(limit: usize) -> Result<(CaptureStream, UnixStream), RunError> {
     let (reader, writer) = UnixStream::pair().map_err(|_| RunError::before_spawn())?;
     reader
         .set_nonblocking(true)
@@ -724,14 +813,15 @@ fn capture_stream<S>(output: S) -> Result<(CaptureStream<S>, UnixStream), RunErr
     Ok((
         CaptureStream {
             reader,
-            output,
+            bytes: Vec::new(),
+            limit,
             eof: false,
         },
         writer,
     ))
 }
 
-impl<S: OutputSink> CaptureStream<S> {
+impl CaptureStream {
     /// A bounded batch lets us check the deadline and stderr even if stdout never runs dry.
     /// `true` means to poll again promptly rather than sleeping or assuming the buffer is empty.
     fn drain(&mut self) -> io::Result<bool> {
@@ -745,7 +835,10 @@ impl<S: OutputSink> CaptureStream<S> {
                     self.eof = true;
                     return Ok(false);
                 }
-                Ok(n) => self.output.push(&buf[..n])?,
+                Ok(n) if self.bytes.len() + n > self.limit => {
+                    return Err(io::ErrorKind::InvalidData.into())
+                }
+                Ok(n) => self.bytes.extend_from_slice(&buf[..n]),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
@@ -899,6 +992,20 @@ fn id_collision(id: &str, other: &str) -> bool {
         !other.is_empty() && (other.starts_with(id) || id.starts_with(other))
     };
     overlaps(&other.to_ascii_lowercase()) || overlaps(&strip_controls(other).to_ascii_lowercase())
+}
+
+/// A model is one of the CLI's aliases or a full Claude model ID.
+pub fn safe_model(model: &str) -> bool {
+    matches!(model, "fable" | "opus" | "sonnet" | "haiku")
+        || (model.len() <= 64
+            && model.starts_with("claude-")
+            && model
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.')))
+}
+
+pub fn safe_effort(effort: &str) -> bool {
+    matches!(effort, "low" | "medium" | "high" | "xhigh" | "max")
 }
 
 fn safe_label(label: &str) -> bool {
@@ -1177,7 +1284,7 @@ fn check_workspace_settings(cwd: &Path) -> Result<(), String> {
 }
 
 /// Strip terminal control sequences, not just SGR color. OSC hyperlinks/titles, DCS, APC,
-/// SOS, and PM carry arbitrary payload; none of that payload belongs in a public excerpt.
+/// SOS, and PM carry arbitrary payload; none of that payload belongs in what a chat reads.
 #[derive(Clone, Copy, Default)]
 enum TerminalState {
     #[default]
@@ -1235,456 +1342,6 @@ fn strip_controls(text: &str) -> String {
     text.chars().filter(|&ch| terminal.pass(ch)).collect()
 }
 
-fn collapse_space(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn likely_secret(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
-    if [
-        "sk-ant-",
-        "sk-proj-",
-        "sk-live-",
-        "sk_test_",
-        "sk_live_",
-        "akia",
-        "asia",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "ghr_",
-        "github_pat_",
-        "xoxb-",
-        "xoxp-",
-        "eyjhb",
-        "ya29.",
-        "bearer ",
-        "basic ",
-        "authorization:",
-        "proxy-authorization:",
-        "set-cookie:",
-        ".credentials.json",
-        "://",
-        "-----begin",
-        "-----end",
-    ]
-    .iter()
-    .any(|needle| {
-        if *needle == "://" {
-            lower.split("://").skip(1).any(|part| {
-                part.split(['/', ' ', '\t'])
-                    .next()
-                    .is_some_and(|host| host.contains('@'))
-            })
-        } else if matches!(*needle, "akia" | "asia") {
-            line.split(|ch: char| !ch.is_ascii_alphanumeric())
-                .any(|word| {
-                    (word.starts_with("AKIA") || word.starts_with("ASIA")) && word.len() >= 16
-                })
-        } else if *needle == "basic " {
-            lower.contains("authorization") && lower.contains(needle)
-        } else {
-            lower.contains(needle)
-        }
-    }) {
-        return true;
-    }
-    lower
-        .split([':', '='])
-        .collect::<Vec<_>>()
-        .windows(2)
-        .any(|pair| {
-            let key = pair[0].trim_end_matches([' ', '\t', '"', '\'']);
-            let key = key
-                .rsplit(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-')
-                .next()
-                .unwrap_or("");
-            [
-                "api_key",
-                "apikey",
-                "api-key",
-                "auth_token",
-                "token",
-                "secret",
-                "password",
-                "passwd",
-                "credential",
-                "cookie",
-                "private_key",
-                "privatekey",
-                "clientsecret",
-                "accesskey",
-            ]
-            .iter()
-            .any(|suffix| key.ends_with(suffix))
-        })
-        || line
-            .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_')
-            .any(|word| word.starts_with("sk-") && word.len() >= 16)
-}
-
-/// Clip only text that is already public. Defer trailing whitespace so a run of blank output
-/// doesn't evict the last useful line. Amortize prefix removal instead of shifting on every line.
-#[derive(Default)]
-struct TextTail {
-    text: String,
-    clipped: bool,
-}
-
-fn tail_start(text: &str, limit: usize) -> usize {
-    let mut start = text.len().saturating_sub(limit);
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-    start
-}
-
-impl TextTail {
-    fn push(&mut self, text: &str) {
-        let start = tail_start(text, PUBLIC_LOG_BYTES);
-        if start > 0 {
-            self.text.clear();
-            self.clipped = true;
-        }
-        self.text.push_str(&text[start..]);
-        if self.text.len() > 2 * PUBLIC_LOG_BYTES {
-            self.clip();
-        }
-    }
-
-    fn clip(&mut self) {
-        let start = tail_start(&self.text, PUBLIC_LOG_BYTES);
-        if start > 0 {
-            self.text.drain(..start);
-            self.clipped = true;
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum PemDelimiter {
-    Begin,
-    End,
-}
-
-#[derive(Default)]
-struct LineMarkers {
-    pending_pem: Option<PemDelimiter>,
-    pending_label: Option<Vec<u8>>,
-    last_key: Option<PemDelimiter>,
-    saw_key_begin: bool,
-    end_user: bool,
-}
-
-impl LineMarkers {
-    const PEM_BEGIN: &'static [u8] = b"-----begin ";
-    const PEM_END: &'static [u8] = b"-----end ";
-    const KEY_SUFFIX: &'static [u8] = b"private key-----";
-    const MAX_KEY_LABEL_PREFIX_BYTES: usize = 64;
-    // Longest token minus one: enough lookahead to finish a token starting before the cutoff.
-    const OVERLAP: usize = Self::KEY_SUFFIX.len() - 1;
-
-    // Return the first unprocessed byte so no PEM event gets replayed in the next window.
-    // `limit` is a character boundary, and consuming a whole ASCII token also ends at one.
-    fn scan(&mut self, lower: &str, limit: usize, open_label: &mut Option<Vec<u8>>) -> usize {
-        self.end_user |= lower.contains("</user>") || lower.contains("</prompt>");
-        let mut cursor = 0;
-        while cursor < limit {
-            let rest = &lower.as_bytes()[cursor..];
-            cursor += match rest[0] {
-                b'-' if rest.starts_with(Self::PEM_BEGIN) => {
-                    self.pending_pem = Some(PemDelimiter::Begin);
-                    self.pending_label = Some(Vec::new());
-                    Self::PEM_BEGIN.len()
-                }
-                b'-' if rest.starts_with(Self::PEM_END) => {
-                    self.pending_pem = Some(PemDelimiter::End);
-                    self.pending_label = Some(Vec::new());
-                    Self::PEM_END.len()
-                }
-                b'-' if rest.starts_with(b"-----") => {
-                    // A non-key delimiter must not pick up a later, unrelated key suffix.
-                    self.pending_pem = None;
-                    self.pending_label = None;
-                    1
-                }
-                b'p' if self.pending_pem.is_some() && rest.starts_with(Self::KEY_SUFFIX) => {
-                    // Match the whole label case-insensitively. An arbitrary END and a stray
-                    // suffix must not close a key. An untrackable BEGIN still opens redaction.
-                    let label = self.pending_label.take().filter(|label| {
-                        label.is_empty()
-                            || label.strip_suffix(b" ").is_some_and(|prefix| {
-                                prefix
-                                    .split(|&byte| matches!(byte, b' ' | b'-'))
-                                    .all(|word| !word.is_empty())
-                            })
-                    });
-                    match self.pending_pem.take() {
-                        Some(PemDelimiter::Begin) => {
-                            self.last_key = Some(PemDelimiter::Begin);
-                            self.saw_key_begin = true;
-                            *open_label = label;
-                        }
-                        Some(PemDelimiter::End) if label.is_some() && label == *open_label => {
-                            self.last_key = Some(PemDelimiter::End);
-                            *open_label = None;
-                        }
-                        _ => {}
-                    }
-                    Self::KEY_SUFFIX.len()
-                }
-                byte => {
-                    if let Some(label) = &mut self.pending_label {
-                        if label.len() < Self::MAX_KEY_LABEL_PREFIX_BYTES
-                            && (byte.is_ascii_graphic() || byte == b' ')
-                        {
-                            label.push(byte);
-                        } else {
-                            self.pending_label = None;
-                        }
-                    }
-                    1
-                }
-            };
-        }
-        cursor
-    }
-}
-
-/// Decode and strip controls from the beginning of stdout, keeping state across pipe reads and
-/// all clipping. Keep an entire bounded line for redaction; suppress overlong lines instead of
-/// assuming their suffix is public. Still scan those lines for multi-line redaction markers.
-#[derive(Default)]
-struct LogOutput {
-    seen: usize,
-    invalid: bool,
-    partial: [u8; 4],
-    partial_len: usize,
-    terminal: TerminalState,
-    line: String,
-    line_prefix: String,
-    overflow: Option<LineMarkers>,
-    private_key: bool,
-    open_key_label: Option<Vec<u8>>,
-    user_block: bool,
-    prompt: String,
-    normalized_prompt: String,
-    prompt_lines: Vec<String>,
-    tail: TextTail,
-    whitespace: TextTail,
-}
-
-impl LogOutput {
-    fn new(prompt: Option<&str>) -> Self {
-        let mut output = Self::default();
-        if let Some(prompt) = prompt {
-            // Launches cannot submit a larger prompt. Withhold the excerpt if local state doesn't
-            // honor that invariant: clipping the prompt could make its echo visible.
-            if prompt.len() > MAX_PROMPT_BYTES {
-                output.invalid = true;
-            } else {
-                output.prompt = strip_controls(prompt).trim().into();
-                output.normalized_prompt = collapse_space(&output.prompt);
-                output.prompt_lines = output
-                    .prompt
-                    .lines()
-                    .map(collapse_space)
-                    .filter(|line| !line.is_empty())
-                    .collect();
-            }
-        }
-        output
-    }
-
-    fn push_text(&mut self, text: &str) {
-        for ch in text.chars() {
-            if !self.terminal.pass(ch) {
-                continue;
-            }
-            if ch == '\n' {
-                self.finish_line();
-                continue;
-            }
-            // A leading tag can follow arbitrarily much whitespace. Capture its prefix even
-            // if it starts beyond the line buffer or crosses a scan boundary.
-            if self.line_prefix.len() < "initial prompt:".len()
-                && (!self.line_prefix.is_empty() || !ch.is_whitespace())
-            {
-                self.line_prefix.push(ch);
-            }
-            if self.line.len() + ch.len_utf8() > MAX_LOG_LINE_BYTES {
-                let mut limit = self.line.len().saturating_sub(LineMarkers::OVERLAP);
-                // Round down here to keep *at least* the necessary lookahead.
-                while !self.line.is_char_boundary(limit) {
-                    limit -= 1;
-                }
-                let consumed = self.overflow.get_or_insert_with(LineMarkers::default).scan(
-                    &self.line.to_ascii_lowercase(),
-                    limit,
-                    &mut self.open_key_label,
-                );
-                self.line.drain(..consumed);
-            }
-            self.line.push(ch);
-        }
-    }
-
-    fn finish_line(&mut self) {
-        let overflow = self.overflow.take();
-        let long_line = overflow.is_some();
-        let mut markers = overflow.unwrap_or_default();
-        markers.scan(
-            &self.line.to_ascii_lowercase(),
-            self.line.len(),
-            &mut self.open_key_label,
-        );
-        let prefix = self.line_prefix.to_ascii_lowercase();
-        let starts_user = prefix.starts_with("<user>") || prefix.starts_with("<prompt>");
-        if self.private_key || markers.saw_key_begin {
-            if !self.private_key {
-                self.public_line("[sensitive line redacted]");
-            }
-        } else if self.user_block || starts_user {
-            if !self.user_block {
-                self.public_line("[prompt redacted]");
-            }
-        } else if long_line {
-            self.public_line("[overlong log line withheld]");
-        } else {
-            // Temporarily take ownership to reuse the same bounded allocation on each line.
-            let mut line = std::mem::take(&mut self.line);
-            let marked_prompt = prefix.starts_with(['❯', '»'])
-                || ["user:", "prompt:", "initial prompt:", "input:"]
-                    .iter()
-                    .any(|tag| prefix.starts_with(tag));
-            if likely_secret(&line) {
-                self.public_line("[sensitive line redacted]");
-            } else if marked_prompt {
-                self.public_line("[prompt redacted]");
-            } else if !self.prompt.is_empty()
-                && !self.prompt.contains('\n')
-                && line.contains(&self.prompt)
-            {
-                self.public_line(&line.replace(&self.prompt, "[prompt redacted]"));
-            } else if self.is_prompt_echo(&line) {
-                self.public_line("[prompt redacted]");
-            } else {
-                self.public_line(&line);
-            }
-            line.clear();
-            self.line = line;
-        }
-        if let Some(delimiter) = markers.last_key {
-            // A redraw can put multiple delimiters on one logical line; the last one wins.
-            self.private_key = matches!(delimiter, PemDelimiter::Begin);
-        }
-        self.user_block = (self.user_block || starts_user) && !markers.end_user;
-        self.line.clear();
-        self.line_prefix.clear();
-    }
-
-    fn is_prompt_echo(&self, line: &str) -> bool {
-        if self.prompt.is_empty() {
-            return false;
-        }
-        if let Some((first, rest)) = self.prompt.split_once('\n') {
-            // A verbatim multi-line echo can have surrounding text on its first and last
-            // lines, including when those pieces are too short for the normalized matcher.
-            let last = rest.rsplit('\n').next().unwrap_or(rest);
-            if line.ends_with(first) || line.starts_with(last) {
-                return true;
-            }
-        }
-        let normalized = collapse_space(line);
-        self.prompt_lines
-            .iter()
-            .any(|part| normalized == *part || (part.len() >= 8 && normalized.contains(part)))
-            || (normalized.len() >= 12 && self.normalized_prompt.contains(&normalized))
-    }
-
-    fn public_line(&mut self, line: &str) {
-        let end = line.trim_end().len();
-        if end > 0 {
-            if self.whitespace.clipped {
-                self.tail.text.clear();
-                self.tail.clipped = true;
-            }
-            self.tail.push(&self.whitespace.text);
-            self.whitespace.text.clear();
-            self.whitespace.clipped = false;
-            self.tail.push(&line[..end]);
-        }
-        self.whitespace.push(&line[end..]);
-        self.whitespace.push("\n");
-    }
-
-    fn finish(mut self) -> Excerpt {
-        if self.invalid || self.partial_len > 0 {
-            return Excerpt {
-                text: "[log withheld: invalid terminal text]".into(),
-                truncated: true,
-            };
-        }
-        self.finish_line();
-        self.tail.clip();
-        Excerpt {
-            text: self.tail.text,
-            truncated: self.seen > CONTROL_BYTES || self.tail.clipped,
-        }
-    }
-}
-
-impl OutputSink for LogOutput {
-    fn push(&mut self, mut bytes: &[u8]) -> io::Result<()> {
-        self.seen += bytes.len();
-        if self.seen > MAX_LOG_INPUT_BYTES {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        if self.invalid {
-            return Ok(());
-        }
-        // Complete a UTF-8 character split across pipe reads, then validate the rest in bulk.
-        while self.partial_len > 0 && !bytes.is_empty() {
-            self.partial[self.partial_len] = bytes[0];
-            self.partial_len += 1;
-            bytes = &bytes[1..];
-            let partial = self.partial;
-            match std::str::from_utf8(&partial[..self.partial_len]) {
-                Ok(text) => {
-                    self.partial_len = 0;
-                    self.push_text(text);
-                }
-                Err(error) if error.error_len().is_none() => {}
-                Err(_) => {
-                    self.invalid = true;
-                    return Ok(());
-                }
-            }
-        }
-        match std::str::from_utf8(bytes) {
-            Ok(text) => self.push_text(text),
-            Err(error) if error.error_len().is_none() => {
-                let (valid, remaining) = bytes.split_at(error.valid_up_to());
-                self.push_text(std::str::from_utf8(valid).expect("validated UTF-8 prefix"));
-                if !remaining.is_empty() {
-                    self.partial[..remaining.len()].copy_from_slice(remaining);
-                    self.partial_len = remaining.len();
-                }
-            }
-            Err(_) => self.invalid = true,
-        }
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-fn sanitize_logs(bytes: &[u8], prompt: Option<&str>) -> Excerpt {
-    let mut output = LogOutput::new(prompt);
-    output.push(bytes).unwrap();
-    output.finish()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1704,7 +1361,13 @@ mod tests {
     impl Fake {
         fn new() -> Self {
             let root = tempfile::tempdir().unwrap();
-            let workspace = root.path().join("worktree with spaces");
+            // The CLI names the folder as the kernel resolves it; macOS keeps temporary
+            // folders behind a symlink, and the real caller passes a resolved path too.
+            let workspace = root
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join("worktree with spaces");
             let home = root.path().join("trusted-home");
             fs::create_dir(&workspace).unwrap();
             fs::create_dir(&home).unwrap();
@@ -1712,11 +1375,10 @@ mod tests {
             let executable = root.path().join("fake claude");
             fs::write(&executable, r#"#!/bin/sh
 case "$*" in
-  '--help') printf '%s\n' 'Usage: claude [options] [prompt]' '  --bg, --background  Run in background' '  -n, --name <name>  Set the name';;
+  '--help') printf '%s\n' 'Usage: claude [options] [prompt]' '  --bg, --background  Run in background' '  -n, --name <name>  Set the name' '  --model <model>  Model' '  --effort <level>  Effort' '  --settings <file-or-json>  Settings' '  -r, --resume [value]  Resume' '  --fork-session  Copy' '  --no-session-persistence  Unsaved';;
   'agents --help')
     printf '%s\n' 'Usage: claude agents [options]' '  --json  List as JSON';
     if ! test -f "$HOME/no-all"; then printf '%s\n' '  --all  Include retained sessions'; fi;;
-  'logs --help') printf '%s\n' 'Usage: claude logs [options] <id|name>';;
   'stop --help') printf '%s\n' 'Usage: claude stop [options] <id>';;
   'auth status --help') printf '%s\n' 'Usage: claude auth status [options]' '  --text  Format as text instead of JSON';;
   'auth status')
@@ -1724,9 +1386,6 @@ case "$*" in
     while test -f "$HOME/pause-auth"; do /bin/sleep 0.01; done;
     /bin/cat "$HOME/auth";;
   'agents --json --all') /bin/cat "$HOME/inventory";;
-  'logs a1b2c3d4')
-    if test -f "$HOME/logs"; then /bin/cat "$HOME/logs";
-    else printf '\033[31museful result\033[0m\ninitial prompt: private task\nAPI_KEY=not-public\n'; fi;;
   'stop a1b2c3d4')
     printf '%s\n' "$2" > "$HOME/stopped";
     if test -f "$HOME/stop-flood"; then /usr/bin/yes 'not public' >&2; fi;
@@ -1735,9 +1394,19 @@ case "$*" in
   'flood') /usr/bin/yes 'unbounded stderr' >&2;;
   'stdout-flood') /usr/bin/yes 'unbounded stdout';;
   *)
-    if [ "$1" = '--bg' ] && [ "$2" = '--name' ] && [ "$4" = '--' ] && [ "$#" = '5' ]; then
+    if [ "$1" = '-p' ]; then
+      printf '%s\n' "$@" > "$HOME/asked";
+      if test -f "$HOME/answer"; then /bin/cat "$HOME/answer";
+      else printf '{"type":"result","is_error":false,"result":"It \\u001b[31mran\\u001b[0m the tests."}'; fi;
+    elif [ "$1" = '--resume' ] && [ "$3" = '--bg' ] && [ "$4" = '--' ] && [ "$#" = '5' ]; then
+      printf '%s\n' "$2" "$5" > "$HOME/resumed";
+      if test -f "$HOME/copy"; then
+        printf '%s\n' 'backgrounded · ffffffff' 'note: session a1b2c3d4 is already running in the background, so this started a copy as ffffffff.';
+      else printf '%s\n' 'backgrounded · a1b2c3d4 · covalent-label'; fi;
+    elif [ "$1" = '--bg' ] && [ "$2" = '--name' ] && [ "$4" = '--model' ] && [ "$6" = '--effort' ] && [ "$8" = '--settings' ] && [ "${10}" = '--' ] && [ "$#" = '11' ]; then
       pwd > "$HOME/launch-cwd";
-      printf '%s' "$5" > "$HOME/prompt";
+      printf '%s' "${11}" > "$HOME/prompt";
+      printf '%s\n' "$5" "$7" "$9" > "$HOME/options";
       /usr/bin/env > "$HOME/child-env";
       if read unexpected; then exit 8; fi;
       if test -f "$HOME/trust-refusal"; then
@@ -1793,6 +1462,8 @@ esac
                 &fake.workspace,
                 "covalent-label",
                 prompt,
+                "opus",
+                "high",
                 &AtomicBool::new(false),
             )
             .unwrap();
@@ -1823,13 +1494,10 @@ esac
             .unwrap()
             .unwrap();
         assert_eq!(row.state(), "working");
-        let logs = fake
-            .cli
-            .logs(inventory.selector(&row.id).unwrap(), Some("private task"))
-            .unwrap();
+        // The session's own commands get the fuller PATH through settings, not the CLI's.
         assert_eq!(
-            logs.text,
-            "useful result\n[prompt redacted]\n[sensitive line redacted]"
+            fs::read_to_string(fake.file("options")).unwrap(),
+            format!("opus\nhigh\n{{\"env\":{{\"PATH\":\"{TRUSTED_PATH}\"}}}}\n")
         );
         fake.cli
             .stop(
@@ -1848,8 +1516,14 @@ esac
         let fake = Fake::new();
         let cancelled = AtomicBool::new(true);
         let launch = || {
-            fake.cli
-                .launch(&fake.workspace, "covalent-label", "test", &cancelled)
+            fake.cli.launch(
+                &fake.workspace,
+                "covalent-label",
+                "test",
+                "opus",
+                "high",
+                &cancelled,
+            )
         };
         assert!(matches!(launch(), Err(LaunchError::BeforeSpawn(ref e)) if e == LAUNCH_CANCELLED));
         assert!(!fake.file("auth-cwd").exists());
@@ -1932,6 +1606,8 @@ esac
                     &fake.workspace,
                     "covalent-label",
                     "test",
+                    "opus",
+                    "high",
                     &AtomicBool::new(false),
                 )
                 .unwrap_err();
@@ -1947,6 +1623,8 @@ esac
                 &fake.workspace,
                 "covalent-label",
                 "test",
+                "opus",
+                "high",
                 &AtomicBool::new(false),
             )
             .unwrap_err();
@@ -2027,6 +1705,8 @@ esac
                 &fake.workspace,
                 "covalent-label",
                 "test",
+                "opus",
+                "high",
                 &AtomicBool::new(false)
             ),
             Err(LaunchError::Trust)
@@ -2038,6 +1718,8 @@ esac
                     &fake.workspace,
                     "covalent-label",
                     "test",
+                    "opus",
+                    "high",
                     &AtomicBool::new(false)
                 ),
                 Err(LaunchError::Uncertain(_))
@@ -2051,6 +1733,8 @@ esac
                 &fake.workspace,
                 "covalent-label",
                 "test",
+                "opus",
+                "high",
                 &AtomicBool::new(false),
             )
             .unwrap_err();
@@ -2085,7 +1769,6 @@ esac
                 &["slow"],
                 Duration::from_millis(40),
                 1024,
-                ExactOutput::new(1024),
                 None,
             )
             .err()
@@ -2099,7 +1782,6 @@ esac
                 &["flood"],
                 Duration::from_secs(2),
                 1024,
-                ExactOutput::new(1024),
                 None,
             )
             .err()
@@ -2115,7 +1797,7 @@ esac
         let inv = parse_inventory(&serde_json::to_vec(&json!([target, stopped, unknown])).unwrap())
             .unwrap();
         assert_eq!(inv.rows.len(), 3);
-        assert_eq!(inv.rows[0].state(), "idle");
+        assert_eq!(inv.rows[0].state(), "waiting");
         assert_eq!(inv.rows[1].state(), "stopped");
         assert!(!inv.rows[1].is_running());
         let reobserved =
@@ -2182,134 +1864,6 @@ esac
     }
 
     #[test]
-    fn verbose_logs_return_the_public_tail_without_losing_redaction_context() {
-        let fake = Fake::new();
-        let inventory = fake.cli.inventory().unwrap();
-        let raw = format!(
-            "early public line\n{fill}\u{1b}]0;{osc}opaque OSC payload\u{1b}\\\nfresh public line\n\
-             <prompt>\n{fill}opaque prompt payload\n</prompt>\n\
-             -----BEGIN OPENSSH PRIVATE KEY-----\n{fill}opaque key body\n-----END OPENSSH PRIVATE KEY-----\n\
-             password={long}opaque long line payload\n\u{1b}[31mfinal useful line é\u{1b}[0m\n{blank}",
-            fill = "verbose line\n".repeat(CONTROL_BYTES / "verbose line\n".len()),
-            osc = "control payload\n".repeat(CONTROL_BYTES / "control payload\n".len()),
-            long = "x".repeat(CONTROL_BYTES + 100),
-            blank = " \t\n".repeat(PUBLIC_LOG_BYTES),
-        );
-        assert!(raw.len() > CONTROL_BYTES);
-        fs::write(fake.file("logs"), raw).unwrap();
-        let excerpt = fake
-            .cli
-            .logs(inventory.selector(SHORT).unwrap(), None)
-            .unwrap();
-        assert!(excerpt.truncated);
-        assert!(excerpt.text.len() <= PUBLIC_LOG_BYTES);
-        assert!(excerpt.text.contains("fresh public line"));
-        assert!(excerpt.text.contains("[overlong log line withheld]"));
-        assert!(excerpt.text.ends_with("final useful line é"));
-        for withheld in [
-            "early public line",
-            "opaque",
-            "control payload",
-            "password=",
-            "\u{1b}",
-        ] {
-            assert!(
-                !excerpt.text.contains(withheld),
-                "unexpected excerpt content: {withheld}"
-            );
-        }
-    }
-
-    #[test]
-    fn log_decoder_preserves_split_controls_utf8_and_overlong_line_markers() {
-        let raw = format!(
-            "\u{9d}0;hidden title\u{9c}\u{1b}Pguest payload\u{1b}\\ok é\n\
-             {pad}-----BEGIN OPENSSH PRIVATE KEY-----\nopaque key body\n-----END OPENSSH PRIVATE KEY-----\n\
-             {space}<USER>\nopaque prompt body\n{pad}</USER>\nsafe final line",
-            pad = "x".repeat(MAX_LOG_LINE_BYTES - 4),
-            space = " ".repeat(MAX_LOG_LINE_BYTES),
-        );
-        let mut capture = LogOutput::new(None);
-        for chunk in raw.as_bytes().chunks(1) {
-            capture.push(chunk).unwrap();
-        }
-        let excerpt = capture.finish();
-        assert!(excerpt.truncated);
-        assert_eq!(
-            excerpt.text,
-            "ok é\n[sensitive line redacted]\n[prompt redacted]\nsafe final line"
-        );
-
-        let mut invalid = LogOutput::new(None);
-        invalid.push(b"safe first line\n\xc2").unwrap();
-        assert_eq!(
-            invalid.finish().text,
-            "[log withheld: invalid terminal text]"
-        );
-    }
-
-    #[test]
-    fn pem_redraw_uses_the_last_private_key_delimiter() {
-        let raw = concat!(
-            "safe first line\n",
-            "-----BEGIN OPENSSH PRIVATE KEY-----\nfirst dummy body\n",
-            "-----END OPENSSH PRIVATE KEY-----\r\x1b[2K-----BeGiN RSA PRIVATE KEY-----\n",
-            "second dummy body\n",
-            "-----END CERTIFICATE----- unrelated private key-----\nthird dummy body\n",
-            "-----END report from /unrelated/endpoint: private key-----\nfourth dummy body\n",
-            "-----END OPENSSH PRIVATE KEY-----\nfifth dummy body\n",
-            "-----END RsA PRIVATE KEY-----\nsafe after close\n",
-            "-----BEGIN PRIVATE KEY----- inline dummy body -----END PRIVATE KEY-----\n",
-            "safe final line",
-        );
-        let excerpt = sanitize_logs(raw.as_bytes(), None);
-        assert!(!excerpt.truncated);
-        assert_eq!(
-            excerpt.text,
-            "safe first line\n[sensitive line redacted]\nsafe after close\n\
-             [sensitive line redacted]\nsafe final line"
-        );
-    }
-
-    #[test]
-    fn pem_redraw_keeps_delimiter_order_across_line_cutoffs_and_reads() {
-        let begin = "-----BEGIN OPENSSH PRIVATE KEY-----";
-        let end = "-----END OPENSSH PRIVATE KEY-----";
-        let tail = "x".repeat(64);
-        // Exercise a split in the second delimiter's prefix and suffix, a delimiter just
-        // inside the first window, and one that appears after multiple overflow scans.
-        for second_at in [
-            MAX_LOG_LINE_BYTES - 3,
-            MAX_LOG_LINE_BYTES - begin.len() + 3,
-            MAX_LOG_LINE_BYTES - begin.len() - 3,
-            2 * MAX_LOG_LINE_BYTES + 3,
-        ] {
-            let pad = "x".repeat(second_at - end.len());
-            let raw = format!(
-                "{begin}\n{end}\r{pad}{begin}{tail}\nnext dummy body\n{end}\nsafe after close\n\
-                 {begin}\r{pad}{end}{tail}\nsafe final line é"
-            );
-            let mut capture = LogOutput::new(None);
-            // End the first read exactly at the line cap, counting the first line and the
-            // stripped CR separately. In the first two cases this also divides a token.
-            let cutoff = begin.len() + "\n\r".len() + MAX_LOG_LINE_BYTES;
-            let (first_read, remaining) = raw.as_bytes().split_at(cutoff);
-            capture.push(first_read).unwrap();
-            for chunk in remaining.chunks(1) {
-                capture.push(chunk).unwrap();
-            }
-            let excerpt = capture.finish();
-            assert!(excerpt.truncated);
-            assert_eq!(
-                excerpt.text,
-                "[sensitive line redacted]\nsafe after close\n\
-                 [sensitive line redacted]\nsafe final line é",
-                "second delimiter after byte {second_at}"
-            );
-        }
-    }
-
-    #[test]
     fn streaming_stdout_still_checks_deadline_and_keeps_exact_capture_bounds() {
         let fake = Fake::new();
         let now = Instant::now();
@@ -2319,8 +1873,7 @@ esac
                 &fake.workspace,
                 &["stdout-flood"],
                 Duration::from_millis(40),
-                CONTROL_BYTES,
-                LogOutput::new(None),
+                usize::MAX,
                 None,
             )
             .err()
@@ -2334,7 +1887,6 @@ esac
                 &["stdout-flood"],
                 Duration::from_secs(2),
                 1024,
-                ExactOutput::new(1024),
                 None,
             )
             .err()
@@ -2343,51 +1895,54 @@ esac
     }
 
     #[test]
-    fn excerpt_removes_escape_payloads_prompt_echoes_and_secrets_before_clipping() {
-        let raw = concat!(
-            "\x1b]0;secret title\x07\x1b[31mordinary output\x1b[0m\r\n",
-            "\x1b]8;;https://private.example/secret\x1b\\click\x1b]8;;\x1b\\\n",
-            "\u{9d}52;c;clipboard secret\u{9c}\x1bPprivate DCS payload\x1b\\safe\u{202e} text\n",
-            "later echo: rewrite the parser locally\n",
-            "<user>\nalso omit this unknown prompt\n</user>\n",
-            "CREDENTIAL_VALUE secret header: Bearer opaque\n",
-            "{\"accessToken\": \"would leak\"}\n",
-            "-----BEGIN OPENSSH PRIVATE KEY-----\nprivate key body\n-----END OPENSSH PRIVATE KEY-----\n",
-            "normal final line\n",
+    fn a_follow_up_continues_only_a_full_id_and_reports_a_copy_as_unresolved() {
+        let fake = Fake::new();
+        let go = AtomicBool::new(false);
+        let resume = |id| fake.cli.resume(&fake.workspace, id, "next\nstep", &go);
+        assert!(matches!(resume(SHORT), Err(LaunchError::BeforeSpawn(_))));
+        assert!(!fake.file("resumed").exists());
+        resume(UUID).unwrap();
+        assert_eq!(
+            fs::read_to_string(fake.file("resumed")).unwrap(),
+            format!("{UUID}\nnext\nstep\n")
         );
-        let log = sanitize_logs(raw.as_bytes(), Some("rewrite the parser locally"));
-        assert!(!log.truncated);
-        for expected in [
-            "ordinary output",
-            "click",
-            "safe text",
-            "normal final line",
-            "[prompt redacted]",
-        ] {
-            assert!(log.text.contains(expected), "{expected}: {}", log.text);
-        }
-        for forbidden in [
-            "secret",
-            "private.example",
-            "clipboard",
-            "rewrite the parser",
-            "unknown prompt",
-            "opaque",
-            "would leak",
-            "key body",
-            "\x1b",
-            "\r",
-            "\u{202e}",
-        ] {
-            assert!(!log.text.contains(forbidden), "{forbidden}: {}", log.text);
-        }
-        let clipped = sanitize_logs(format!("{}\nlast", "é".repeat(10_000)).as_bytes(), None);
-        assert!(
-            clipped.truncated
-                && clipped.text.len() <= PUBLIC_LOG_BYTES
-                && clipped.text.ends_with("last")
+        fs::write(fake.file("copy"), "").unwrap();
+        assert!(matches!(resume(UUID), Err(LaunchError::Uncertain(ref e)) if e.contains("copy")));
+    }
+
+    #[test]
+    fn a_question_goes_to_an_unsaved_copy_without_tools() {
+        let fake = Fake::new();
+        let ask = |id, model| {
+            fake.cli
+                .ask(&fake.workspace, id, model, "high", "What ran?")
+        };
+        assert_eq!(ask(UUID, "opus").unwrap(), "It ran the tests.");
+        let asked = fs::read_to_string(fake.file("asked")).unwrap();
+        let args: Vec<&str> = asked.lines().collect();
+        assert_eq!(
+            args[..7],
+            [
+                "-p",
+                "--resume",
+                UUID,
+                "--fork-session",
+                "--no-session-persistence",
+                "--tools",
+                ""
+            ]
         );
-        let invalid = sanitize_logs(b"\x9dsecret title", None);
-        assert!(invalid.truncated && !invalid.text.contains("secret title"));
+        assert_eq!(args.last(), Some(&"What ran?"));
+        fs::write(
+            fake.file("answer"),
+            r#"{"is_error":true,"result":"private"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ask(UUID, "opus").unwrap_err(),
+            "Claude Code did not answer the question"
+        );
+        assert!(ask(SHORT, "opus").is_err());
+        assert!(ask(UUID, "opus; rm").is_err());
     }
 }

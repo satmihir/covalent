@@ -5,6 +5,7 @@ mod files;
 mod http;
 mod native_cli;
 mod native_sessions;
+mod native_transcript;
 mod personalization;
 mod repos;
 mod speakable;

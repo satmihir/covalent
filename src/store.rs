@@ -108,6 +108,9 @@ pub struct NativeSession {
     pub cli_id: Option<String>,
     pub revision: i64,
     pub launch_digest: Option<Vec<u8>>,
+    /// The model and effort it was started with; absent for a session from before they were chosen.
+    pub model: Option<String>,
+    pub effort: Option<String>,
 }
 
 fn native_session(row: &Row<'_>) -> rusqlite::Result<NativeSession> {
@@ -131,7 +134,10 @@ fn native_session(row: &Row<'_>) -> rusqlite::Result<NativeSession> {
         phase,
         cli_id: row.get(6)?,
         revision: row.get(7)?,
-        launch_digest: row.get(8)?,
+        // Columns added later sit wherever SQLite put them, so they are read by name.
+        launch_digest: row.get("launch_digest")?,
+        model: row.get("model")?,
+        effort: row.get("effort")?,
     })
 }
 
@@ -184,12 +190,14 @@ impl NativeStore {
         repo: &str,
         branch: &str,
         digest: &[u8],
+        model: &str,
+        effort: &str,
     ) -> rusqlite::Result<bool> {
         self.0
             .execute(
-                "INSERT INTO native_sessions (id, label, repo, branch, phase, launch_digest)
-                 VALUES (?1, ?2, ?3, ?4, 'preparing', ?5) ON CONFLICT(repo, branch) DO NOTHING",
-                params![id, label, repo, branch, digest],
+                "INSERT INTO native_sessions (id, label, repo, branch, phase, launch_digest, model, effort)
+                 VALUES (?1, ?2, ?3, ?4, 'preparing', ?5, ?6, ?7) ON CONFLICT(repo, branch) DO NOTHING",
+                params![id, label, repo, branch, digest, model, effort],
             )
             .map(|n| n == 1)
     }
@@ -310,6 +318,8 @@ impl Store {
             ("chats", "personalization", "TEXT"),
             ("chats", "effort", "TEXT"),
             ("native_sessions", "launch_digest", "BLOB"),
+            ("native_sessions", "model", "TEXT"),
+            ("native_sessions", "effort", "TEXT"),
         ] {
             let columns: Vec<String> = conn
                 .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?
@@ -525,6 +535,7 @@ impl Store {
             Outcome::Completed => "completed",
             Outcome::Failed => "failed",
             Outcome::Unknown => "unknown",
+            Outcome::NeedsInput => "needs_input",
         };
         let tx = self.conn.transaction()?;
         insert_message(&tx, &notice)?;

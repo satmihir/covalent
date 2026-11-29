@@ -37,7 +37,7 @@ cd web && npm run dev
 | `COVALENT_WEB_DIR` | `web/dist` | The built frontend. |
 | `COVALENT_MODEL`, `COVALENT_EFFORT` | `gpt-6-sol` with OpenAI credentials, else re:agent's default; the model's own effort | Model and reasoning effort for new chats whose model was not picked. |
 | `COVALENT_TITLE_MODEL`, `COVALENT_TITLE_EFFORT` | re:agent's defaults | Model and effort for writing titles. |
-| `COVALENT_CLAUDE_CODE` | unset | Absolute path to a user-installed Claude Code executable. Setting it opts in to the one-shot [Claude Code backend](#claude-code-opt-in). |
+| `COVALENT_CLAUDE_CODE` | unset | Absolute path to a user-installed Claude Code executable. Setting it opts in to the [Claude Code backend](#claude-code-experimental-local-opt-in). |
 | `COVALENT_HOSTS` | none | Extra host names to answer to, separated by commas, such as a Tailscale name. |
 
 re:agent's own settings, such as `REAGENT_OPENAI_BASE_URL`, apply as usual.
@@ -278,43 +278,66 @@ does not edit them.
 
 In a **new chat**, explicitly ask to use Claude Code for a coding task. Asking
 for a Claude model alone does not select this backend. The chat confirms the
-backend, repository, branch, task and pull request intent before starting. The
-local CLI chooses the model and effort; the chat's model picker and re:agent's
-catalog do not configure it. Existing chats keep their saved instructions and
-tool schemas. A chat that predates this feature cannot discover or control
-native sessions; use a new chat. If Covalent cannot verify a saved tool schema,
-it refuses coding-session changes rather than choosing a backend by name. The
-new chat's availability hint records whether the path was configured at
-creation; actual launch checks still apply.
+backend, repository, branch, model, effort, task and pull request intent before
+starting. Claude Code has its own model names: `fable`, `opus`, `sonnet` or
+`haiku` for the newest of a family, or a full Claude model ID, with an effort
+of `low`, `medium`, `high`, `xhigh` or `max`. The chat's model picker and
+re:agent's catalog do not apply. The session's commands run with the `PATH`
+Covalent itself was started with, as re:agent sessions' commands do. Existing
+chats keep their saved instructions and tool schemas. A chat that predates
+this backend cannot discover or control its sessions, and one opened before
+follow-ups were supported still believes they are not; use a new chat. If
+Covalent cannot verify a saved tool schema, it refuses coding-session changes
+rather than choosing a backend by name.
 
 If Claude Code requires the worktree to be trusted, Covalent reports its exact
 path. Open Claude Code interactively in that directory and review the trust
 prompt yourself. After approving it, ask to retry the same repository, branch
-name, exact task brief and pull request intent. The reservation only admits
-that same brief; a changed brief requires confirming a new branch. Do not
-change the branch in the existing worktree or blindly retry an uncertain start.
-A pre-update reservation without a launch binding can be observed, not retried.
+name, exact task brief, model and effort. The reservation only admits that
+same brief; a changed brief requires confirming a new branch. Do not change the
+branch in the existing worktree or blindly retry an uncertain start. A
+reservation made before an update that changed what a brief records can be
+observed, not retried.
 
-A Claude Code task is one-shot. Use `session_list`, `session_status`, and
-`session_read`, preferably with the stable `native-…` ID, to check on it.
-`session_read` returns only a bounded, rolling output excerpt, not a paged
-transcript. Redaction is best-effort; an excerpt returned to a chat can be
-retained in that chat's checkpoint. Treat it as the CLI's untrusted report and
-check git facts in
-`session_status` before claiming changes were committed, pushed, or opened as a
-pull request. Claude Code tasks have no chat completion notices or sidebar
-indicators. `session_ask` and `session_send` do not work for them. If you
-explicitly ask to stop a verified running task, `session_stop` can request a
-stop; it cannot resume the task. An unresolved start or stop means Covalent
-cannot determine the outcome, not that the task stopped or completed. Check
-locally before taking further action; Covalent does not replay unresolved work.
-Covalent checks inventory twice before dispatch and refuses a changed or
-ambiguous short ID. The CLI provides no atomic verify-and-stop operation, so
-a race remains after the last pre-dispatch observation. Do not make
-simultaneous changes to the same session directly in Claude Code. Cancellation
-observed before dispatch prevents the stop; it cannot undo a dispatched stop.
-An exit code of zero without corroborating inventory still leaves the stop
-unresolved.
+A Claude Code session works like a re:agent one from the chat:
+
+- **Notices.** When its turn ends, the chat that started or last messaged it
+  gets a notice with its reply, and the sidebar shows it working until then.
+  Claude Code calls a session working until background work it started has
+  ended too, so a session that leaves a command running sends no notice.
+- **Status and history.** `session_status` gives its state, latest reply,
+  recent tool calls, tokens, pull request links and git facts, and the command
+  that opens the live session in a terminal on that computer
+  (`claude attach <id>`). `session_read` pages back through its history.
+  Both read the transcript Claude Code keeps under `~/.claude/projects`, whose
+  format Anthropic documents as internal: an update to the CLI can leave these
+  empty until Covalent catches up. Nothing in it is redacted, as with re:agent
+  sessions, and what a chat reads stays in that chat's checkpoint. It is the
+  session's own account; check the git facts before claiming changes were
+  committed, pushed or opened as a pull request.
+- **Follow-ups.** `session_send` gives it another message. Claude Code
+  continues a session under its own ID only once its process has stopped, so
+  Covalent stops an idle session's process first. It cannot hold a message for
+  a working session: that is refused, and the way to redirect one is to stop it
+  and send again.
+- **Questions.** `session_ask` asks a copy of the session that has no tools and
+  is never saved, so the session is not interrupted and never sees the
+  question. Each question reads the session's whole context again.
+- **Needing you.** A session that asks something only you can answer shows as
+  `needs_input` and sends a notice; answer it with `session_send`. A permission
+  prompt can only be answered in the terminal.
+- **Stopping.** `session_stop` stops its process and keeps its conversation; a
+  later `session_send` continues it.
+
+An unresolved start, follow-up or stop means Covalent cannot determine the
+outcome, not that it happened or did not. Check locally before taking further
+action; Covalent does not replay unresolved work. Covalent checks inventory
+twice before a stop and refuses a changed or ambiguous short ID. The CLI
+provides no atomic verify-and-stop operation, so a race remains after the last
+pre-dispatch observation. Do not make simultaneous changes to the same session
+directly in Claude Code. Cancellation observed before dispatch prevents the
+stop; it cannot undo a dispatched stop. An exit code of zero without
+corroborating inventory still leaves the stop unresolved.
 
 The worktree is not a sandbox. Claude Code runs as your OS user using its own
 permissions and policies, subject to your account's eligibility, limits, and

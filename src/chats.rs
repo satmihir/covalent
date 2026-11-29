@@ -832,7 +832,7 @@ impl Chats {
         }
         let (chats, chat_id) = (self.clone(), chat_id.to_owned());
         std::thread::spawn(move || {
-            let ended = crate::coding::ended(&begun);
+            let ended = chats.coding.ended(&begun);
             chats.end_watch(&chat_id, &begun.run, ended);
         });
     }
