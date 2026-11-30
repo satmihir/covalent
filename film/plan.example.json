@@ -1,0 +1,40 @@
+{
+  "sources": {
+    "island": "island.mp4",
+    "desk": "desk.mov",
+    "phone": "phone.mp4"
+  },
+  "stage": [0.0, 0.0591, 1.0, 0.8702],
+  "shots": [
+    {"slide": "re:agent built an island."},
+    {"from": "island", "start": 31, "end": 34},
+    {"slide": "Covalent directs many of them."},
+
+    {"from": "desk", "start": 20, "end": 32, "len": 4, "crop": [0.1, 0.12, 0.8, 0.8],
+     "caption": "At the desk: one session for the globe"},
+    {"from": "desk", "view": "stage", "start": 60, "end": 660, "len": 6, "caption": "Sped up {speed}×"},
+
+    {"slide": "Then I walked away."},
+    {"from": "phone", "start": 10, "end": 16, "say": "Six regions. Six sessions. One sentence, spoken."},
+    {"from": "desk", "view": "stage", "start": 700, "end": 1300, "len": 5, "caption": "Six sessions, sped up {speed}×"},
+
+    {"from": "phone", "start": 300, "end": 302, "say": "The ice cap is in."},
+    {"from": "desk", "view": "ice", "start": 1180, "end": 1300, "len": 2.5},
+    {"from": "phone", "start": 340, "end": 342, "say": "The desert is in."},
+    {"from": "desk", "view": "desert", "start": 1220, "end": 1340, "len": 2.5},
+    {"from": "phone", "start": 380, "end": 382, "say": "The rainforest is in."},
+    {"from": "desk", "view": "rainforest", "start": 1260, "end": 1380, "len": 2.5},
+    {"from": "phone", "start": 420, "end": 422, "say": "The city is in."},
+    {"from": "desk", "view": "city", "start": 1300, "end": 1420, "len": 2.5},
+    {"from": "phone", "start": 460, "end": 462, "say": "The reef is in."},
+    {"from": "desk", "view": "reef", "start": 1340, "end": 1460, "len": 2.5},
+    {"from": "phone", "start": 500, "end": 502, "say": "The volcano is in."},
+    {"from": "desk", "view": "volcano", "start": 1380, "end": 1500, "len": 2.5},
+
+    {"from": "phone", "start": 520, "end": 524, "say": "“Make the eruption bigger.”"},
+    {"from": "desk", "view": "stage", "start": 1700, "end": 1706},
+
+    {"from": "desk", "view": "stage", "start": 1800, "end": 1812},
+    {"slide": "Tellurium", "small": "one voice · seven sessions · 28 agents · 34 minutes", "logo": true, "len": 3.5}
+  ]
+}

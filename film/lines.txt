@@ -1,0 +1,31 @@
+What to type at the desk and say to the phone, scene by scene. MODEL and EFFORT are
+yours to choose each time: Covalent will not pick them, and it reads every session back
+and waits for your yes before it starts one.
+
+DESK, typed in the browser, with globe-brief.txt pasted after it:
+
+  Start a re:agent session in satmihir/tellurium named globe, using MODEL at EFFORT.
+  No pull request. Give it this task word for word:
+
+PHONE, spoken, once the globe's notice says it has finished:
+
+  Start six sessions in tellurium, named ice, desert, rainforest, city, reef and
+  volcano. Each one builds its own region, as the brief in its folder under regions
+  says. No pull requests. Use MODEL at EFFORT for ice, desert and reef, and Claude Code
+  with MODEL at EFFORT for rainforest, city and volcano.
+
+PHONE, spoken, while they work:
+
+  How is the ice cap coming along?
+
+PHONE, spoken, after the volcano's notice:
+
+  Tell the volcano session to make the eruption twice as big, with lava that reaches
+  the sea on every side.
+
+PHONE, spoken, after all six notices. This one is not in the film; it puts the whole
+planet on main, where GitHub Pages serves it:
+
+  Start a session in tellurium named assemble. It merges the branches ice, desert,
+  rainforest, city, reef and volcano into its own, looks at the whole planet, fixes
+  what clashes, and pushes to main. No pull request.
