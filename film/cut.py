@@ -15,7 +15,8 @@ how long it lasts in the film, which speeds it up or slows it down. "caption" is
 it, and {speed} in a caption becomes the speed-up. What a stretch shows is one of:
 
   "view": "stage"       the whole wall page
-  "view": a tile's name one tile of the wall, such as "planet" or "ice"
+  "view": "planet"      the planet's tile of the wall
+  "view": 3             one plot's tile of the wall, by its number
   "crop": [x, y, w, h]  a part of the frame, as fractions of it
   neither               the whole frame; an upright recording is a phone's, and is shown
                         in a phone's outline with "say" as words beside it
@@ -103,9 +104,9 @@ def tile(plan, view):
     left, top, width, height = plan["stage"]
     if view == "stage":
         return left, top, width, height
-    if view not in cells():
+    if str(view) not in cells():
         sys.exit(f'no tile is named "{view}"; the wall has {", ".join(cells())}')
-    index = cells().index(view)
+    index = cells().index(str(view))
     return left + index % 3 * width / 3, top + index // 3 * height / 3, width / 3, height / 3
 
 

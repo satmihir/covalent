@@ -4,7 +4,8 @@
 #   film/shoot.sh
 #
 # planet_server.py must already answer on FILM_PORT (default 8765). Start it on the machine
-# Covalent runs on; if that is another machine, forward its port here first:
+# Covalent runs on, on port 8765 there. If that is another machine, forward its port to
+# FILM_PORT here first:
 #   ssh -N -L 8765:127.0.0.1:8765 HOST
 # This opens the wall page in a window of its own below the menu bar, copies the globe's
 # brief to the clipboard, and prints the take's steps. FILM_TOP is the menu bar's height in
@@ -44,11 +45,12 @@ Stage is set. The globe's brief is on the clipboard, and lines.txt has what to t
   3. When Covalent says the globe has started, put its window away. The page beneath shows
      the globe being built.
   4. When the globe's notice arrives, start a screen recording on the phone, open Covalent
-     there, and say the phone lines as their moments come. The page turns into the wall
-     when the first region starts.
+     there, and give it one idea at a time, each with its own model. The page turns into
+     the wall when the first session takes a plot.
   5. When every session has finished, come back. Click a tile's name to fill the window
-     with it, and h hides the names. Take the shots the film ends on: the volcano erupting
-     (6, then E), the planet turning through a night (0), then stop both recordings.
+     with it, and h hides the names. Take the shots the film ends on: the best plots up
+     close (their numbers fly there), the planet turning through a night (0), then stop
+     both recordings.
 
 Then copy plan.example.json, give it the real times and the "stage" line that
 planet_server.py printed, and run:   python3 $here/cut.py plan.json

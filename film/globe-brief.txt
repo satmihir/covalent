@@ -1,42 +1,41 @@
 Build a planet that runs in the browser, in this repository, which holds only a README now. Use plain ES modules and three.js loaded from a CDN, with no build step. It must work when the folder is served with `python3 -m http.server`, and from GitHub Pages under /tellurium/, so every path in it is relative.
 
-The planet is called Tellurium. You are building the globe, and the rules for six regions that six other coding sessions will build after you. Each of them works alone on its own branch and cannot ask you or the others anything. What you write down is all they will know.
+The planet is called Tellurium. You are building the globe, and the rules for the coding sessions that will build places on it after you. Each of them is given one idea in a sentence or two, spoken to a phone. Each runs on a different model, works alone on its own branch at the same time as the others, and cannot ask you or anyone else anything. What you write down is all they will know.
 
-The globe is an ocean world seen from space: a sphere of moving water that glints under the sun, a thin glowing atmosphere at its edge, drifting clouds, and stars behind it. A sun circles it so that the line between day and night sweeps the planet about once every three minutes, and the night side is dark enough that lights on it show from orbit. The camera orbits slowly by itself, lets me take over with the mouse, and can fly from orbit down to just above a region and back: the keys 1 to 6 fly to the six regions and 0 returns to orbit. Flying low must look as good as orbit does, with no flicker in the depth and no water that turns to flat color up close. Leave the H key alone; the page that films this uses it.
+The globe is an ocean world seen from space: a sphere of moving water that glints under the sun, a thin glowing atmosphere at its edge, drifting clouds, and stars behind it. A sun circles it so that the line between day and night sweeps the planet about once every three minutes, and the night side is dark enough that lights on it show from orbit. The camera orbits slowly by itself, lets me take over with the mouse, and can fly from orbit down to just above a plot and back: the keys 1 to 8 fly to the eight plots and 0 returns to orbit. Flying low must look as good as orbit does, with no flicker in the depth and no water that turns to flat color up close. Leave the H key alone; the page that films this uses it.
 
 Take the sun's position and the camera's orbit from the clock on the wall, not from the time since the page loaded, so that a page which reloads carries on where it was.
 
-The regions are six landmasses, each alone in the ocean inside its own round patch of the sphere: ice at the north pole, and desert, rainforest, city, reef and volcano spread around the rest so that no two patches touch. One table in one file gives each region's name, where its patch is, and how wide it is.
+The planet has eight plots: round patches of the sphere, numbered 1 to 8, spread evenly so that no two touch. Each is empty ocean until a session builds on it. One table in one file gives each plot's number, where it is, and how wide it is.
 
-Each region is a folder, regions/NAME/, whose region.js the globe loads if it exists. Six sessions will be writing these at the same time, so the page has to work at every stage: a missing file, a module that fails to load, and a region that throws while it runs must each leave the rest of the planet working, with the failure logged to the console. `?only=NAME` loads that region alone. `?look=NAME` starts the camera low over that region, circling it slowly, instead of in orbit.
+Whatever is built on plot N lives in the folder regions/N/, whose region.js the globe loads if it exists. Several sessions will be writing these at the same time, so the page has to work at every stage: a missing file, a module that fails to load, and a place that throws while it runs must each leave the rest of the planet working, with the failure logged to the console. `?only=N` loads that plot alone. `?look=N` starts the camera low over that plot, circling it slowly, instead of in orbit.
 
-Design what the globe hands a region, and write it down exactly. It needs at least:
+Design what the globe hands a place, and write it down exactly. It needs at least:
 
-- a group to build in, and a way to turn a place on the region's own flat map (east and north of the patch's centre, and height above the sea) into a position and an up direction on the curved planet, so that ground, trees and buildings follow the sphere;
-- the patch's size, and the rule that land sinks below the sea before the patch's edge, so that regions never have to meet;
-- the sun's direction and how much daylight the region has, each frame, so that each region lights itself for day and night without adding lights that reach its neighbours;
-- how close the camera is, so that a region shows fine detail only when the camera is near, and costs almost nothing when it is far away or on the far side of the planet;
-- a budget, because the whole planet with all six regions at once should stay smooth on a laptop.
+- a group to build in, and a way to turn a spot on the plot's own flat map (east and north of its centre, and height above the sea) into a position and an up direction on the curved planet, so that ground, trees and buildings follow the sphere;
+- the plot's size, and the rule that anything solid sinks below the sea before the plot's edge, so that places never have to meet;
+- the sun's direction and how much daylight the plot has, each frame, so that each place lights itself for day and night without adding lights that reach its neighbours;
+- how close the camera is, so that a place shows fine detail only when the camera is near, and costs almost nothing when it is far away or on the far side of the planet;
+- a budget, because the whole planet with all eight plots built should stay smooth on a laptop.
 
-A region touches nothing outside its own group and its own folder.
+A place touches nothing outside its own group and its own folder.
 
-Prove the contract before you publish it. Build a small test region against it, a bare rock island with a few trees, look at it from orbit and from close by, and fix whatever was awkward in the contract. Remove the test region before you finish.
+This folder is already being served, exactly as you save it, at http://127.0.0.1:8765/. Look at your work there, with a headless browser that takes its picture and exits. Do not start a server of your own, and never leave anything running after a command returns: a command that does can end your whole turn.
 
-Put the contract in REGIONS.md at the top of the repository: the exact names and shapes, the rules above, and a short working example. Then write one brief for each region as regions/NAME/BRIEF.md. Each brief says what the place is, in the words below made fuller. It tells its reader to follow REGIONS.md and to change nothing outside regions/NAME/. It tells them to split the work among agents working at the same time, and how. And it tells them to finish by checking that every module parses, looking at the page with ?only=NAME&look=NAME by day, by night and during the region's event, looking at the whole planet from orbit, fixing what looks wrong, and committing the work to their branch.
+Prove the contract before you publish it. Build a small test place on plot 1 against it, a bare rock island with a few trees, look at it from orbit and from close by, and fix whatever was awkward in the contract. Remove the test place before you finish.
 
-The six places:
+Then write AGENTS.md at the top of the repository, and make CLAUDE.md a link to it, because every session reads one of those before it starts. It must be everything a builder needs:
 
-- ice: the polar cap. Shelves of blue-white ice, crevasses, and icebergs that calve into a dark sea and drift off. At night an aurora hangs over it in green and violet curtains, bright enough to see from orbit.
-- desert: a continent of dunes in long wind-shaped ridges, with red mesas, a dry canyon and one green oasis. Every couple of minutes a sandstorm crosses it as a wall of dust. At night it is cold and blue, with a few campfires.
-- rainforest: a wet green land under its own weather. A dense canopy in many greens, a river that runs from misty hills over a waterfall to a delta, rain that comes and goes, and cloud caught on the hills. At night, fireflies.
-- city: a coastal city on a bay. A dense core of towers, lower blocks spreading out along roads, a harbour with ships, and a lighthouse. Traffic moves on the roads. At dusk the windows and streets light up, and from orbit the city is a web of light on the dark side.
-- reef: an atoll and scattered islets in shallow turquoise water over pale sand, with palms, surf breaking on the outer reef, and whales surfacing offshore. A thunderstorm wanders through, a dark cloud lit from inside by lightning.
-- volcano: a volcanic island. A tall mountain with a crater at its summit, ridges and gullies, cliffs, black-sand beaches, and forest on the lower slopes. About once a minute it erupts: the ground rumbles, the crater glows, it throws glowing rocks and an ash column, and lava runs downhill along the real shape of the ground, burning the trees it reaches and raising steam where it meets the sea, then cools to dark rock. Pressing E starts an eruption at once. At night the lava is the brightest thing on the planet.
+- What this is: several sessions are building places on one planet at the same time, each from one idea, each on its own branch.
+- Claim a plot before anything else, by running `curl -s "http://127.0.0.1:8765/__claim?session=BRANCH"` with the name of your own branch. The answer is your plot's number N, and regions/N/ is the only folder you may change. If nothing answers at that address, take the lowest-numbered plot whose folder is not on the main branch. A session whose task is something other than building a place skips this.
+- The contract: the exact names and shapes, the rules above, and a short working example.
+- What a good place is. It makes the idea it was given as big and as alive as the plot allows. It need not be land: an island, a city on stilts, a creature in the sea, a storm that never ends. It reads from orbit as its own color and shape, and rewards the camera when it comes close. Something happens there every minute or two, and it looks different at night.
+- How to work: split the place among agents working at the same time, and tell each the names and shapes they share.
+- How to look: the planet is already served at http://127.0.0.1:8765/, with each plot's folder taken live from the session that holds it. `/?only=N&look=N` shows yours, and `/` shows everyone's. Take pictures with a headless browser that exits when it is done. Never start a server, and never leave anything running after a command returns, because a command that does can end your whole turn.
+- How to finish: check that every module parses; look at your place by day, by night and while its event happens; look at the whole planet from orbit; fix what looks wrong; and commit to your own branch. Do not push to main and do not open a pull request.
 
-Each region must read from orbit as its own color and shape, and reward the camera when it comes close.
+Start by writing index.html and a main module that shows an empty scene and loads each part of the globe from its own file, skipping any part whose file does not exist yet. Then split the parts among agents working at the same time: the ocean; the atmosphere, clouds and stars; the sun with its day and night; the camera; and the loader for places with its contract and test place. Tell each agent the names and shapes the parts share.
 
-Start by writing index.html and a main module that shows an empty scene and loads each part of the globe from its own file, skipping any part whose file does not exist yet. Then split the parts among agents working at the same time: the ocean; the atmosphere, clouds and stars; the sun with its day and night; the camera; and the region loader with its contract and test region. Tell each agent the names and shapes the parts share.
+Make it beautiful: deep color, a soft bright edge to the atmosphere, real darkness on the night side, nothing in default gray. When the parts are in, check that every module parses and that the parts agree on the names they share. Then look at the page yourself from orbit, on the night side and low over the test place, and fix what looks wrong.
 
-Make it beautiful: deep color, a soft bright edge to the atmosphere, real darkness on the night side, nothing in default gray. When the parts are in, check that every module parses and that the parts agree on the names they share. Then look at the page yourself from orbit, on the night side and low over the test region, and fix what looks wrong.
-
-When it is right, commit, and push your work to the repository's main branch with `git push origin HEAD:main`, because the six sessions start from main. Do not open a pull request.
+When it is right, commit, and push your work to the repository's main branch with `git push origin HEAD:main`, because the other sessions start from main. Do not open a pull request.

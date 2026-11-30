@@ -1,36 +1,47 @@
 #!/usr/bin/env python3
-"""Serves the planet the film's coding sessions are building, and the wall that watches it.
+"""Serves the planet the film's coding sessions are building, hands out its plots, and
+shows the wall that watches them.
 
 Usage: planet_server.py AREA [PORT]
 
 AREA is where Covalent keeps the repository's sessions, one folder per session, such as
-~/.covalent/worktrees/satmihir/tellurium. Run this on the machine Covalent runs on.
+~/.covalent/worktrees/satmihir/tellurium. Run this on the machine Covalent runs on, on the
+port the planet's AGENTS.md names (8765), because the sessions talk to it.
 
-The page served is the globe session's own, except that /regions/NAME/ comes from the
-session named NAME once that session has started. So each region shows as it is written,
-before any branch is merged.
+The planet has eight plots. A session takes one by asking /__claim?session=NAME, with the
+name of its own branch, and is answered with the plot's number; asking again gives the same
+number. Who holds which plot is kept in ~/.local/state/tellurium/plots.json, and a plot is
+free again once its session's folder is gone.
 
-/__film is the page to record. It shows the planet alone until the first region session
-starts, then a wall: one tile per region, the whole planet in the middle, and the state of
-every session. Click a tile's name to fill the window with it, and again to go back.
-Press h to hide the names. Nothing is written into AREA.
+The page served is the globe session's own, except that /regions/N/ comes from the session
+holding plot N. So each plot shows as it is built, before any branch is merged, and a
+session can look at its own work here without serving it.
+
+/__film is the page to record. It shows the planet alone until the first plot is taken,
+then a wall: the planet in the middle and the eight plots around it, each named for its
+session and the model it runs on. Click a tile's name to fill the window with it, and again
+to go back. Press h to hide the names. Nothing is written into AREA.
 """
+import glob
 import http.server
 import json
 import os
+import re
 import sys
+import threading
 import time
 import urllib.parse
 
 SHELL = "globe"
-REGIONS = ("ice", "desert", "rainforest", "city", "reef", "volcano")
+PLOTS = 8
+STATE = os.path.expanduser("~/.local/state/tellurium/plots.json")
 WEB_FILES = (".html", ".js", ".mjs", ".css", ".json", ".glsl")
 SKIPPED_FOLDERS = ("tests", "node_modules")
 
 
 def cells():
-    """Names the wall's tiles in reading order, three to a row; the last two cells hold the status."""
-    return [*REGIONS[:4], "planet", *REGIONS[4:]]
+    """Names the wall's tiles in reading order, three to a row: the plots around the planet."""
+    return ["1", "2", "3", "4", "planet", "5", "6", "7", "8"]
 
 
 FILM_PAGE = """<!doctype html>
@@ -47,30 +58,24 @@ FILM_PAGE = """<!doctype html>
   .tile .idle { position: absolute; inset: 0; display: grid; place-items: center; }
   .tile.live .idle { display: none; }
   .tile .name { position: absolute; left: 12px; bottom: 12px; padding: 5px 11px;
-    border-radius: 8px; background: rgba(24, 24, 27, .78); color: #e9e1fb; cursor: pointer; }
-  .tile.full { grid-area: 1 / 1 / -1 / -1; }
-  body.solo .tile:not(.full), body.solo #status { display: none; }
-  body.bare .name { display: none; }
-  #status { grid-column: span 2; padding: 22px 28px; box-sizing: border-box;
-    display: grid; grid-template-columns: 1fr 1fr; gap: 6px 28px; align-content: center;
-    box-shadow: inset 0 0 0 1px #27272a; }
-  #status h1 { grid-column: span 2; margin: 0 0 8px; font: 700 1.8vw ui-monospace, Menlo, monospace;
-    color: #8f6cf5; display: flex; justify-content: space-between; }
-  #status h1 span { color: #e9e1fb; font-weight: 500; }
-  .row { display: flex; align-items: center; gap: 10px; white-space: nowrap; }
+    border-radius: 8px; background: rgba(24, 24, 27, .78); cursor: pointer;
+    display: flex; align-items: center; gap: 9px; white-space: nowrap; }
+  .tile .name b { color: #e9e1fb; font-weight: 600; }
   .dot { width: 9px; height: 9px; border-radius: 50%; background: #3f3f46; flex: none; }
-  .row.quiet .dot { background: #e9e1fb; }
-  .row.writing .dot { background: #8f6cf5; box-shadow: 0 0 8px #8f6cf5; }
-  .row b { color: #e9e1fb; font-weight: 500; min-width: 12ch; }
+  .tile.quiet .dot { background: #e9e1fb; }
+  .tile.writing .dot { background: #8f6cf5; box-shadow: 0 0 8px #8f6cf5; }
+  .tile.full { grid-area: 1 / 1 / -1 / -1; }
+  body.solo .tile:not(.full) { display: none; }
+  body.bare .name { display: none; }
 </style>
 <div id="wall"></div>
 <script>
-  const SHELL = __SHELL__, REGIONS = __REGIONS__, CELLS = __CELLS__;
+  const CELLS = __CELLS__;
   const wall = document.getElementById("wall");
-  const tiles = {}, rows = {};
+  const tiles = {};
   // pinned is the tile the viewer chose to fill the window, "wall" for the wall, or null
-  // to follow the build: the planet alone until a region starts, then the wall.
-  let pinned = null, anyRegion = false;
+  // to follow the build: the planet alone until a plot is taken, then the wall.
+  let pinned = null, anyPlot = false;
 
   function toggleNames(event) {
     if (event.key === "h") document.body.classList.toggle("bare");
@@ -80,8 +85,8 @@ FILM_PAGE = """<!doctype html>
   for (const name of CELLS) {
     const tile = document.createElement("div");
     tile.className = "tile";
-    tile.innerHTML = "<iframe></iframe><div class=idle></div><div class=name></div>";
-    tile.querySelector(".name").textContent = name === "planet" ? "tellurium" : name;
+    tile.innerHTML = "<iframe></iframe><div class=idle></div>" +
+      "<div class=name><span class=dot></span><b></b><span class=runs></span></div>";
     tile.querySelector(".name").onclick = () => {
       pinned = tile.classList.contains("full") ? "wall" : name;
       arrange();
@@ -92,31 +97,11 @@ FILM_PAGE = """<!doctype html>
     wall.append(tile);
     tiles[name] = { tile, frame, seen: "", pending: 0 };
   }
-  const status = document.createElement("div");
-  status.id = "status";
-  status.innerHTML = "<h1>tellurium <span id=clock></span></h1>";
-  for (const name of [SHELL, ...REGIONS]) {
-    const row = document.createElement("div");
-    row.className = "row";
-    row.innerHTML = "<span class=dot></span><b></b><span class=state></span>";
-    row.querySelector("b").textContent = name;
-    status.append(row);
-    rows[name] = row;
-  }
-  wall.append(status);
 
   function arrange() {
-    const full = pinned ?? (anyRegion ? "wall" : "planet");
+    const full = pinned ?? (anyPlot ? "wall" : "planet");
     document.body.classList.toggle("solo", full !== "wall");
     for (const name of CELLS) tiles[name].tile.classList.toggle("full", name === full);
-  }
-
-  function describe(row, session, now) {
-    const writing = session.count && now - session.latest < 15;
-    row.className = "row " + (!session.started ? "" : writing ? "writing" : "quiet");
-    const files = session.count + (session.count === 1 ? " file" : " files");
-    row.querySelector(".state").textContent =
-      !session.started ? "not started" : writing ? files + ", writing" : files;
   }
 
   async function poll() {
@@ -126,21 +111,24 @@ FILM_PAGE = """<!doctype html>
     } catch (error) {
       return;
     }
-    const globe = stamp.sessions[SHELL];
-    anyRegion = REGIONS.some((name) => stamp.sessions[name].started);
+    anyPlot = Object.values(stamp.plots).some((plot) => plot.session);
     arrange();
-    for (const name of [SHELL, ...REGIONS]) describe(rows[name], stamp.sessions[name], stamp.now);
-    const all = JSON.stringify(stamp.sessions);
+    const all = JSON.stringify([stamp.globe, stamp.plots]);
     for (const name of CELLS) {
       const { tile, frame } = tiles[name];
-      const session = stamp.sessions[name];
-      const shown = stamp.page && (name === "planet" || session.started);
+      const work = name === "planet" ? stamp.globe : stamp.plots[name];
+      const writing = work.count && stamp.now - work.latest < 15;
+      tile.classList.toggle("writing", Boolean(work.session && writing));
+      tile.classList.toggle("quiet", Boolean(work.session && !writing));
+      tile.querySelector("b").textContent =
+        name === "planet" ? "tellurium" : work.session ? name + " " + work.session : name;
+      tile.querySelector(".runs").textContent = work.session ? work.runs_on : "open";
+      const shown = stamp.page && Boolean(work.session);
       tile.classList.toggle("live", shown);
-      tile.querySelector(".idle").textContent =
-        !stamp.page ? "waiting for the globe" : "not started";
+      tile.querySelector(".idle").textContent = stamp.page ? "open" : "waiting for the globe";
       if (!shown) continue;
-      // A region's tile shows that region alone, so it reloads only for its own files.
-      const key = name === "planet" ? all : JSON.stringify([globe, session]);
+      // A plot's tile shows that plot alone, so it reloads only for its own files.
+      const key = name === "planet" ? all : JSON.stringify([stamp.globe, work]);
       if (key === tiles[name].seen) continue;
       tiles[name].seen = key;
       clearTimeout(tiles[name].pending);
@@ -149,9 +137,6 @@ FILM_PAGE = """<!doctype html>
     }
   }
   setInterval(poll, 500);
-  setInterval(() => {
-    document.getElementById("clock").textContent = new Date().toTimeString().slice(0, 8);
-  }, 250);
 
   // The cut needs to know where this window's page sits on the recorded screen.
   function reportStage() {
@@ -178,50 +163,140 @@ def stamp(folder):
     return {"count": count, "latest": latest}
 
 
-def stamps(area):
-    """Describes every session's files: the globe's whole page, and each region's own folder."""
-    globe = os.path.join(area, SHELL)
-    sessions = {SHELL: {**stamp(globe), "started": os.path.isdir(globe)}}
-    for name in REGIONS:
-        session = os.path.join(area, name)
-        sessions[name] = {**stamp(os.path.join(session, "regions", name)), "started": os.path.isdir(session)}
-    page = os.path.exists(os.path.join(globe, "index.html"))
-    # The page compares times with this clock, which may not agree with the browser's.
-    return {"sessions": sessions, "page": page, "now": time.time()}
+def head(path, size):
+    """Reads the start of a file as text, or nothing if it cannot be read."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as file:
+            return file.read(size)
+    except OSError:
+        return ""
+
+
+def runs_on(worktree, checkpoints):
+    """Finds the model a session runs on, from what its own agent has saved about itself.
+
+    checkpoints remembers each re:agent checkpoint already read, by its path.
+    """
+    # re:agent saves a checkpoint that opens with its model, effort and folder.
+    for path in glob.glob(os.path.expanduser("~/.cache/reagent/sessions/*/checkpoint.json")):
+        if path in checkpoints:
+            continue
+        saved = head(path, 4096)
+        launch = re.search(r'"launch":"([^"]*)"', saved)
+        if launch:
+            found = (re.search(r'"model":"([^"]*)"', saved), re.search(r'"effort":"([^"]*)"', saved))
+            checkpoints[path] = (launch.group(1), " ".join(part.group(1) for part in found if part))
+    for launch, model in checkpoints.values():
+        if launch == worktree:
+            return model
+    # Claude Code keeps a transcript per folder, whose replies name their model.
+    transcripts = os.path.expanduser("~/.claude/projects/" + re.sub(r"[^A-Za-z0-9]", "-", worktree))
+    for path in sorted(glob.glob(transcripts + "/*.jsonl"), key=os.path.getmtime, reverse=True):
+        model = re.search(r'"model":"(claude[^"]*)"', head(path, 400_000))
+        if model:
+            return model.group(1) + " in Claude Code"
+    return ""
+
+
+class Planet:
+    """Planet is the sessions' folder and the record of who holds which plot."""
+
+    def __init__(self, area):
+        self.area = area
+        self.lock = threading.Lock()
+        self.models = {}
+        self.checkpoints = {}
+
+    def holders(self):
+        """Reads who holds each plot, leaving out sessions whose folders are gone."""
+        try:
+            with open(STATE, encoding="utf-8") as file:
+                held = json.load(file)
+        except FileNotFoundError:
+            return {}
+        return {plot: name for plot, name in held.items() if os.path.isdir(os.path.join(self.area, name))}
+
+    def claim(self, session):
+        """Gives a session its plot's number: the one it holds, or the lowest free one."""
+        if session == SHELL or not re.fullmatch(r"[a-z0-9-]{1,40}", session):
+            return 400, f"{session!r} is not the name of a session that can hold a plot"
+        if not os.path.isdir(os.path.join(self.area, session)):
+            return 404, f"no session named {session} is working in this repository"
+        with self.lock:
+            held = self.holders()
+            for plot, name in held.items():
+                if name == session:
+                    return 200, plot
+            free = [str(plot) for plot in range(1, PLOTS + 1) if str(plot) not in held]
+            if not free:
+                return 409, "every plot is taken"
+            held[free[0]] = session
+            os.makedirs(os.path.dirname(STATE), exist_ok=True)
+            with open(STATE, "w", encoding="utf-8") as file:
+                json.dump(held, file, indent=1)
+            return 200, free[0]
+
+    def model(self, session):
+        """Names the model a session runs on, looked for until its agent has saved it."""
+        if not self.models.get(session):
+            self.models[session] = runs_on(os.path.join(self.area, session), self.checkpoints)
+        return self.models[session]
+
+    def stamps(self):
+        """Describes the globe's files and each plot's: who holds it, on what model, and its files."""
+        globe = os.path.join(self.area, SHELL)
+        started = os.path.isdir(globe)
+        held = self.holders()
+        plots = {}
+        for plot in map(str, range(1, PLOTS + 1)):
+            session = held.get(plot)
+            folder = os.path.join(self.area, session or SHELL, "regions", plot)
+            plots[plot] = {**stamp(folder), "session": session, "runs_on": self.model(session) if session else ""}
+        return {
+            "globe": {**stamp(globe), "session": SHELL if started else None,
+                      "runs_on": self.model(SHELL) if started else ""},
+            "plots": plots,
+            "page": os.path.exists(os.path.join(globe, "index.html")),
+            # The page compares times with this clock, which may not agree with the browser's.
+            "now": time.time(),
+        }
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
-    area = ""
+    planet = None
     stage = ""
 
     def do_GET(self):
         url = urllib.parse.urlsplit(self.path)
+        query = urllib.parse.parse_qs(url.query)
         if url.path == "/__film":
-            page = FILM_PAGE.replace("__SHELL__", json.dumps(SHELL))
-            page = page.replace("__REGIONS__", json.dumps(REGIONS)).replace("__CELLS__", json.dumps(cells()))
-            return self.reply("text/html; charset=utf-8", page.encode())
+            page = FILM_PAGE.replace("__CELLS__", json.dumps(cells()))
+            return self.reply(200, "text/html; charset=utf-8", page)
         if url.path == "/__stamp":
-            return self.reply("application/json", json.dumps(stamps(self.area)).encode())
+            return self.reply(200, "application/json", json.dumps(self.planet.stamps()))
+        if url.path == "/__claim":
+            status, answer = self.planet.claim(query.get("session", [""])[0])
+            return self.reply(status, "text/plain; charset=utf-8", answer + "\n")
         if url.path == "/__stage":
-            at = urllib.parse.parse_qs(url.query).get("at", [""])[0]
+            at = query.get("at", [""])[0]
             if at != Handler.stage:
                 Handler.stage = at
                 print(f'the page is at "stage": [{at.replace(",", ", ")}] of the screen (for the plan)', flush=True)
-            return self.reply("text/plain", b"")
+            return self.reply(200, "text/plain", "")
         return super().do_GET()
 
     def translate_path(self, path):
-        # A region's files come from the session of the same name, once it has started.
+        # A plot's files come from the session that holds it.
         parts = urllib.parse.urlsplit(path).path.split("/")
         owner = SHELL
-        if len(parts) > 3 and parts[1] == "regions" and parts[2] in REGIONS:
-            if os.path.isdir(os.path.join(self.area, parts[2])):
-                owner = parts[2]
-        self.directory = os.path.join(self.area, owner)
+        if len(parts) > 3 and parts[1] == "regions":
+            owner = self.planet.holders().get(parts[2], SHELL)
+        self.directory = os.path.join(self.planet.area, owner)
         return super().translate_path(path)
 
-    def reply(self, content_type, body):
-        self.send_response(200)
+    def reply(self, status, content_type, body):
+        body = body.encode()
+        self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -239,10 +314,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
-    Handler.area = os.path.abspath(os.path.expanduser(sys.argv[1]))
+    Handler.planet = Planet(os.path.abspath(os.path.expanduser(sys.argv[1])))
     port = int(sys.argv[2]) if len(sys.argv) > 2 else 8765
     with http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler) as server:
-        print(f"serving {Handler.area} at http://127.0.0.1:{port}/__film", flush=True)
+        print(f"serving {Handler.planet.area} at http://127.0.0.1:{port}/__film", flush=True)
         server.serve_forever()
 
 

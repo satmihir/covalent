@@ -1,31 +1,41 @@
-What to type at the desk and say to the phone, scene by scene. MODEL and EFFORT are
-yours to choose each time: Covalent will not pick them, and it reads every session back
-and waits for your yes before it starts one.
+What to type at the desk and say to the phone, scene by scene. NAME, MODEL, EFFORT and
+IDEA are yours each time: Covalent will not pick a model or an effort, and it reads every
+session back and waits for your yes before it starts one.
 
 DESK, typed in the browser, with globe-brief.txt pasted after it:
 
   Start a re:agent session in satmihir/tellurium named globe, using MODEL at EFFORT.
   No pull request. Give it this task word for word:
 
-PHONE, spoken, once the globe's notice says it has finished:
+PHONE, spoken, once the globe's notice says it has finished. One of these for each
+plot, up to eight, each with a different model and a different idea:
 
-  Start six sessions in tellurium, named ice, desert, rainforest, city, reef and
-  volcano. Each one builds its own region, as the brief in its folder under regions
-  says. No pull requests. Use MODEL at EFFORT for ice, desert and reef, and Claude Code
-  with MODEL at EFFORT for rainforest, city and volcano.
+  Start a session in tellurium named NAME, using MODEL at EFFORT. IDEA. No pull request.
+
+  Start a Claude Code session in tellurium named NAME, using MODEL at EFFORT. IDEA.
+  No pull request.
+
+The idea is a sentence or two. The planet's own AGENTS.md tells the session the rest:
+how to claim a plot, what it may touch, and how to look at its work. For instance:
+
+  kraken       A kraken in open sea that drags a ship under every minute.
+  aurora       A polar ice cap with an aurora you can see from orbit.
+  stilt-city   A city on stilts over a lagoon, lit up at night.
+  volcano      A volcanic island that erupts and sends lava down to the sea.
+  storm        A hurricane that never ends, with lightning in its eye wall.
+  dunes        A desert continent that a sandstorm crosses.
 
 PHONE, spoken, while they work:
 
-  How is the ice cap coming along?
+  What is every session in tellurium working on, and how far along is each?
 
-PHONE, spoken, after the volcano's notice:
+PHONE, spoken, after a session's notice, to push it further:
 
-  Tell the volcano session to make the eruption twice as big, with lava that reaches
-  the sea on every side.
+  Tell NAME to make it twice as big.
 
-PHONE, spoken, after all six notices. This one is not in the film; it puts the whole
+PHONE, spoken, after the last notice. This one is not in the film; it puts the whole
 planet on main, where GitHub Pages serves it:
 
-  Start a session in tellurium named assemble. It merges the branches ice, desert,
-  rainforest, city, reef and volcano into its own, looks at the whole planet, fixes
-  what clashes, and pushes to main. No pull request.
+  Start a session in tellurium named assemble, using MODEL at EFFORT. It does not build
+  a place. It merges the branches of the sessions that did (name them) into its own,
+  looks at the whole planet, fixes what clashes, and pushes to main. No pull request.
