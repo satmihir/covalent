@@ -30,6 +30,7 @@ export const test = base.extend<Options>({
   nativeBridge: [false, { option: true }],
   page: async ({ page, emptyChats, nativeBridge }, use) => {
     if (nativeBridge) {
+      // Exercise nativeApp.ts's WKWebView host detection in Chromium, not a real iOS app.
       await page.addInitScript(() => {
         Object.defineProperty(window, "webkit", {
           value: { messageHandlers: { covalent: { postMessage() {} } } },
@@ -90,26 +91,69 @@ export async function expectMainWidth(page: Page, width: number) {
   await expect.poll(() => page.locator("main").evaluate((el) => el.getBoundingClientRect().width)).toBeCloseTo(width, 0);
 }
 
+export function sidebarToggle(page: Page) {
+  return page.locator(".topbar").getByRole("button", { name: /^(Collapse|Open|Close) sidebar$/ });
+}
+
+export async function expectSidebarControl(page: Page, expanded: boolean) {
+  // Count the DOM as well as visible roles: a CSS-hidden duplicate is still a regression.
+  await expect(page.locator('button[aria-controls="chat-sidebar"]')).toHaveCount(1);
+  await expect(page.locator('button[aria-label$=" sidebar"]')).toHaveCount(1);
+  await expect(sidebarToggle(page)).toHaveCount(1);
+  await expect(sidebarToggle(page)).toBeVisible();
+  await expect(sidebarToggle(page)).toHaveAttribute("aria-controls", "chat-sidebar");
+  await expect(sidebarToggle(page)).toHaveAttribute("aria-expanded", String(expanded));
+}
+
 export async function expectPhoneDrawerClosed(page: Page) {
   await expect.poll(() => page.locator(".sidebar").evaluate((el) => el.getBoundingClientRect().right)).toBeLessThanOrEqual(0);
   await expect(page.locator(".scrim")).not.toBeVisible();
+  await expect(page.locator("#chat-sidebar")).toHaveJSProperty("inert", true);
+  // Playwright's DOM-based getByRole still matches inert descendants. Query Chromium's
+  // actual accessibility subtree instead, so these assertions check assistive-tech exposure.
+  const session = await page.context().newCDPSession(page);
+  try {
+    const { root } = await session.send("DOM.getDocument");
+    const { nodeId } = await session.send("DOM.querySelector", { nodeId: root.nodeId, selector: "#chat-sidebar" });
+    for (const role of ["button", "link"]) {
+      await expect.poll(async () => {
+        const { nodes } = await session.send("Accessibility.queryAXTree", { nodeId, role });
+        return nodes.filter((node) => !node.ignored).length;
+      }).toBe(0);
+    }
+  } finally {
+    await session.detach();
+  }
+  await expectSidebarControl(page, false);
+  await expect(sidebarToggle(page)).toHaveAccessibleName("Open sidebar");
 }
 
 /** Save real browser geometry and a matching screenshot for manual review, even on success. */
 export async function captureLayoutEvidence(page: Page, testInfo: TestInfo, state: string) {
   const geometry = await page.evaluate(() => {
     const main = document.querySelector("main")!.getBoundingClientRect();
-    const sidebar = document.querySelector("#chat-sidebar")!.getBoundingClientRect();
+    const sidebarElement = document.querySelector<HTMLElement>("#chat-sidebar")!;
+    const sidebar = sidebarElement.getBoundingClientRect();
+    const control = document.querySelector('button[aria-controls="chat-sidebar"]')!;
     const files = document.querySelector(".files")?.getBoundingClientRect();
     return {
       viewportWidth: innerWidth,
+      nativeBridgeSimulated: !!Reflect.get(window, "webkit")?.messageHandlers?.covalent,
       mainWidth: main.width,
       mainLeft: main.left,
       sidebarWidth: sidebar.width,
+      sidebarLeft: sidebar.left,
+      sidebarRight: sidebar.right,
+      sidebarHidden: sidebarElement.hidden,
+      sidebarInert: sidebarElement.inert,
+      sidebarPosition: getComputedStyle(sidebarElement).position,
+      sidebarControlCount: document.querySelectorAll('button[aria-controls="chat-sidebar"]').length,
+      sidebarExpanded: control.getAttribute("aria-expanded"),
+      sidebarControlLabel: control.getAttribute("aria-label"),
       filesWidth: files?.width ?? 0,
     };
   });
-  const screenshot = testInfo.outputPath(`laptop-${state}.png`);
+  const screenshot = testInfo.outputPath(`sidebar-${state}.png`);
   await page.screenshot({ path: screenshot, fullPage: true, animations: "disabled" });
   console.log(`[${testInfo.project.name}] ${state}: ${JSON.stringify(geometry)} screenshot=${screenshot}`);
   await testInfo.attach(`${state}-geometry`, { body: JSON.stringify(geometry, null, 2), contentType: "application/json" });

@@ -27,12 +27,12 @@ export default defineConfig({
   projects: [
     {
       name: "Laptop",
-      testMatch: ["**/browser/laptop-sidebar.spec.ts", "**/browser/sidebar-baseline.spec.ts"],
+      testMatch: ["**/browser/sidebar-toggle.spec.ts", "**/browser/sidebar-baseline.spec.ts"],
       use: { viewport: { width: 1280, height: 800 } },
     },
     {
       name: "Desktop",
-      testMatch: "**/browser/sidebar-baseline.spec.ts",
+      testMatch: ["**/browser/sidebar-toggle.spec.ts", "**/browser/sidebar-baseline.spec.ts"],
       use: { viewport: { width: 1920, height: 1080 } },
     },
     {
