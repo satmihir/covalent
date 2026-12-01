@@ -6,3 +6,6 @@
 /ios/CovalentVoice/.build
 /ios/CovalentVoice/.swiftpm
 xcuserdata/
+# Playwright reports, traces, and browser-evidence screenshots
+/web/playwright-report/
+/web/test-results/

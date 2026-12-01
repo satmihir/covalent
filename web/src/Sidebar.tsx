@@ -7,6 +7,7 @@ type Props = {
   codingDots: ReadonlyMap<string, CodingDot>;
   currentId: string | null;
   open: boolean;
+  collapsed: boolean;
   onSelect: (id: string) => void;
   onNew: () => void;
   onArchive: (id: string) => void;
@@ -30,7 +31,7 @@ const CODING_LABEL: Record<CodingDot, string> = {
   unread: "Unread coding reply",
 };
 
-export function Sidebar({ chats, codingDots, currentId, open, onSelect, onNew, onArchive, onPersonalize, onClose }: Props) {
+export function Sidebar({ chats, codingDots, currentId, open, collapsed, onSelect, onNew, onArchive, onPersonalize, onClose }: Props) {
   const midnight = new Date().setHours(0, 0, 0, 0);
   const groups: { label: string; chats: Chat[] }[] = [];
   for (const chat of chats) {
@@ -43,7 +44,7 @@ export function Sidebar({ chats, codingDots, currentId, open, onSelect, onNew, o
   return (
     <>
       <div className={`scrim ${open ? "visible" : ""}`} onClick={onClose} />
-      <aside className={`sidebar ${open ? "open" : ""}`}>
+      <aside id="chat-sidebar" className={`sidebar ${open ? "open" : ""}`} hidden={collapsed}>
         <div className="sidebar-head">
           <a
             className="brand"
