@@ -1,3 +1,4 @@
+import type { RefObject } from "react";
 import type { Chat } from "./api";
 import type { CodingDot } from "./codingStatus";
 import { ArchiveIcon, Logo, NewChatIcon, ProfileIcon } from "./icons";
@@ -6,6 +7,8 @@ type Props = {
   chats: Chat[];
   codingDots: ReadonlyMap<string, CodingDot>;
   currentId: string | null;
+  sidebarRef: RefObject<HTMLElement | null>;
+  persistent: boolean;
   open: boolean;
   collapsed: boolean;
   onSelect: (id: string) => void;
@@ -32,7 +35,7 @@ const CODING_LABEL: Record<CodingDot, string> = {
   idle: "No coding in progress; all replies seen",
 };
 
-export function Sidebar({ chats, codingDots, currentId, open, collapsed, onSelect, onNew, onArchive, onPersonalize, onClose }: Props) {
+export function Sidebar({ chats, codingDots, currentId, sidebarRef, persistent, open, collapsed, onSelect, onNew, onArchive, onPersonalize, onClose }: Props) {
   const midnight = new Date().setHours(0, 0, 0, 0);
   const groups: { label: string; chats: Chat[] }[] = [];
   for (const chat of chats) {
@@ -45,7 +48,7 @@ export function Sidebar({ chats, codingDots, currentId, open, collapsed, onSelec
   return (
     <>
       <div className={`scrim ${open ? "visible" : ""}`} onClick={onClose} />
-      <aside id="chat-sidebar" className={`sidebar ${open ? "open" : ""}`} hidden={collapsed}>
+      <aside ref={sidebarRef} id="chat-sidebar" className={`sidebar ${open ? "open" : ""}`} hidden={collapsed} inert={!persistent && !open}>
         <div className="sidebar-head">
           <a
             className="brand"

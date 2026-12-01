@@ -5,7 +5,7 @@ const dot = (page: Page, id: string) => row(page, id).locator(".coding-dot");
 async function showSidebar(page: Page) {
   const sidebar = page.locator("#chat-sidebar");
   if (!(await sidebar.isVisible()) || await sidebar.evaluate((el) => el.getBoundingClientRect().left < 0)) {
-    // Laptop and Phone both have an Open sidebar button, but only one is displayed.
+    // One shared control reopens a collapsed persistent sidebar or the phone drawer.
     await page.locator('button[aria-label="Open sidebar"]:visible').click();
   }
   await expect(sidebar).toBeVisible();

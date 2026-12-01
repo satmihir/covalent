@@ -34,20 +34,9 @@ type Notice = { text: string; tone: "error" | "info" };
 const MODEL_KEY = "covalent.model";
 const EFFORT_KEY = "covalent.effort";
 
-// Laptop fills the space between the phone drawer and the wide desktop layout.
-const LAPTOP_QUERY = "(min-width: 769px) and (max-width: 1440px)";
-
-function useLaptopLayout() {
-  const [laptop, setLaptop] = useState(() => window.matchMedia(LAPTOP_QUERY).matches);
-  useEffect(() => {
-    const query = window.matchMedia(LAPTOP_QUERY);
-    const update = () => setLaptop(query.matches);
-    update();
-    query.addEventListener("change", update);
-    return () => query.removeEventListener("change", update);
-  }, []);
-  return laptop && !nativeApp;
-}
+// Match the drawer rule in styles.css; every other width has a persistent sidebar.
+// The native WKWebView supplies voice UI, not a separate sidebar control.
+const DRAWER_QUERY = "(max-width: 768px)";
 
 /** Remembered reads this viewer's last model and effort for new chats; storage may be unavailable. */
 function remembered(): Choice | null {
@@ -121,13 +110,35 @@ export function App() {
   const [dropping, setDropping] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const laptopLayout = useLaptopLayout();
+  const sidebarOpenRef = useRef(sidebarOpen);
+  sidebarOpenRef.current = sidebarOpen;
+  const [persistentSidebar, setPersistentSidebar] = useState(() => !window.matchMedia(DRAWER_QUERY).matches);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  // Start expanded on reentry, so resizing never hides a focused sidebar link.
+  const sidebarRef = useRef<HTMLElement>(null);
+  const sidebarToggleRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
-    if (!laptopLayout) setSidebarCollapsed(false);
-  }, [laptopLayout]);
-  const collapsed = laptopLayout && sidebarCollapsed;
+    const query = window.matchMedia(DRAWER_QUERY);
+    const update = () => {
+      const persistent = !query.matches;
+      // Capture focus before making a closed drawer inert. Keep a focused link visible
+      // on entry to the drawer; return to the persistent layout expanded.
+      setSidebarOpen(!persistent && !!sidebarRef.current?.contains(document.activeElement));
+      setSidebarCollapsed(false);
+      setPersistentSidebar(persistent);
+    };
+    update();
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, []);
+  const collapsed = persistentSidebar && sidebarCollapsed;
+  const closeSidebar = useCallback(() => {
+    // Touch navigation and scrim clicks may already have blurred the drawer link.
+    // Use a ref so navigation callbacks stay stable when the layout or drawer changes.
+    if (window.matchMedia(DRAWER_QUERY).matches && sidebarOpenRef.current) {
+      sidebarToggleRef.current?.focus();
+    }
+    setSidebarOpen(false);
+  }, []);
   const [personalizing, setPersonalizing] = useState(false);
   // openChat is the open chat as last read, including an archived one the sidebar omits.
   const [openChat, setOpenChat] = useState<Chat | null>(null);
@@ -172,13 +183,13 @@ export function App() {
       setOpenChat(null);
       showPreviews({});
       setNotice(null);
-      setSidebarOpen(false);
+      closeSidebar();
       stopSpeaking();
       setVoiceMode(false);
       setFile(null);
       setAttached([]);
     },
-    [showPreviews, stopSpeaking],
+    [showPreviews, stopSpeaking, closeSidebar],
   );
 
   const load = useCallback(
@@ -504,13 +515,15 @@ export function App() {
         chats={chats}
         codingDots={dots}
         currentId={chatId}
+        sidebarRef={sidebarRef}
+        persistent={persistentSidebar}
         open={sidebarOpen}
         collapsed={collapsed}
         onSelect={(id) => open(id)}
         onNew={() => open(null)}
         onArchive={(id) => void archive(id)}
         onPersonalize={() => setPersonalizing(true)}
-        onClose={() => setSidebarOpen(false)}
+        onClose={closeSidebar}
       />
       <main
         className={`main ${empty ? "empty" : ""} ${dropping ? "dropping" : ""}`}
@@ -530,23 +543,26 @@ export function App() {
         }}
       >
         <header className="topbar">
-          {laptopLayout && (
-            <button
-              className="icon-button"
-              onClick={() => {
+          <button
+            ref={sidebarToggleRef}
+            className="icon-button"
+            onClick={(event) => {
+              if (persistentSidebar) {
+                // Safari need not focus a button on pointer activation. Move focus out
+                // of the panel before hiding it, and leave it on the reopen control.
+                event.currentTarget.focus();
                 setSidebarCollapsed(!sidebarCollapsed);
                 setSidebarOpen(false);
-              }}
-              aria-label={collapsed ? "Open sidebar" : "Collapse sidebar"}
-              aria-expanded={!collapsed}
-              aria-controls="chat-sidebar"
-              title={collapsed ? "Open sidebar" : "Collapse sidebar"}
-            >
-              <SidebarIcon />
-            </button>
-          )}
-          <button className="icon-button mobile-only" onClick={() => setSidebarOpen(true)} aria-label="Open sidebar">
-            <MenuIcon />
+              } else {
+                setSidebarOpen(true);
+              }
+            }}
+            aria-label={persistentSidebar && !collapsed ? "Collapse sidebar" : "Open sidebar"}
+            aria-expanded={persistentSidebar ? !collapsed : sidebarOpen}
+            aria-controls="chat-sidebar"
+            title={persistentSidebar && !collapsed ? "Collapse sidebar" : "Open sidebar"}
+          >
+            {persistentSidebar ? <SidebarIcon /> : <MenuIcon />}
           </button>
           <ModelPicker
             models={models}
