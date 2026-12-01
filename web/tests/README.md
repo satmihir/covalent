@@ -14,15 +14,22 @@ To use an installed Chrome instead of Playwright's download:
 PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/google-chrome npm run test:browser
 ```
 
-The command builds the production app, then starts an isolated fixture server on
-`127.0.0.1:5187`. It refuses to reuse an existing server. No running Covalent,
+The command runs **both** browser suites after building the production app. It
+starts the sidebar suite's isolated Vite server on `127.0.0.1:5178` (all API calls
+intercepted by its fixtures) and the status suite's production-build fixture server
+on `127.0.0.1:5187`. Neither server may reuse an existing listener. See
+[`browser/README.md`](browser/README.md) for Laptop/Desktop/Phone sidebar coverage.
+Tests use explicit project file matches so neither suite is omitted or run under
+the other suite's fixtures. A single worker protects the shared status snapshot.
+No running Covalent,
 credentials, model calls, or real coding sessions are involved. The fixture
 provides API snapshots and a real HTTP EventSource stream; the browser uses the
 actual app, CSS animation, reply dialog, IntersectionObserver, and localStorage
 read receipts. Fixture-only control endpoints are never part of Covalent.
 
 Three tests run in each of desktop light, desktop dark, and a mobile Chromium
-viewport (nine checks):
+viewport (nine checks). Two additional Laptop integration checks run in light and
+dark mode (the Laptop-only case is intentionally skipped in the mobile project):
 
 - All four dot states together; real animation changes; original solid accent
   and new static `--faint` circle; no dot for a thread with no session.
@@ -45,3 +52,9 @@ The history migration can recover existing coding notices, including failures
 with no full reply. A stopped session from before this change that left no
 stored notice cannot be reconstructed. New sessions retain their history even
 when stopped without a notice or interrupted by a server restart.
+
+The Laptop integration case receives a session completion while the sidebar is
+collapsed, reopens to the unseen dot, views the full reply while collapsed, and
+reopens to the faint dot. It checks the 260px main-column expansion, preserved
+draft, and subsequent return to an animated active dot. Screenshots are saved as
+`reopened-unseen.png` and `reopened-faint.png`.

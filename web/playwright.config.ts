@@ -1,24 +1,59 @@
 import { defineConfig, devices } from "@playwright/test";
 
+// Use Playwright's pinned Chromium by default, or an explicitly supplied local browser.
+const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+const statusProject = (name: string, device: string, colorScheme: "light" | "dark") => ({
+  name,
+  testMatch: "**/thread-status.spec.ts",
+  use: { ...devices[device], colorScheme, baseURL: "http://127.0.0.1:5187" },
+});
+
 export default defineConfig({
   testDir: "./tests",
+  // Status tests mutate a shared HTTP/SSE fixture; keep them isolated and serial.
   fullyParallel: false,
   workers: 1,
+  forbidOnly: !!process.env.CI,
+  retries: process.env.CI ? 2 : 0,
+  reporter: [["list"], ["html", { open: "never" }]],
   use: {
-    baseURL: "http://127.0.0.1:5187",
+    baseURL: "http://127.0.0.1:5178",
+    browserName: "chromium",
+    launchOptions: executablePath ? { executablePath } : {},
+    serviceWorkers: "block",
     trace: "retain-on-failure",
-    launchOptions: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
-      ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH }
-      : {},
+    screenshot: "only-on-failure",
   },
   projects: [
-    { name: "desktop-light", use: { ...devices["Desktop Chrome"], colorScheme: "light" } },
-    { name: "desktop-dark", use: { ...devices["Desktop Chrome"], colorScheme: "dark" } },
-    { name: "mobile", use: { ...devices["Pixel 7"], colorScheme: "light" } },
+    {
+      name: "Laptop",
+      testMatch: ["**/browser/laptop-sidebar.spec.ts", "**/browser/sidebar-baseline.spec.ts"],
+      use: { viewport: { width: 1280, height: 800 } },
+    },
+    {
+      name: "Desktop",
+      testMatch: "**/browser/sidebar-baseline.spec.ts",
+      use: { viewport: { width: 1920, height: 1080 } },
+    },
+    {
+      name: "Phone",
+      testMatch: "**/browser/sidebar-baseline.spec.ts",
+      use: { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true },
+    },
+    statusProject("desktop-light", "Desktop Chrome", "light"),
+    statusProject("desktop-dark", "Desktop Chrome", "dark"),
+    statusProject("mobile", "Pixel 7", "light"),
   ],
-  webServer: {
-    command: "node tests/browser-server.mjs",
-    url: "http://127.0.0.1:5187",
-    reuseExistingServer: false,
-  },
+  webServer: [
+    {
+      command: "npm run dev -- --host 127.0.0.1 --port 5178 --strictPort",
+      url: "http://127.0.0.1:5178",
+      reuseExistingServer: false,
+    },
+    {
+      command: "node tests/browser-server.mjs",
+      url: "http://127.0.0.1:5187",
+      reuseExistingServer: false,
+    },
+  ],
 });

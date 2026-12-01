@@ -3,12 +3,14 @@ import { expect, test, type Page } from "@playwright/test";
 const row = (page: Page, id: string) => page.locator(".chat-row").filter({ has: page.locator(`a[href="/c/${id}"]`) });
 const dot = (page: Page, id: string) => row(page, id).locator(".coding-dot");
 async function showSidebar(page: Page) {
-  const button = page.getByRole("button", { name: "Open sidebar" });
-  if (await button.isVisible() && !(await page.locator(".sidebar").evaluate((el) => el.classList.contains("open")))) {
-    await button.click();
+  const sidebar = page.locator("#chat-sidebar");
+  if (!(await sidebar.isVisible()) || await sidebar.evaluate((el) => el.getBoundingClientRect().left < 0)) {
+    // Laptop and Phone both have an Open sidebar button, but only one is displayed.
+    await page.locator('button[aria-label="Open sidebar"]:visible').click();
   }
-  // A transformed, offscreen sidebar still counts as CSS-visible. Wait for it to slide in.
-  await expect.poll(() => page.locator(".sidebar").evaluate((el) => el.getBoundingClientRect().left)).toBe(0);
+  await expect(sidebar).toBeVisible();
+  // A transformed, offscreen phone drawer still counts as CSS-visible. Wait for it to slide in.
+  await expect.poll(() => sidebar.evaluate((el) => el.getBoundingClientRect().left)).toBe(0);
 }
 async function state(page: Page, id: string, value: string) {
   await expect(dot(page, id)).toHaveClass(`coding-dot ${value}`);
@@ -117,4 +119,45 @@ test("reduced motion keeps active outlined and the two inactive circles static",
   await expect(dot(page, "active")).toHaveCSS("border-top-style", "solid");
   await expect(dot(page, "unread")).toHaveCSS("animation-name", "none");
   await expect(dot(page, "idle")).toHaveCSS("animation-name", "none");
+});
+
+test("Laptop collapse preserves status updates, read receipts, and the draft", async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name === "mobile", "Laptop-only integration; Phone drawer has separate coverage");
+  await page.goto("/");
+  await showSidebar(page);
+  await row(page, "unread").getByRole("link").click();
+  const sidebar = page.locator("#chat-sidebar");
+  const draft = page.getByRole("textbox", { name: "Message", exact: true });
+  await draft.fill("Keep this draft while session updates arrive.");
+  await snapshot(page, "unread", true, ["reply-unread"]);
+  await state(page, "unread", "active");
+  await page.getByRole("button", { name: "Collapse sidebar", exact: true }).click();
+  await expect(sidebar).toBeHidden();
+  await expect.poll(() => page.locator("main").evaluate((el) => el.getBoundingClientRect().width)).toBe(1280);
+  // A completion received while hidden must be reflected immediately on reopening.
+  await snapshot(page, "unread", false, ["reply-unread"]);
+  await state(page, "unread", "unread");
+  await showSidebar(page);
+  await expect(dot(page, "unread")).toBeVisible();
+  await state(page, "unread", "unread");
+  await expect.poll(() => page.locator("main").evaluate((el) => el.getBoundingClientRect().width)).toBe(1020);
+  await expect(draft).toHaveValue("Keep this draft while session updates arrive.");
+  await page.screenshot({ path: testInfo.outputPath("reopened-unseen.png") });
+
+  // Mark the actual reply seen with the sidebar hidden, then reopen to the faint dot.
+  await page.getByRole("button", { name: "Collapse sidebar", exact: true }).click();
+  await page.getByRole("button", { name: "View coding reply" }).click();
+  await expect.poll(() => page.evaluate(() => localStorage.getItem("covalent.coding-reply-read.reply-unread"))).toBe("1");
+  await state(page, "unread", "idle");
+  await page.getByRole("button", { name: "Close coding reply" }).click();
+  await expect(sidebar).toBeHidden();
+  await showSidebar(page);
+  await state(page, "unread", "idle");
+  await expect(dot(page, "unread")).toBeVisible();
+  await expect(dot(page, "unread")).toHaveCSS("animation-name", "none");
+  await expect(draft).toHaveValue("Keep this draft while session updates arrive.");
+  await page.screenshot({ path: testInfo.outputPath("reopened-faint.png") });
+  await snapshot(page, "unread", true, ["reply-unread"]);
+  await state(page, "unread", "active");
+  await expect(dot(page, "unread")).toHaveCSS("animation-name", "coding-pulse");
 });

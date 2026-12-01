@@ -64,6 +64,15 @@ export function MenuIcon() {
   );
 }
 
+export function SidebarIcon() {
+  return (
+    <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+      <rect x="3" y="4" width="18" height="16" rx="2" {...stroke} />
+      <path d="M9 4v16" {...stroke} />
+    </svg>
+  );
+}
+
 export function ChevronIcon() {
   return (
     <svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true">

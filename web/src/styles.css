@@ -96,6 +96,11 @@ button {
   border-right: 1px solid var(--border);
 }
 
+/* Remove both the panel and its focus targets when collapsed; the main flex item grows. */
+.sidebar[hidden] {
+  display: none;
+}
+
 .sidebar-head {
   display: flex;
   align-items: center;
