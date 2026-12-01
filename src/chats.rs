@@ -204,6 +204,8 @@ pub struct Preview {
 }
 
 /// CodingStatus reports active watches and available reply IDs, not which replies were read.
+/// Membership in the snapshot also means the chat has had a coding session: an inactive entry
+/// with no replies still represents session history, rather than a chat with no coding sessions.
 #[derive(Default, Serialize)]
 pub struct CodingStatus {
     pub active: bool,
@@ -334,11 +336,14 @@ impl Chats {
         Ok((chat, store.messages(chat_id)?))
     }
 
-    /// Coding_status snapshots only nonarchived chats with active watches or saved coding replies.
+    /// Coding_status snapshots nonarchived chats with coding session history, watches or replies.
     pub fn coding_status(&self) -> Result<HashMap<String, CodingStatus>, Failure> {
         let watching = self.watching.lock().unwrap();
         let store = self.store.lock().unwrap();
         let mut chats: HashMap<String, CodingStatus> = HashMap::new();
+        for chat_id in store.coding_chat_ids()? {
+            chats.entry(chat_id).or_default();
+        }
         for (chat_id, notice_id) in store.coding_reply_ids()? {
             chats.entry(chat_id).or_default().reply_ids.push(notice_id);
         }
@@ -825,7 +830,7 @@ impl Chats {
     }
 
     /// Watch says when this exact coding turn ends in the chat whose tool call issued it.
-    /// A Run the user stopped needs no notice. A restart forgets what Covalent was watching.
+    /// A Run the user stopped needs no notice. A restart forgets active watches, not session history.
     fn watch(self: &Arc<Self>, chat_id: &str, begun: Begun) {
         if !self.start_watch(chat_id, &begun.run) {
             return;
@@ -844,6 +849,10 @@ impl Chats {
             return false;
         }
         runs.push(run.clone());
+        if let Err(error) = self.store.lock().unwrap().record_coding_session(chat_id) {
+            // The run has already begun: keep watching it even if its history couldn't be saved.
+            eprintln!("covalent: record coding session history in {chat_id}: {error}");
+        }
         let _ = self.events.send(Event::CodingStatus);
         true
     }
@@ -1473,6 +1482,109 @@ pub fn now_ms() -> i64 {
 mod tests {
     use super::*;
     use serde_json::{json, Value};
+
+    #[test]
+    fn coding_status_keeps_session_history_after_stops_and_restarts() {
+        use crate::coding::Outcome;
+        use reagent::session_api::SessionRef;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("covalent.db");
+        let open = || {
+            Chats::new(
+                Store::open(&path).unwrap(),
+                Launch {
+                    model: None,
+                    effort: None,
+                    title_model: None,
+                    title_effort: None,
+                    scripted: None,
+                    data: dir.path().to_owned(),
+                    images: false,
+                },
+            )
+        };
+        let run = |id: &str| RunRef {
+            session: SessionRef {
+                session_id: "coding-session".into(),
+                instance_id: "opening".into(),
+            },
+            run_id: id.into(),
+        };
+        let chats = open();
+        for id in ["never", "stopped", "replied", "observed", "inflight"] {
+            chats
+                .store
+                .lock()
+                .unwrap()
+                .create_chat(id, "m", "", None, 1)
+                .unwrap();
+        }
+        assert!(chats.coding_status().unwrap().is_empty());
+
+        let first = run("first");
+        let second = run("second");
+        assert!(chats.start_watch("replied", &first));
+        assert!(chats.start_watch("replied", &second));
+        assert!(!chats.start_watch("replied", &first));
+        assert!(chats.coding_status().unwrap()["replied"].active);
+        chats.end_watch(
+            "replied",
+            &first,
+            Some(Ended {
+                outcome: Outcome::Completed,
+                text: "Finished.".into(),
+                reply: Some("Full reply.".into()),
+            }),
+        );
+        let status = chats.coding_status().unwrap();
+        assert!(status["replied"].active, "the second run is still active");
+        let reply_ids = status["replied"].reply_ids.clone();
+        assert_eq!(reply_ids.len(), 1);
+        chats.end_watch("replied", &second, None);
+        assert!(!chats.coding_status().unwrap()["replied"].active);
+
+        assert!(chats.start_watch("stopped", &first));
+        chats.end_watch("stopped", &first, None);
+        assert!(chats.get("stopped").unwrap().1.is_empty());
+        // Observations without public replies also establish history immediately.
+        chats.end_watch(
+            "observed",
+            &run("failed"),
+            Some(Ended {
+                outcome: Outcome::Failed,
+                text: "Failed.".into(),
+                reply: None,
+            }),
+        );
+        assert!(chats.start_watch("inflight", &first));
+        let expected = json!({
+            "replied": {"active": false, "reply_ids": reply_ids},
+            "stopped": {"active": false, "reply_ids": []},
+            "observed": {"active": false, "reply_ids": []},
+            "inflight": {"active": true, "reply_ids": []}
+        });
+        assert_eq!(json!(chats.coding_status().unwrap()), expected);
+        drop(chats);
+
+        let chats = open();
+        let mut expected = expected;
+        expected["inflight"]["active"] = json!(false);
+        assert_eq!(json!(chats.coding_status().unwrap()), expected);
+        assert_eq!(
+            chats.coding_reply("replied", &reply_ids[0]).unwrap(),
+            "Full reply."
+        );
+        // Reading a reply doesn't alter the snapshot or session history.
+        assert_eq!(json!(chats.coding_status().unwrap()), expected);
+        assert!(chats.start_watch("inflight", &first));
+        for id in ["stopped", "replied", "observed", "inflight"] {
+            chats.archive(id).unwrap();
+        }
+        assert!(chats.coding_status().unwrap().is_empty());
+        drop(chats);
+        assert!(open().coding_status().unwrap().is_empty());
+    }
 
     #[test]
     fn checkpoint_schema_requires_integrity_and_a_known_declaration() {

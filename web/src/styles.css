@@ -205,8 +205,13 @@ button {
   border: 1px solid currentColor;
 }
 
-.coding-dot.unread {
+.coding-dot.unread,
+.coding-dot.idle {
   background: currentColor;
+}
+
+.coding-dot.idle {
+  color: var(--faint);
 }
 
 @media (prefers-reduced-motion: no-preference) {

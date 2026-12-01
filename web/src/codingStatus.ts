@@ -1,6 +1,6 @@
 import type { CodingStatus } from "./api";
 
-export type CodingDot = "active" | "unread";
+export type CodingDot = "active" | "unread" | "idle";
 export const CODING_READ_PREFIX = "covalent.coding-reply-read.";
 
 type StorageAccess = () => Pick<Storage, "getItem" | "setItem">;
@@ -34,6 +34,8 @@ export function codingDots(status: CodingStatus, read: (id: string) => boolean):
   for (const [id, chat] of Object.entries(status)) {
     if (chat.active) dots.set(id, "active");
     else if (chat.reply_ids.some((reply) => !read(reply))) dots.set(id, "unread");
+    // Snapshot membership means this thread has had a coding session, even without a reply.
+    else dots.set(id, "idle");
   }
   return dots;
 }
