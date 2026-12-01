@@ -1,14 +1,20 @@
-import { defineConfig } from "@playwright/test";
+import { defineConfig, devices } from "@playwright/test";
 
 // Use Playwright's pinned Chromium by default, or an explicitly supplied local browser.
 const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+const statusProject = (name: string, device: string, colorScheme: "light" | "dark") => ({
+  name,
+  testMatch: "**/thread-status.spec.ts",
+  use: { ...devices[device], colorScheme, baseURL: "http://127.0.0.1:5187" },
+});
 
 export default defineConfig({
-  testDir: "./tests/browser",
-  fullyParallel: true,
+  testDir: "./tests",
+  // Status tests mutate a shared HTTP/SSE fixture; keep them isolated and serial.
+  fullyParallel: false,
+  workers: 1,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 2 : 0,
-  workers: process.env.CI ? 2 : undefined,
   reporter: [["list"], ["html", { open: "never" }]],
   use: {
     baseURL: "http://127.0.0.1:5178",
@@ -21,24 +27,33 @@ export default defineConfig({
   projects: [
     {
       name: "Laptop",
-      testMatch: ["laptop-sidebar.spec.ts", "sidebar-baseline.spec.ts"],
+      testMatch: ["**/browser/laptop-sidebar.spec.ts", "**/browser/sidebar-baseline.spec.ts"],
       use: { viewport: { width: 1280, height: 800 } },
     },
     {
       name: "Desktop",
-      testMatch: "sidebar-baseline.spec.ts",
+      testMatch: "**/browser/sidebar-baseline.spec.ts",
       use: { viewport: { width: 1920, height: 1080 } },
     },
     {
       name: "Phone",
-      testMatch: "sidebar-baseline.spec.ts",
+      testMatch: "**/browser/sidebar-baseline.spec.ts",
       use: { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true },
     },
+    statusProject("desktop-light", "Desktop Chrome", "light"),
+    statusProject("desktop-dark", "Desktop Chrome", "dark"),
+    statusProject("mobile", "Pixel 7", "light"),
   ],
-  webServer: {
-    command: "npm run dev -- --host 127.0.0.1 --port 5178 --strictPort",
-    url: "http://127.0.0.1:5178",
-    // Never attach these tests to an existing app/server with unknown state.
-    reuseExistingServer: false,
-  },
+  webServer: [
+    {
+      command: "npm run dev -- --host 127.0.0.1 --port 5178 --strictPort",
+      url: "http://127.0.0.1:5178",
+      reuseExistingServer: false,
+    },
+    {
+      command: "node tests/browser-server.mjs",
+      url: "http://127.0.0.1:5187",
+      reuseExistingServer: false,
+    },
+  ],
 });

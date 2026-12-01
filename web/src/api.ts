@@ -32,7 +32,8 @@ export type Personalization = {
   about: string;
 };
 
-/** CodingStatus is a sidebar snapshot, keyed by the chat that issued each coding turn. */
+/** CodingStatus is a sidebar snapshot of nonarchived chats that have had coding sessions.
+ * Membership persists when idle, even when a session ended without a saved reply. */
 export type CodingStatus = Record<string, { active: boolean; reply_ids: string[] }>;
 
 export type MessageStatus = "pending" | "complete" | "failed" | "cancelled" | "interrupted";

@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
-    "test:browser": "playwright test",
+    "test:browser": "npm run build && playwright test",
     "test": "node --test --experimental-strip-types --no-warnings=ExperimentalWarning src/*.test.ts"
   },
   "dependencies": {

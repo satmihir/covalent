@@ -29,6 +29,7 @@ function group(ms: number, midnight: number): string {
 const CODING_LABEL: Record<CodingDot, string> = {
   active: "Coding in progress",
   unread: "Unread coding reply",
+  idle: "No coding in progress; all replies seen",
 };
 
 export function Sidebar({ chats, codingDots, currentId, open, collapsed, onSelect, onNew, onArchive, onPersonalize, onClose }: Props) {

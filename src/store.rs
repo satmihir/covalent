@@ -317,6 +317,7 @@ impl Store {
             ("messages", "attachments", "TEXT"),
             ("chats", "personalization", "TEXT"),
             ("chats", "effort", "TEXT"),
+            ("chats", "had_coding_session", "INTEGER NOT NULL DEFAULT 0"),
             ("native_sessions", "launch_digest", "BLOB"),
             ("native_sessions", "model", "TEXT"),
             ("native_sessions", "effort", "TEXT"),
@@ -329,6 +330,13 @@ impl Store {
                 conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
             }
         }
+        // Every recorded coding observation proves session history, even without a full reply.
+        conn.execute(
+            "UPDATE chats SET had_coding_session = 1 WHERE had_coding_session = 0 AND id IN (
+                SELECT m.chat_id FROM coding_notices n JOIN messages m ON m.id = n.notice_id
+             )",
+            [],
+        )?;
         // re:agent never restarts work that was in flight, so neither does the display.
         conn.execute(
             "UPDATE messages SET status = 'interrupted',
@@ -454,6 +462,24 @@ impl Store {
         find_message(&self.conn, id)
     }
 
+    /// Record_coding_session keeps history even if a watched run stops without a notice or reply.
+    pub fn record_coding_session(&self, chat_id: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE chats SET had_coding_session = 1 WHERE id = ?1 AND had_coding_session = 0",
+            [chat_id],
+        )?;
+        Ok(())
+    }
+
+    /// Coding_chat_ids lists nonarchived chats that have ever issued a coding run.
+    pub fn coding_chat_ids(&self) -> rusqlite::Result<Vec<String>> {
+        let mut statement = self.conn.prepare(
+            "SELECT id FROM chats WHERE had_coding_session = 1 AND archived_at_ms IS NULL",
+        )?;
+        let rows = statement.query_map([], |row| row.get(0))?;
+        rows.collect()
+    }
+
     /// Coding_reply_ids lists available replies by issuing chat, independently of notice delivery.
     pub fn coding_reply_ids(&self) -> rusqlite::Result<Vec<(String, String)>> {
         let mut statement = self.conn.prepare(
@@ -555,6 +581,10 @@ impl Store {
             tx.rollback()?;
             return Ok(None);
         }
+        tx.execute(
+            "UPDATE chats SET had_coding_session = 1 WHERE id = ?1 AND had_coding_session = 0",
+            [&notice.chat_id],
+        )?;
         if let Some(text) = reply {
             tx.execute(
                 "INSERT INTO coding_replies (notice_id, text) VALUES (?1, ?2)",
@@ -743,6 +773,64 @@ mod tests {
                 ("done".into(), "complete".into())
             ]
         );
+    }
+
+    #[test]
+    fn coding_session_history_backfills_notices_without_replies() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("covalent.db");
+        // A pre-history schema: plain notices alone are not proof of a coding session.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE chats (id TEXT PRIMARY KEY, title TEXT,
+                    created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
+                    archived_at_ms INTEGER);
+                 CREATE TABLE messages (id TEXT PRIMARY KEY, chat_id TEXT NOT NULL,
+                    role TEXT NOT NULL, text TEXT NOT NULL, status TEXT NOT NULL,
+                    reason TEXT, created_at_ms INTEGER NOT NULL);
+                 CREATE TABLE coding_notices (notice_id TEXT PRIMARY KEY NOT NULL,
+                    session_id TEXT NOT NULL, instance_id TEXT NOT NULL, run_id TEXT NOT NULL,
+                    outcome TEXT NOT NULL, reply_id TEXT,
+                    UNIQUE (session_id, instance_id, run_id, outcome));
+                 INSERT INTO chats VALUES ('never', NULL, 1, 1, NULL),
+                    ('plain', NULL, 1, 1, NULL), ('no-reply', NULL, 1, 1, NULL),
+                    ('replied', NULL, 1, 1, NULL), ('archived', NULL, 1, 1, 2);
+                 INSERT INTO messages VALUES
+                    ('plain-notice', 'plain', 'notice', 'Old notice', 'complete', NULL, 1),
+                    ('failed-notice', 'no-reply', 'notice', 'Failed', 'complete', NULL, 1),
+                    ('done-notice', 'replied', 'notice', 'Done', 'complete', NULL, 1),
+                    ('archived-notice', 'archived', 'notice', 'Unknown', 'complete', NULL, 1);
+                 INSERT INTO coding_notices VALUES
+                    ('failed-notice', 'session', 'opening', 'run-1', 'failed', NULL),
+                    ('done-notice', 'session', 'opening', 'run-2', 'completed', NULL),
+                    ('archived-notice', 'session', 'opening', 'run-3', 'unknown', NULL);
+                 CREATE TABLE coding_replies (notice_id TEXT PRIMARY KEY NOT NULL, text TEXT NOT NULL);
+                 INSERT INTO coding_replies VALUES ('done-notice', 'Full reply');",
+            )
+            .unwrap();
+        for _ in 0..2 {
+            let store = Store::open(&path).unwrap();
+            let mut ids = store.coding_chat_ids().unwrap();
+            ids.sort();
+            assert_eq!(ids, ["no-reply", "replied"]);
+            assert_eq!(
+                store.coding_reply_ids().unwrap(),
+                [("replied".into(), "done-notice".into())]
+            );
+            // Archiving hides history from the snapshot; it doesn't erase it.
+            assert_eq!(
+                store
+                    .conn
+                    .query_row(
+                        "SELECT had_coding_session FROM chats WHERE id = 'archived'",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .unwrap(),
+                1
+            );
+        }
     }
 
     #[test]
