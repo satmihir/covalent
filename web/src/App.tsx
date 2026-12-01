@@ -21,7 +21,7 @@ import { accept } from "./attachments";
 import { Files } from "./Files";
 import { nativeApp, VOICE_ENDED } from "./nativeApp";
 import { touched } from "./fileView";
-import { FolderIcon, Logo, MenuIcon, NewChatIcon } from "./icons";
+import { FolderIcon, Logo, MenuIcon, NewChatIcon, SidebarIcon } from "./icons";
 import { ModelPicker } from "./ModelPicker";
 import type { Choice } from "./modelGrid";
 import { pairedReply } from "./pairedReply";
@@ -33,6 +33,21 @@ type Notice = { text: string; tone: "error" | "info" };
 
 const MODEL_KEY = "covalent.model";
 const EFFORT_KEY = "covalent.effort";
+
+// Laptop fills the space between the phone drawer and the wide desktop layout.
+const LAPTOP_QUERY = "(min-width: 769px) and (max-width: 1440px)";
+
+function useLaptopLayout() {
+  const [laptop, setLaptop] = useState(() => window.matchMedia(LAPTOP_QUERY).matches);
+  useEffect(() => {
+    const query = window.matchMedia(LAPTOP_QUERY);
+    const update = () => setLaptop(query.matches);
+    update();
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, []);
+  return laptop && !nativeApp;
+}
 
 /** Remembered reads this viewer's last model and effort for new chats; storage may be unavailable. */
 function remembered(): Choice | null {
@@ -106,6 +121,13 @@ export function App() {
   const [dropping, setDropping] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const laptopLayout = useLaptopLayout();
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  // Start expanded on reentry, so resizing never hides a focused sidebar link.
+  useEffect(() => {
+    if (!laptopLayout) setSidebarCollapsed(false);
+  }, [laptopLayout]);
+  const collapsed = laptopLayout && sidebarCollapsed;
   const [personalizing, setPersonalizing] = useState(false);
   // openChat is the open chat as last read, including an archived one the sidebar omits.
   const [openChat, setOpenChat] = useState<Chat | null>(null);
@@ -483,6 +505,7 @@ export function App() {
         codingDots={dots}
         currentId={chatId}
         open={sidebarOpen}
+        collapsed={collapsed}
         onSelect={(id) => open(id)}
         onNew={() => open(null)}
         onArchive={(id) => void archive(id)}
@@ -507,6 +530,21 @@ export function App() {
         }}
       >
         <header className="topbar">
+          {laptopLayout && (
+            <button
+              className="icon-button"
+              onClick={() => {
+                setSidebarCollapsed(!sidebarCollapsed);
+                setSidebarOpen(false);
+              }}
+              aria-label={collapsed ? "Open sidebar" : "Collapse sidebar"}
+              aria-expanded={!collapsed}
+              aria-controls="chat-sidebar"
+              title={collapsed ? "Open sidebar" : "Collapse sidebar"}
+            >
+              <SidebarIcon />
+            </button>
+          )}
           <button className="icon-button mobile-only" onClick={() => setSidebarOpen(true)} aria-label="Open sidebar">
             <MenuIcon />
           </button>
