@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, describe } from "./api";
 import { named } from "./attachments";
+import { trimConversationText } from "./confirmation";
 import { record, type Recording } from "./audio";
 import { kind, size } from "./fileView";
 import { ArrowUpIcon, CloseIcon, MicIcon, PaperclipIcon, StopIcon, VoiceIcon } from "./icons";
@@ -20,6 +21,8 @@ type Props = {
   voice: boolean;
   onVoiceMode: () => void;
   onError: (text: string) => void;
+  onDictationStart?: () => void;
+  onDictating?: (active: boolean) => void;
 };
 
 type Dictation = "idle" | "starting" | "recording" | "transcribing";
@@ -65,11 +68,13 @@ export function Composer({
   onVoiceMode,
   onError,
   onStop,
+  onDictationStart,
+  onDictating,
 }: Props) {
   const input = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const attached = files?.length ?? 0;
-  const empty = value.trim() === "" && attached === 0;
+  const empty = trimConversationText(value) === "" && attached === 0;
   const [dictation, setDictation] = useState<Dictation>("idle");
   const recording = useRef<Recording | null>(null);
   // The transcript arrives after typing may have changed the draft, so it joins the latest one.
@@ -77,6 +82,8 @@ export function Composer({
   latest.current = value;
 
   useEffect(() => () => recording.current?.cancel(), []);
+  useEffect(() => { onDictating?.(dictation !== "idle"); }, [dictation, onDictating]);
+  useEffect(() => () => onDictating?.(false), [onDictating]);
 
   const dictate = async () => {
     if (dictation === "recording" && recording.current) {
@@ -85,7 +92,7 @@ export function Composer({
       setDictation("transcribing");
       try {
         const text = await api.transcribe(await capture.stop());
-        if (text) onChange(latest.current.trim() ? `${latest.current.trimEnd()} ${text}` : text);
+        if (text) onChange(trimConversationText(latest.current) ? `${latest.current.replace(/\p{White_Space}+$/u, "")} ${text}` : text);
       } catch (error) {
         onError(describe(error));
       } finally {
@@ -95,6 +102,7 @@ export function Composer({
       return;
     }
     if (dictation !== "idle") return;
+    onDictationStart?.();
     setDictation("starting");
     try {
       recording.current = await record();
@@ -131,7 +139,7 @@ export function Composer({
   }, [focusKey]);
 
   const submit = () => {
-    if (!empty && !running) onSend(value.trim());
+    if (!empty && !running) onSend(trimConversationText(value));
   };
 
   return (

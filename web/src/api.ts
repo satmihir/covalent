@@ -87,6 +87,11 @@ export type Message = {
   activity: Action[];
   /** attachments lists the files the user sent with a message. */
   attachments: Attachment[];
+  /** Validated at the rendering boundary; future or malformed widgets stay text only. */
+  widget?: unknown;
+  confirmation_response?: { widget_id: string; value: "yes" | "no"; source: "button" | "text" | "voice" };
+  /** Local-only protocol conflict: refresh, but never enable ambiguous controls. */
+  widgetConflict?: boolean;
 };
 
 /** Preview is a pending reply's text so far, numbered by its latest preview event. */
@@ -182,6 +187,7 @@ export class ApiError extends Error {
   constructor(
     public code: string,
     message: string,
+    public status = 0,
   ) {
     super(message);
   }
@@ -197,7 +203,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   if (response.status === 401) location.assign("/login");
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new ApiError(data.error ?? "http", data.message ?? `Request failed (${response.status})`);
+    throw new ApiError(data.error ?? "http", data.message ?? `Request failed (${response.status})`, response.status);
   }
   return data as T;
 }
@@ -226,13 +232,19 @@ export const api = {
   archive: (id: string) => request<object>("POST", `/api/chats/${id}/archive`),
   /** send posts a message, naming files already uploaded; a spoken one asks for a reply meant
    *  to be heard. */
-  send: (id: string, requestId: string, text: string, spoken = false, attachments: string[] = []) =>
+  send: (id: string, requestId: string, text: string, spoken = false, attachments: string[] = [], confirmationId?: string | null) =>
     request<{ messages: Message[] }>("POST", `/api/chats/${id}/messages`, {
       request_id: requestId,
       text,
       spoken,
       attachments,
+      ...(confirmationId !== undefined ? { confirmation_id: confirmationId } : {}),
     }).then((d) => d.messages),
+  respond: (chatId: string, widgetId: string, requestId: string, value: "yes" | "no") =>
+    request<{ messages: Message[]; response_request_id: string }>("POST", `/api/chats/${encodeURIComponent(chatId)}/widgets/${encodeURIComponent(widgetId)}/responses`, {
+      request_id: requestId,
+      value,
+    }),
   /** upload saves a file in the chat's folder and returns the path it was given, which may be
    *  numbered to keep an existing file. */
   upload: async (id: string, file: File): Promise<Attachment> => {

@@ -88,6 +88,7 @@ pub fn router(
         .route("/api/coding-status", get(coding_status))
         .route("/api/chats/{id}/coding-replies/{notice}", get(coding_reply))
         .route("/api/chats/{id}/messages", post(send))
+        .route("/api/chats/{id}/widgets/{widget}/responses", post(respond))
         .route("/api/chats/{id}/cancel", post(cancel))
         .route("/api/chats/{id}/model", post(switch_model))
         .route("/api/chats/{id}/archive", post(archive))
@@ -207,6 +208,9 @@ struct SendBody {
     /// attachments names files already uploaded to the chat's folder.
     #[serde(default)]
     attachments: Vec<String>,
+    /// Absent is the legacy text path; explicit null binds to no question.
+    #[serde(default)]
+    confirmation_id: crate::confirmation::Target,
 }
 
 impl IntoResponse for Failure {
@@ -318,15 +322,26 @@ async fn chat(State(chats): State<Arc<Chats>>, Path(id): Path<String>) -> impl I
 async fn send(
     State(chats): State<Arc<Chats>>,
     Path(id): Path<String>,
-    Json(body): Json<SendBody>,
+    body: Result<Json<SendBody>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(_) => {
+            return Err(Failure::new(
+                400,
+                "invalid_argument",
+                "Invalid conversation message body.",
+            ))
+        }
+    };
     blocking(move || {
-        let messages = chats.send(
+        let messages = chats.send_bound(
             &id,
             &body.request_id,
             &body.text,
             body.spoken,
             &body.attachments,
+            body.confirmation_id,
         )?;
         Ok(json!({"messages": messages}))
     })
@@ -535,6 +550,35 @@ struct SessionMessage {
     text: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfirmationAnswer {
+    request_id: String,
+    value: crate::confirmation::Value,
+}
+
+async fn respond(
+    State(chats): State<Arc<Chats>>,
+    Path((id, widget)): Path<(String, String)>,
+    body: Result<Json<ConfirmationAnswer>, axum::extract::rejection::JsonRejection>,
+) -> impl IntoResponse {
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(_) => {
+            return Err(Failure::new(
+                400,
+                "invalid_argument",
+                "Expected a request_id and a yes/no value only.",
+            ))
+        }
+    };
+    blocking(move || {
+        let messages = chats.respond(&id, &widget, &body.request_id, body.value)?;
+        Ok(json!({"messages": messages, "response_request_id": body.request_id}))
+    })
+    .await
+}
+
 async fn session_send(
     State(attach): State<Arc<Attach>>,
     Path(id): Path<String>,
@@ -578,6 +622,8 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
     use tower::ServiceExt;
+
+    include!("confirmation_http_tests.rs");
 
     const CHILD: &str = "COVALENT_TEST_CHILD";
 
@@ -1733,6 +1779,8 @@ mod tests {
                 activity: vec![],
                 attachments: vec![],
                 has_coding_reply: false,
+                widget: None,
+                confirmation_response: None,
             };
             store.insert_message(&message).unwrap();
         }
@@ -2424,6 +2472,8 @@ mod tests {
             activity: vec![],
             attachments: vec![],
             has_coding_reply: false,
+            widget: None,
+            confirmation_response: None,
         };
         store.insert_message(&reply).unwrap();
         reply.status = "complete".into();

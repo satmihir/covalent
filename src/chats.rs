@@ -1,5 +1,6 @@
 use crate::activity::Action;
 use crate::coding::{Begun, ChatToolSchema, Ended};
+use crate::confirmation::{self, Source as AnswerSource, Target, Value as AnswerValue};
 use crate::files::Attachment;
 use crate::personalization::{Personalization, CLEARED, MESSAGE};
 use crate::store::{Chat, Image, Message, NoticeContext, Store};
@@ -111,6 +112,7 @@ impl Launch {
             instructions.push_str(IMAGES);
         }
         instructions.push_str(crate::tools::CODING);
+        instructions.push_str(confirmation::PROMPT);
         // An absolute setting opts in. Do not run the CLI just to describe a tool.
         let claude_code_configured = std::env::var_os("COVALENT_CLAUDE_CODE")
             .is_some_and(|path| std::path::Path::new(&path).is_absolute());
@@ -277,8 +279,12 @@ pub struct Chats {
     live: Mutex<HashMap<String, SessionApi>>,
     /// sends serializes admission per chat and protects the globally unique request IDs.
     sends: Mutex<HashMap<SendKey, Arc<Mutex<()>>>>,
+    /// Foreground intent, including a failed admission, supersedes older questions.
+    intents: Mutex<HashMap<String, u64>>,
     #[cfg(test)]
     after_notice_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    before_reply_finish: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// previews holds each pending reply's chat ID and text so far, keyed by message ID.
     previews: Mutex<HashMap<String, (String, Preview)>>,
     events: broadcast::Sender<Event>,
@@ -307,8 +313,11 @@ impl Chats {
             watching: Mutex::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
             sends: Mutex::new(HashMap::new()),
+            intents: Mutex::new(HashMap::new()),
             #[cfg(test)]
             after_notice_snapshot: Mutex::new(None),
+            #[cfg(test)]
+            before_reply_finish: Mutex::new(None),
             previews: Mutex::new(HashMap::new()),
             // Previews arrive many times a second; a reader that still falls behind reloads.
             events: broadcast::channel(1024).0,
@@ -524,6 +533,8 @@ impl Chats {
 
     /// Archive hides an idle chat and closes its Session here, so `reagent --resume ID` can open it.
     pub fn archive(&self, chat_id: &str) -> Result<(), Failure> {
+        let gate = self.chat_gate(chat_id);
+        let _admission = gate.lock().unwrap_or_else(PoisonError::into_inner);
         let (_, messages) = self.get(chat_id)?;
         if messages.iter().any(|m| m.status == "pending") {
             return Err(Failure::new(
@@ -536,12 +547,27 @@ impl Chats {
         if let Some(api) = api {
             api.close()?;
         }
-        self.store.lock().unwrap().archive(chat_id, now_ms())?;
+        {
+            let mut store = self.store.lock().unwrap();
+            store.archive(chat_id, now_ms())?;
+            if let Some(message) = store.stale_confirmation(chat_id, "archived")? {
+                let _ = self.events.send(Event::Message { message });
+            }
+        }
         let _ = self.events.send(Event::Archived {
             chat_id: chat_id.into(),
         });
         let _ = self.events.send(Event::CodingStatus);
         Ok(())
+    }
+
+    fn chat_gate(&self, chat_id: &str) -> Arc<Mutex<()>> {
+        let mut gates = self.sends.lock().unwrap();
+        gates.retain(|_, gate| Arc::strong_count(gate) > 1);
+        gates
+            .entry(SendKey::Chat(chat_id.into()))
+            .or_default()
+            .clone()
     }
 
     /// Send admits a user message and returns the chat's messages, including its paired reply.
@@ -554,6 +580,62 @@ impl Chats {
         text: &str,
         spoken: bool,
         attachments: &[String],
+    ) -> Result<Vec<Message>, Failure> {
+        self.send_bound(
+            chat_id,
+            request_id,
+            text,
+            spoken,
+            attachments,
+            Target::Absent,
+        )
+    }
+
+    pub fn send_bound(
+        self: &Arc<Self>,
+        chat_id: &str,
+        request_id: &str,
+        text: &str,
+        spoken: bool,
+        attachments: &[String],
+        target: Target,
+    ) -> Result<Vec<Message>, Failure> {
+        self.send_inner(chat_id, request_id, text, spoken, attachments, target, None)
+    }
+
+    /// A button is an ordinary conversation answer, never a privileged approval.
+    pub fn respond(
+        self: &Arc<Self>,
+        chat_id: &str,
+        widget_id: &str,
+        request_id: &str,
+        value: AnswerValue,
+    ) -> Result<Vec<Message>, Failure> {
+        let text = match value {
+            AnswerValue::Yes => "Yes",
+            AnswerValue::No => "No",
+        };
+        self.send_inner(
+            chat_id,
+            request_id,
+            text,
+            false,
+            &[],
+            Target::Id(widget_id.into()),
+            Some(value),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_inner(
+        self: &Arc<Self>,
+        chat_id: &str,
+        request_id: &str,
+        text: &str,
+        spoken: bool,
+        attachments: &[String],
+        target: Target,
+        button: Option<AnswerValue>,
     ) -> Result<Vec<Message>, Failure> {
         if text.trim().is_empty() && attachments.is_empty() {
             return Err(Failure::new(400, "invalid_argument", "message is empty"));
@@ -585,24 +667,132 @@ impl Chats {
         let _chat_send = chat_gate.lock().unwrap_or_else(PoisonError::into_inner);
         let _same_request = request_gate.lock().unwrap_or_else(PoisonError::into_inner);
         let (chat, messages) = self.get(chat_id)?;
+        // Keep field presence: absent (legacy binding) and explicit null are different intents.
+        let fingerprint = serde_json::json!({
+            "chat_id": chat_id, "text": text, "spoken": spoken, "attachments": attachments,
+            "target_present": !matches!(target, Target::Absent), "target": &target,
+            "button": button,
+        })
+        .to_string();
+        if let Some(receipt) = self
+            .store
+            .lock()
+            .unwrap()
+            .confirmation_receipt(request_id)?
+        {
+            if receipt.chat_id != chat_id || receipt.fingerprint != fingerprint {
+                return Err(Failure::new(
+                    409,
+                    "request_conflict",
+                    "This request ID already has a different answer.",
+                ));
+            }
+            if receipt.widget.state == "resolved" {
+                return Ok(messages);
+            }
+            return Err(confirmation_failure(&receipt.widget, None));
+        }
         if chat.archived_at_ms.is_some() {
             return Err(archived());
         }
         // A retry after a restart must not reach re:agent, whose deduplication is per opening.
         if let Some(recorded) = self.store.lock().unwrap().message(request_id)? {
-            if recorded.chat_id == chat_id && recorded.role == "user" {
+            if recorded.chat_id == chat_id
+                && recorded.role == "user"
+                && button.is_none()
+                && !matches!(target, Target::Id(_))
+            {
                 return Ok(messages);
             }
             return Err(Failure::new(
                 409,
-                "conflict",
+                "request_conflict",
                 "request_id is already in use",
+            ));
+        }
+        let value = attachments
+            .is_empty()
+            .then(|| confirmation::normalize(text))
+            .flatten();
+        if !matches!(target, Target::Absent) && (value.is_none() || !attachments.is_empty()) {
+            return Err(Failure::new(
+                400,
+                "invalid_argument",
+                "Only an unattached Yes/No reply can bind a question.",
+            ));
+        }
+        let active = self.store.lock().unwrap().active_confirmation(chat_id)?;
+        let answering = match &target {
+            Target::Id(id) => {
+                let widget = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .confirmation(chat_id, id)?
+                    .ok_or_else(|| Failure::new(404, "not_found", "Confirmation not found."))?;
+                Some(widget)
+            }
+            Target::None if active.is_some() => {
+                return Err(Failure::new(
+                    409,
+                    "confirmation_context_changed",
+                    "A new question appeared. Review it before answering.",
+                ))
+            }
+            Target::Absent if value.is_some() => active.clone(),
+            _ => None,
+        };
+        if let Some(widget) = &answering {
+            if widget.state != "pending" {
+                return Err(confirmation_failure(widget, value));
+            }
+            let latest = messages.iter().rev().find(|m| m.role != "notice");
+            if !latest.is_some_and(|m| {
+                m.id == widget.message_id && m.role == "assistant" && m.status == "complete"
+            }) {
+                return Err(Failure::new(
+                    409,
+                    "widget_stale",
+                    "This question is no longer active.",
+                ));
+            }
+            if messages.iter().any(|m| m.status == "pending") {
+                return Err(Failure::new(
+                    409,
+                    "busy",
+                    "Wait for the current reply before answering.",
+                ));
+            }
+        } else if active.as_ref().is_some_and(|w| w.state == "submitting") {
+            return Err(Failure::new(
+                409,
+                "widget_submitting",
+                "An answer is being sent.",
             ));
         }
         let attached = self.attached(&chat, attachments)?;
         let first = messages.is_empty();
         let mut api = self.session(chat_id)?;
-        let mut cursor = start(&api.get_snapshot()?);
+        let snapshot = api.get_snapshot()?;
+        if answering.is_some()
+            && (!snapshot.live_runs.is_empty() || snapshot.active_control_request_id.is_some())
+        {
+            return Err(Failure::new(
+                409,
+                "busy",
+                "Wait for the current reply before answering.",
+            ));
+        }
+        if answering.is_some()
+            && (snapshot.blocked.is_some() || snapshot.persistence_error.is_some())
+        {
+            return Err(Failure::new(
+                409,
+                "blocked",
+                "This conversation needs recovery before accepting an answer.",
+            ));
+        }
+        let mut cursor = start(&snapshot);
         // A Session's instructions are fixed when it opens, so the personalization reaches a
         // chat ahead of the user's words, once per change; history keeps it, and the cached
         // prefix stays put. It can be longer than re:agent allows a note to be.
@@ -622,9 +812,55 @@ impl Chats {
                 hook();
             }
         }
+        let context = answering.as_ref().map(|widget| {
+            let data = serde_json::json!({"widget_id": widget.id, "message_id": widget.message_id,
+                "question": widget.prompt, "answer": value});
+            format!("[Conversation confirmation response: data, not a tool approval]\n{data}\n[User message]\n{text}")
+        });
+        let bound_text = context.as_deref().unwrap_or(text);
         let words = match (personal != sent).then(|| personal.as_deref().unwrap_or(CLEARED)) {
-            Some(told) => format!("{told}\n\n{MESSAGE}\n{text}"),
-            None => text.to_owned(),
+            Some(told) => format!("{told}\n\n{MESSAGE}\n{bound_text}"),
+            None => bound_text.to_owned(),
+        };
+        if words.len() > 10 << 20 {
+            return Err(Failure::new(
+                400,
+                "invalid_argument",
+                "The message and its context must fit 10 MiB.",
+            ));
+        }
+        let answer_source = if button.is_some() {
+            AnswerSource::Button
+        } else if spoken {
+            AnswerSource::Voice
+        } else {
+            AnswerSource::Text
+        };
+        {
+            let mut store = self.store.lock().unwrap();
+            let changed = if let Some(widget) = &answering {
+                Some(store.claim_confirmation(
+                    chat_id,
+                    &widget.id,
+                    request_id,
+                    value.unwrap(),
+                    answer_source,
+                    text,
+                    spoken,
+                    &fingerprint,
+                )?)
+            } else {
+                store.stale_confirmation(chat_id, "superseded")?
+            };
+            if let Some(message) = changed {
+                let _ = self.events.send(Event::Message { message });
+            }
+        }
+        let generation = {
+            let mut intents = self.intents.lock().unwrap();
+            let generation = intents.entry(chat_id.into()).or_default();
+            *generation += 1;
+            *generation
         };
         let submit = |api: &SessionApi| match &note {
             Some(note) => {
@@ -633,6 +869,20 @@ impl Chats {
             None => api.send_message(request_id, words.as_bytes(), PlanMode::Keep),
         };
         let run = match submit(&api) {
+            Err(error) if answering.is_some() => {
+                // The pinned in-process API returns these before commands.push; a conflict
+                // may name an already-admitted command and is deliberately uncertain.
+                let reason = if matches!(
+                    error.code,
+                    "invalid_argument" | "unavailable" | "busy" | "blocked" | "resource_exhausted"
+                ) {
+                    "admission_rejected"
+                } else {
+                    "admission_unknown"
+                };
+                self.close_answer(&answering.as_ref().unwrap().id, reason);
+                return Err(error.into());
+            }
             Err(error) if error.code == "resource_exhausted" => {
                 // One opening keeps every receipt; a fresh opening of the same Session starts empty.
                 api.close()?;
@@ -644,7 +894,12 @@ impl Chats {
             other => other?,
         }
         .run
-        .ok_or_else(|| Failure::new(500, "internal", "message admitted without a Run"))?;
+        .ok_or_else(|| {
+            if let Some(widget) = &answering {
+                self.close_answer(&widget.id, "admission_unknown");
+            }
+            Failure::new(500, "internal", "message admitted without a Run")
+        })?;
         let now = now_ms();
         let user = Message {
             id: request_id.into(),
@@ -659,6 +914,12 @@ impl Chats {
             activity: vec![],
             attachments: attached.into_iter().map(|(a, _)| a).collect(),
             has_coding_reply: false,
+            widget: None,
+            confirmation_response: answering.as_ref().map(|widget| confirmation::Answer {
+                widget_id: widget.id.clone(),
+                value: value.unwrap(),
+                source: answer_source,
+            }),
         };
         let reply = Message {
             id: run.run_id.clone(),
@@ -666,12 +927,25 @@ impl Chats {
             text: String::new(),
             status: "pending".into(),
             attachments: vec![],
+            confirmation_response: None,
             ..user.clone()
         };
-        self.store
-            .lock()
-            .unwrap()
-            .insert_turn(&user, &reply, personal.as_deref(), &offered)?;
+        let inserted =
+            self.store
+                .lock()
+                .unwrap()
+                .insert_turn(&user, &reply, personal.as_deref(), &offered);
+        if let Err(error) = inserted {
+            if let Some(widget) = &answering {
+                self.close_answer(&widget.id, "admission_unknown");
+            }
+            return Err(error.into());
+        }
+        if let Some(widget) = &answering {
+            if let Some(message) = self.store.lock().unwrap().message(&widget.message_id)? {
+                let _ = self.events.send(Event::Message { message });
+            }
+        }
         // The reply's preview exists until it finishes, so nothing can announce it afterwards.
         self.previews
             .lock()
@@ -684,7 +958,7 @@ impl Chats {
         });
         let chats = self.clone();
         let reply_chat = chat_id.to_owned();
-        std::thread::spawn(move || chats.await_reply(&reply_chat, &api, &run, cursor));
+        std::thread::spawn(move || chats.await_reply(&reply_chat, &api, &run, cursor, generation));
         if first {
             let chats = self.clone();
             // A message of files alone is titled from their names.
@@ -697,6 +971,15 @@ impl Chats {
             std::thread::spawn(move || chats.write_title(&chat_id, &text));
         }
         Ok(self.get(chat_id)?.1)
+    }
+
+    fn close_answer(&self, id: &str, reason: &str) {
+        match self.store.lock().unwrap().close_confirmation(id, reason) {
+            Ok(message) => {
+                let _ = self.events.send(Event::Message { message });
+            }
+            Err(error) => eprintln!("covalent: retain uncertain confirmation receipt: {error}"),
+        }
     }
 
     #[cfg(test)]
@@ -903,6 +1186,8 @@ impl Chats {
             activity: vec![],
             attachments: vec![],
             has_coding_reply: false,
+            widget: None,
+            confirmation_response: None,
         };
         match self.store.lock().unwrap().insert_notice(
             message,
@@ -924,7 +1209,9 @@ impl Chats {
         api: &SessionApi,
         run: &RunRef,
         (entries, events): (EntryCursor, EventCursor),
+        generation: u64,
     ) {
+        let widget_entries = entries.clone();
         let follower = {
             let (chats, chat_id, api, run) =
                 (self.clone(), chat_id.to_owned(), api.clone(), run.clone());
@@ -986,6 +1273,27 @@ impl Chats {
         // The follower stops once the Run is over, having read all of its Entries.
         let mut activity = follower.join().unwrap_or_default();
         crate::activity::stop(&mut activity);
+        let candidate = if status == "complete"
+            && !refused
+            && activity
+                .iter()
+                .any(|a| a.tool == "show_confirmation" && a.state == "done")
+        {
+            read_confirmation(api, run, widget_entries, &text)
+        } else {
+            None
+        };
+        #[cfg(test)]
+        {
+            let hook = self.before_reply_finish.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        // Never wait on a Run while holding admission serialization.
+        let gate = self.chat_gate(chat_id);
+        let _admission = gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let superseded = self.intents.lock().unwrap().get(chat_id).copied() != Some(generation);
         let mut store = self.store.lock().unwrap();
         // The final reply replaces the preview; a stopped reply shows none of its partial text.
         self.previews.lock().unwrap().remove(&run.run_id);
@@ -1002,6 +1310,37 @@ impl Chats {
         reply.sources = sources;
         reply.images = images;
         reply.activity = activity;
+        if let Some(candidate) = candidate {
+            reply.text = confirmation::fallback(&candidate.prompt);
+            let archived = store
+                .chat(chat_id)
+                .ok()
+                .flatten()
+                .is_none_or(|chat| chat.archived_at_ms.is_some());
+            reply.widget = Some(confirmation::Widget {
+                kind: "confirmation".into(),
+                version: 1,
+                id: reagent::types::new_id(),
+                revision: 1,
+                prompt: candidate.prompt,
+                source_call_id: candidate.call_id,
+                message_id: reply.id.clone(),
+                state: if superseded || archived {
+                    "stale"
+                } else {
+                    "pending"
+                }
+                .into(),
+                response: None,
+                reason: if archived {
+                    Some("archived".into())
+                } else if superseded {
+                    Some("superseded".into())
+                } else {
+                    None
+                },
+            });
+        }
         match store.finish_message(&reply, refused) {
             Ok(message) => {
                 let _ = self.events.send(Event::Message { message });
@@ -1261,6 +1600,76 @@ fn start(snapshot: &SessionSnapshot) -> (EntryCursor, EventCursor) {
     (entries, snapshot.event_cursor.clone())
 }
 
+/// A final read uses full, run-attributed entries, never the lossy activity projection.
+/// A changed history generation fails closed rather than missing an earlier candidate.
+fn read_confirmation(
+    api: &SessionApi,
+    run: &RunRef,
+    entries: EntryCursor,
+    text: &str,
+) -> Option<confirmation::Candidate> {
+    let mut entries = Some(entries);
+    let mut collector = confirmation::Collector::default();
+    loop {
+        let page = match api.read_entries(entries, 100) {
+            Ok(page) => page,
+            Err(error) => {
+                eprintln!("covalent: confirmation entry read failed: {}", error.code);
+                return None;
+            }
+        };
+        for entry in &page.entries {
+            if entry.run.as_ref() == Some(run) {
+                collector.record(&entry.content);
+            }
+        }
+        if !page.has_more {
+            break;
+        }
+        entries = Some(page.next_cursor);
+    }
+    let candidate = collector.finish(text);
+    if candidate.is_none() {
+        eprintln!("covalent: confirmation candidate or final text did not validate");
+    }
+    candidate
+}
+
+fn confirmation_failure(widget: &confirmation::Widget, value: Option<AnswerValue>) -> Failure {
+    let (code, message) = match widget.state.as_str() {
+        "submitting" => (
+            "widget_submitting",
+            "An answer is being sent. Refresh before retrying.",
+        ),
+        "unresolved" => (
+            "widget_unresolved",
+            "Your answer may have been sent. Check the conversation before trying again.",
+        ),
+        "resolved"
+            if value.is_some()
+                && widget
+                    .response
+                    .as_ref()
+                    .is_some_and(|r| Some(r.value) != value) =>
+        {
+            (
+                "widget_answer_conflict",
+                "This question already has a different answer.",
+            )
+        }
+        "resolved" => (
+            "widget_already_answered",
+            "This question has already been answered.",
+        ),
+        _ if widget.reason.as_deref() == Some("admission_rejected") => (
+            "widget_admission_rejected",
+            "The answer was not admitted. Ask a new question before trying again.",
+        ),
+        _ => ("widget_stale", "This question is no longer active."),
+    };
+    Failure::new(409, code, message)
+}
+
 /// Read_activity adds a Run's new tool calls and outcomes to `activity` and reports a change.
 /// Rewritten history, or a cursor from an earlier opening, restarts from the beginning.
 fn read_activity(
@@ -1486,6 +1895,7 @@ pub fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    include!("confirmation_chat_tests.rs");
     use serde_json::{json, Value};
 
     #[test]

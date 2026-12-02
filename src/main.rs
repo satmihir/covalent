@@ -3,6 +3,7 @@ mod activity;
 mod attach;
 mod chats;
 mod coding;
+mod confirmation;
 mod files;
 mod http;
 mod native_cli;

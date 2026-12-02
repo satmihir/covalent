@@ -193,6 +193,25 @@ New chats can search the web through the provider's hosted search (re:agent's
 a finished reply lists the pages it cites under the text. Title requests never
 search. Chats created before search was added keep their saved setting.
 
+## Conversation confirmations
+
+New chats can ask a Yes/No question with inline buttons. You can also type or
+say exactly “Yes” or “No” (with optional final punctuation). Older chats keep
+ordinary text questions. During voice mode, say your answer or leave voice mode
+to use the buttons.
+
+Answers are saved with the question and survive reload. A newer message makes
+an unanswered question inactive; old buttons cannot answer a different question.
+If Covalent cannot tell whether an answer was sent, it shows an uncertainty
+warning instead of automatically retrying. Check the conversation before giving
+another instruction. Buttons do not clear an unrelated draft or its attachments.
+
+These are **conversation answers, not tool permissions**. They cannot resolve
+workspace approvals or CLI trust prompts, which retain their separate approval
+process. The coding-task read-back remains an instruction to the model, not an
+execution barrier. See the [confirmation design](docs/covalent-confirmation-widget-design.md)
+for the data contract and recovery rules.
+
 ## Voice
 
 With `OPENAI_API_KEY` set where Covalent starts, the composer gets a microphone

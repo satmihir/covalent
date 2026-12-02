@@ -1,9 +1,43 @@
 # Covalent — structured conversation output: Yes/No confirmation
 
 Written 2026-12-01 against the `confirmation-widget` worktree, with re:agent
-pinned to `f74aa774` (`Cargo.toml:8`). **Status: proposed; design only.** As with
+pinned to `f74aa774` (`Cargo.toml:8`). **Status: implemented, 2026-12-01.** As with
 [the image generation plan](covalent-image-generation-plan.md), the code is the
-source of truth for current behavior. All new contracts below are proposals.
+source of truth for current behavior. The source-line inventory below records
+the design baseline, before implementation moved those lines.
+
+Mihir approved both rollout decisions: emission in new chats only, and taps
+disabled during active voice mode. Implementation lives in `src/confirmation.rs`,
+the conversation/store/HTTP pipeline, and the web confirmation component and
+state helpers. It adds no dependency update and no privileged approval path.
+
+Implementation refinements from the dependency spike:
+
+- re:agent caps each observed `ContentBytes` field at 4,096 bytes. The host tool
+  therefore returns only `type`, `version`, and `fallback_text`; the matched
+  validated arguments already contain the prompt. This avoids duplicating it.
+  Prompt length remains at most 2,048 UTF-8 bytes; encoded arguments and outcome
+  must also fit 4,096 bytes, so heavily escaped inputs may require shortening.
+- The final collector rereads authoritative entries starting at the pre-Run
+  cursor after the activity follower joins. Cursor expiration fails closed to
+  plain text, rather than risking an incomplete count after compaction.
+- Web normalization uses Unicode White_Space, matching Rust rather than
+  JavaScript `trim()`, so unusual whitespace cannot bypass captured draft binding.
+
+Automated coverage includes scripted HTTP/SSE flows, a real pending workspace
+approval that survives a conversation Yes, store recovery, admission/persistence
+failure injection, and browser interaction. No paid provider calls, Safari,
+physical iPhone, VoiceOver, or locked-phone voice verification was performed.
+
+Final checks: `cargo fmt --check` and `cargo check` passed;
+`cargo test -- --test-threads=1` passed all 119 Rust tests;
+`npm test` passed 52 Node tests;
+`npm run test:browser` built successfully and passed 123 Chromium checks with
+one preexisting mobile-only skip. Desktop and phone-emulation screenshots were
+also inspected. An earlier parallel Rust run failed the existing
+`native_cli::tests::auth_and_capability_fail_before_launch_and_hide_private_output`
+assertion; it passed in isolation and in the full serial run. No native CLI
+implementation changes were made to address that intermittent failure.
 
 ## Recommendation
 
@@ -51,7 +85,9 @@ The design relies on Session API usage visible in this repository, not a newly
 verified re:agent API extension. Before coding, verify full entry payload limits
 and host-tool round trips against the pinned dependency with a scripted test.
 Do not assume that the lossy/truncated activity projection contains enough data.
-No provider calls, live sessions, or device tests were run for this design.
+The initial design ran no provider calls, live sessions, or device tests.
+Implementation tests use offline scripted Sessions, including a live approval
+bridge fixture, not paid providers or physical devices.
 
 Old Sessions preserve their saved instructions and host-tool declarations on
 resume (`src/chats.rs:811–819`); the pinned API does not expose `host_tools`
@@ -95,7 +131,6 @@ Successful `HostToolOutcome.data`:
 {
   "type": "confirmation",
   "version": 1,
-  "prompt": "Would you like a shorter version of that explanation?",
   "fallback_text": "Would you like a shorter version of that explanation?\n\nReply Yes or No."
 }
 ```
@@ -117,7 +152,9 @@ This instruction is conversational behavior, not an execution sandbox.
 1. Deserialize exact arguments with unknown fields rejected. Require a nonblank
    UTF-8 `prompt`, trim outer whitespace, allow paragraph breaks, reject NUL and
    control characters other than newline/tab. Cap it at **2,048 UTF-8 bytes**;
-   do not truncate a proposal into a different one. Labels are fixed Yes/No.
+   do not truncate a proposal into a different one. Also reject encoded arguments
+   or outcome JSON over 4,096 bytes (the pinned observation field limit).
+   Labels are fixed Yes/No.
    Reject URLs-as-actions, action descriptors, approval refs, arbitrary options,
    styling, callback names, and any other fields. Prompt text is inert data;
    merely mentioning a path or URL does not grant authority or create a link.
@@ -632,7 +669,8 @@ only explicit Allow/Deny with a1's exact approval reference can resolve a1
 
 ## 9. Stepwise implementation plan
 
-Each step is future implementation work, not changes made by this document.
+The following sequence guided implementation; keep it as the dependency and
+acceptance checklist for subsequent changes.
 
 1. **Contract spike and fixtures.** Verify the pinned host-tool schema, complete
    `EntryContent` bytes, call/outcome matching, and final-text rule with scripted
@@ -780,8 +818,9 @@ npm run test:browser
 Use the documented browser setup (`web/tests/README.md:3–15`). Do not run model
 or paid voice calls without a deliberate test plan. Acceptance requires all
 applicable automated checks plus explicit reporting of untested device paths.
-For this design-only change, validate document links/line references and diff
-hygiene; feature tests cannot pass or fail because no feature is implemented.
+The initial design-only commit validated links/line ranges, JSON examples, and
+diff hygiene. The implementation additionally runs the Rust and web checks above;
+source-line references in the baseline inventory are historical, not current.
 
 ## 11. Alternatives and tradeoffs
 
@@ -802,18 +841,18 @@ intentional limits, not promises that ordinary model instructions enforce safety
 
 ## 12. Questions for Mihir
 
-### Decisions needing input before implementation
+### Rollout decisions — approved by Mihir
 
-1. **Is new-chat-only emission acceptable for the first release?** Recommended:
-   yes; existing chats continue text confirmations. If existing conversations
+1. **New-chat-only emission is acceptable for the first release.** Approved:
+   existing chats continue text confirmations. If existing conversations
    must gain buttons immediately, scope a supported Session tool/instruction
    update separately rather than editing checkpoints.
-2. **Should the first release allow tapping during active voice mode?** Recommended:
-   no; say Yes/No or leave voice mode to tap. Seamless tap-to-voice continuation
+2. **The first release disables tapping during active voice mode.** Approved:
+   say Yes/No or leave voice mode to tap. Seamless tap-to-voice continuation
    needs explicit ownership/cancellation integration, including native voice.
 
-Neither question blocks reviewing or committing this design. They affect rollout
-scope, not the approval-isolation requirement.
+Both decisions are implemented. They affect rollout scope, not the
+approval-isolation requirement.
 
 ### Assumptions with recommended defaults (no blocking decision requested)
 

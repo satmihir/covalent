@@ -4,14 +4,15 @@ import { api, describe } from "./api";
 import { play, wav } from "./audio";
 import { CloseIcon, MicIcon, MicOffIcon } from "./icons";
 import { Listen } from "./listen";
-import { VoiceLoop, type Reply, type VoiceStatus } from "./voiceLoop";
+import { VoiceLoop, type Reply, type VoiceStatus, type VoiceContext } from "./voiceLoop";
 
 /** RATE is the sample rate of the utterances the speech detector hands over. */
 const RATE = 16000;
 
 type Props = {
   /** send posts a spoken message and says where its reply will appear, or null on failure. */
-  send: (text: string) => Promise<Reply | null>;
+  send: (text: string, context?: VoiceContext) => Promise<Reply | null>;
+  onUtteranceStart: () => VoiceContext;
   pending: (replyId: string) => boolean;
   cancel: (chatId: string) => void;
   /** searching is true while the reply being waited for searches the web. */
@@ -38,7 +39,7 @@ function label(status: VoiceStatus | "starting", muted: boolean, searching: bool
 
 /** Voice is voice mode: it listens, sends what it hears as a message, and reads the reply aloud,
  *  until closed. The thread above shows the same conversation as text. */
-export function Voice({ send, pending, cancel, searching, onError, onClose }: Props) {
+export function Voice({ send, pending, cancel, searching, onError, onClose, onUtteranceStart }: Props) {
   const [status, setStatus] = useState<VoiceStatus | "starting">("starting");
   const [muted, setMuted] = useState(false);
   const [paused, setPaused] = useState(false);
@@ -50,8 +51,9 @@ export function Voice({ send, pending, cancel, searching, onError, onClose }: Pr
   const mutedNow = useRef(false);
   mutedNow.current = muted;
   // Callbacks change on every render of the app; the loop always calls the latest ones.
-  const latest = useRef({ send, pending, cancel, onError, onClose });
-  latest.current = { send, pending, cancel, onError, onClose };
+  const utterance = useRef<VoiceContext | undefined>(undefined);
+  const latest = useRef({ send, pending, cancel, onError, onClose, onUtteranceStart });
+  latest.current = { send, pending, cancel, onError, onClose, onUtteranceStart };
 
   useEffect(() => {
     let closed = false;
@@ -62,7 +64,8 @@ export function Voice({ send, pending, cancel, searching, onError, onClose }: Pr
     listening.current = listen;
     const voice = new VoiceLoop({
       transcribe: (audio) => listen.commit().catch(() => api.transcribe(wav(audio, RATE))),
-      send: (text) => latest.current.send(text),
+      context: () => utterance.current,
+      send: (text, context) => latest.current.send(text, context),
       speak: (reply, onAudio) => play(api.speechUrl(reply.chatId, reply.replyId), onAudio, speakers),
       pending: (replyId) => latest.current.pending(replyId),
       cancel: (chatId) => latest.current.cancel(chatId),
@@ -137,7 +140,10 @@ export function Voice({ send, pending, cancel, searching, onError, onClose }: Pr
       resumeStream: microphone,
       // A pause this long ends a turn; shorter ones are a breath inside it.
       redemptionMs: 800,
-      onSpeechStart: () => listen.start(),
+      onSpeechStart: () => {
+        utterance.current = latest.current.onUtteranceStart();
+        listen.start();
+      },
       onSpeechRealStart: () => voice.speechStarted(),
       onVADMisfire: () => listen.discard(),
       onSpeechEnd: (audio) => void voice.heard(audio),
