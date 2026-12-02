@@ -18,19 +18,32 @@ const action = (call_id: string, target: string, session?: string): Action => ({
   call_id, tool: "session_start", target, state: "done", operation: null, error: null, ...(session ? { session } : {}),
 });
 
-// One re:agent session row that carries its ID, one Claude Code row and one row stored before
-// rows carried IDs: only the first links to a live view.
-const messages: Message[] = [{
-  id: "0000000000000001",
+const OTHER = "00000000000000aa";
+
+const reply = (id: string, text: string, activity: Action[]): Message => ({
+  id,
   chat_id: chat.id,
   role: "assistant",
-  text: "Started.",
+  text,
   status: "complete",
   reason: null,
   created_at_ms: chat.created_at_ms,
   sources: [], images: [], attachments: [],
-  activity: [action("a", "fix-it", SESSION), action("b", "claude-task"), action("c", "older-task")],
-}];
+  activity,
+});
+
+// The first reply has one re:agent session row that carries its ID, one Claude Code row and
+// one row stored before rows carried IDs: only the first links to a live view. The second has
+// only the other two kinds; the third reached two re:agent sessions.
+const messages: Message[] = [
+  reply("0000000000000001", "Started.", [action("a", "fix-it", SESSION), action("b", "claude-task"), action("c", "older-task")]),
+  reply("0000000000000002", "Nothing to watch.", [action("d", "claude-only"), action("e", "older-only")]),
+  reply("0000000000000003", "Sent to both.", [action("f", "fix-it", SESSION), action("g", "other-fix", OTHER)]),
+];
+
+/** Activity is the folded activity line of the reply that says `text`. */
+const activity = (page: Page, text: string) =>
+  page.locator(".row").filter({ hasText: text }).locator(".activity");
 
 const approval = {
   approval_id: "approval-1",
@@ -130,16 +143,28 @@ async function mock(page: Page, fixture: Fixture = { events: [] }) {
 
 const sse = (body: string) => (route: Route) => route.fulfill({ contentType: "text/event-stream", body });
 
-test("only a re:agent session's row links to its live view, in a new tab", async ({ page }) => {
+test("a finished reply shows a live view link for each re:agent session without expanding", async ({ page }, testInfo) => {
   const done = await mock(page);
   await page.goto(`/c/${chat.id}`);
-  await page.getByRole("button", { name: "3 actions" }).click();
-  const links = page.getByRole("link", { name: "Open live session view" });
-  await expect(links).toHaveCount(1);
-  await expect(links).toHaveAttribute("href", `/s/${SESSION}`);
-  await expect(links).toHaveAttribute("target", "_blank");
-  await expect(page.locator(".action").filter({ hasText: "claude-task" }).getByRole("link")).toHaveCount(0);
-  await expect(page.locator(".action").filter({ hasText: "older-task" }).getByRole("link")).toHaveCount(0);
+  const first = activity(page, "Started.");
+  await expect(first.getByRole("button", { name: "3 actions" })).toHaveAttribute("aria-expanded", "false");
+  const link = first.getByRole("link", { name: "Open live session view" });
+  await expect(link).toBeVisible();
+  await expect(link).toHaveAttribute("href", `/s/${SESSION}`);
+  await expect(link).toHaveAttribute("target", "_blank");
+  await expect(activity(page, "Nothing to watch.").getByRole("link")).toHaveCount(0);
+  const both = activity(page, "Sent to both.");
+  await expect(both.getByRole("link")).toHaveCount(2);
+  await expect(both.getByRole("link", { name: "Open live session view for fix-it" })).toHaveAttribute("href", `/s/${SESSION}`);
+  await expect(both.getByRole("link", { name: "Open live session view for other-fix" })).toHaveAttribute("href", `/s/${OTHER}`);
+  await page.screenshot({ path: testInfo.outputPath("thread-folded-links.png") });
+
+  // Expanded, the link moves to the session's own row and the other rows have none.
+  await first.getByRole("button", { name: "3 actions" }).click();
+  await expect(first.getByRole("link")).toHaveCount(1);
+  await expect(first.locator(".action").filter({ hasText: "fix-it" }).getByRole("link", { name: "Open live session view" })).toBeVisible();
+  await expect(first.locator(".action").filter({ hasText: "claude-task" }).getByRole("link")).toHaveCount(0);
+  await expect(first.locator(".action").filter({ hasText: "older-task" }).getByRole("link")).toHaveCount(0);
   done();
 });
 
@@ -149,9 +174,11 @@ test("the iPhone app shows no live view link", async ({ page }) => {
   });
   const done = await mock(page);
   await page.goto(`/c/${chat.id}`);
-  await page.getByRole("button", { name: "3 actions" }).click();
+  await expect(page.getByText("Sent to both.")).toBeVisible();
+  await expect(page.locator("a.session-link")).toHaveCount(0);
+  await activity(page, "Started.").getByRole("button", { name: "3 actions" }).click();
   await expect(page.getByText("Started session fix-it")).toBeVisible();
-  await expect(page.getByRole("link", { name: "Open live session view" })).toHaveCount(0);
+  await expect(page.locator("a.session-link")).toHaveCount(0);
   done();
 });
 

@@ -1,4 +1,4 @@
-import type { SessionEvent, SessionView } from "./api";
+import type { Action, SessionEvent, SessionView } from "./api";
 
 /** sessionPath reads the coding Session a `/s/<id>` page shows: exactly 16 lowercase hex
  *  characters, as re:agent names Sessions. Anything else is not a live session view. */
@@ -97,4 +97,18 @@ export function remaining(deadlineMs: number, nowMs: number): string {
   const seconds = Math.max(0, Math.ceil((deadlineMs - nowMs) / 1000));
   if (seconds >= 60) return `${Math.ceil(seconds / 60)} min left`;
   return `${seconds} s left`;
+}
+
+/** liveSessions lists the distinct re:agent sessions a reply's tool calls reached, in order,
+ *  each with its link's accessible name, which names the session when there are several. */
+export function liveSessions(actions: Action[]): { id: string; label: string }[] {
+  const seen = new Map<string, string>();
+  for (const action of actions) {
+    if (action.session && !seen.has(action.session)) seen.set(action.session, action.target ?? action.session);
+  }
+  const several = seen.size > 1;
+  return [...seen].map(([id, name]) => ({
+    id,
+    label: several ? `Open live session view for ${name}` : "Open live session view",
+  }));
 }

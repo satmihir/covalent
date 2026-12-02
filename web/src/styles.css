@@ -1853,8 +1853,15 @@ button {
 
 /* Live session view */
 
-/* The link from a session_start or session_send row to that session's live view. */
-.action > a.session-link {
+/* The link from a session_start or session_send row, or from a folded reply's summary, to
+   that session's live view. */
+.activity-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+a.session-link {
   display: inline-flex;
   flex-shrink: 0;
   align-items: center;
@@ -1867,12 +1874,12 @@ button {
   text-decoration: none;
 }
 
-.action > a.session-link:hover {
+a.session-link:hover {
   background: var(--hover);
   color: var(--text);
 }
 
-.action > a.session-link:focus-visible {
+a.session-link:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }

@@ -1,7 +1,7 @@
 // @ts-nocheck — node:test is provided by Node's test runner, not the web build.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { answerError, apply, remaining, resolvedText, sessionPath } from "./sessionView.ts";
+import { answerError, apply, liveSessions, remaining, resolvedText, sessionPath } from "./sessionView.ts";
 
 const view = (seq, extra = {}) => ({
   seq, session_id: "0123456789abcdef", name: "fix-it", repo: "me/proj", model: "m", effort: "high",
@@ -75,4 +75,16 @@ test("the deadline reads in minutes, then seconds", () => {
   assert.equal(remaining(59_500, 0), "1 min left");
   assert.equal(remaining(58_200, 0), "59 s left");
   assert.equal(remaining(1_000, 5_000), "0 s left");
+});
+
+test("a reply links each session it reached once, naming them when there are several", () => {
+  const act = (target, session) => ({ call_id: target, tool: "session_send", target, state: "done", operation: null, error: null, ...(session ? { session } : {}) });
+  assert.deepEqual(liveSessions([act("fix-it", "a"), act("fix-it", "a"), act("claude", undefined)]), [
+    { id: "a", label: "Open live session view" },
+  ]);
+  assert.deepEqual(liveSessions([act("fix-it", "a"), act("other", "b"), act("fix-it", "a")]), [
+    { id: "a", label: "Open live session view for fix-it" },
+    { id: "b", label: "Open live session view for other" },
+  ]);
+  assert.deepEqual(liveSessions([act("claude", undefined), act("older", undefined)]), []);
 });

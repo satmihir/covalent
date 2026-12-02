@@ -400,12 +400,13 @@ beyond the model and effort you choose; `session_status` reports tokens used.
 
 ### Watching a re:agent session live
 
-In a thread, the row for a `session_start` or `session_send` that reached a
-re:agent session Covalent started on this computer carries a small terminal
-icon. It opens a **live view** of that same session in a new browser tab, at
-`/s/<session id>`: its transcript, what it is doing now and its reply as it is
-written, a box to send it a message, and its workspace requests to answer. It
-is not a terminal: there is no shell and no second agent, only the session
+In a thread, a reply whose `session_start` or `session_send` reached a re:agent
+session Covalent started on this computer shows a small terminal icon beside
+its folded list of actions, one per session (named for the session when there
+are several), and on that row when the list is open. It opens a **live view**
+of that same session in a new browser tab, at `/s/<session id>`: its
+transcript, what it is doing now and its reply as it is written, a box to send
+it a message, and its workspace requests to answer. It is not a terminal: there is no shell and no second agent, only the session
 itself. The icon is not shown in the iPhone app, for Claude Code sessions, for
 sessions started in a terminal, or on rows recorded before the view existed;
 the server checks every request against the same rule and answers anything

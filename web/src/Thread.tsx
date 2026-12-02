@@ -16,6 +16,7 @@ import {
   TerminalIcon,
 } from "./icons";
 import { nativeApp } from "./nativeApp";
+import { liveSessions } from "./sessionView";
 
 type Props = {
   chatId: string | null;
@@ -268,11 +269,25 @@ function opens(action: Action): boolean {
   return action.state === "done" && !!action.target && ["write_file", "edit_file", "generate_image"].includes(action.tool);
 }
 
-export function ActionRow({ action, onOpenFile }: { action: Action; onOpenFile?: (path: string) => void }) {
+/** SessionLink opens a coding session's live view in a new tab. */
+function SessionLink({ id, label }: { id: string; label: string }) {
+  return (
+    <a className="session-link" href={`/s/${id}`} target="_blank" rel="noreferrer" aria-label={label} title={label}>
+      <TerminalIcon />
+    </a>
+  );
+}
+
+type ActionRowProps = {
+  action: Action;
+  onOpenFile?: (path: string) => void;
+  /** sessionLabel names the row's live view link, which is shown only when it is given. */
+  sessionLabel?: string;
+};
+
+export function ActionRow({ action, onOpenFile, sessionLabel }: ActionRowProps) {
   const text = label(action);
   const target = action.target;
-  // The iPhone app has no tabs to open a live view in.
-  const session = nativeApp ? undefined : action.session;
   return (
     <li className={`action ${action.state}`} title={action.error ?? undefined}>
       <span className="action-mark" aria-hidden>
@@ -285,18 +300,7 @@ export function ActionRow({ action, onOpenFile }: { action: Action; onOpenFile?:
       ) : (
         <span>{text}</span>
       )}
-      {session && (
-        <a
-          className="session-link"
-          href={`/s/${session}`}
-          target="_blank"
-          rel="noreferrer"
-          aria-label="Open live session view"
-          title="Open live session view"
-        >
-          <TerminalIcon />
-        </a>
-      )}
+      {action.session && sessionLabel && <SessionLink id={action.session} label={sessionLabel} />}
     </li>
   );
 }
@@ -309,20 +313,32 @@ function Activity({ actions, live, onOpenFile }: ActivityProps) {
   const failed = actions.filter((a) => a.state === "failed").length;
   const summary =
     actions.length === 1 ? label(actions[0]) : `${actions.length} actions${failed ? `, ${failed} failed` : ""}`;
+  // The iPhone app has no tabs to open a live view in.
+  const sessions = nativeApp ? [] : liveSessions(actions);
+  const labels = new Map(sessions.map((s) => [s.id, s.label]));
   const rows = (
     <ul className="actions">
       {actions.map((action) => (
-        <ActionRow key={action.call_id} action={action} onOpenFile={onOpenFile} />
+        <ActionRow
+          key={action.call_id}
+          action={action}
+          onOpenFile={onOpenFile}
+          sessionLabel={action.session ? labels.get(action.session) : undefined}
+        />
       ))}
     </ul>
   );
   if (live) return <div className="activity">{rows}</div>;
   return (
     <div className="activity">
-      <button className={`activity-toggle ${open ? "open" : ""}`} onClick={() => setOpen(!open)} aria-expanded={open}>
-        <span>{summary}</span>
-        <ChevronIcon />
-      </button>
+      <div className="activity-head">
+        <button className={`activity-toggle ${open ? "open" : ""}`} onClick={() => setOpen(!open)} aria-expanded={open}>
+          <span>{summary}</span>
+          <ChevronIcon />
+        </button>
+        {/* Folded, the rows are hidden, so each session they reached keeps its link here. */}
+        {!open && sessions.map((s) => <SessionLink key={s.id} id={s.id} label={s.label} />)}
+      </div>
       {open && rows}
     </div>
   );
