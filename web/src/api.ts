@@ -54,6 +54,9 @@ export type Action = {
   /** operation is what a file tool reported doing, such as "create" or "update". */
   operation: string | null;
   error: string | null;
+  /** session is the re:agent coding Session a session_start or session_send reached, whose
+   *  live view this row links to. Absent for other tools, other backends and older rows. */
+  session?: string;
 };
 
 /** Attachment is a file the user sent with a message, saved in the chat's folder. */
@@ -115,6 +118,65 @@ export type ServerEvent =
   | { type: "archived"; chat_id: string }
   | { type: "coding_status" }
   | { type: "lagged" };
+
+/** SessionRow is one line of a coding Session's transcript: the user's words, the agent's,
+ *  a tool it used, or a note that earlier work was summarized. */
+export type SessionRow = {
+  key: string;
+  role: "user" | "assistant" | "tool" | "summary";
+  text: string;
+  action: Action | null;
+};
+
+/** ApprovalRef is re:agent's exact reference to one workspace request, echoed back verbatim. */
+export type ApprovalRef = {
+  approval_id: string;
+  run: { session: { session_id: string; instance_id: string }; run_id: string };
+  deadline_at_ms: number;
+};
+
+/** Consent is a workspace request waiting for an answer: the folder the agent asks to use. */
+export type Consent = {
+  approval_id: string;
+  path: string;
+  /** missing means the folder does not exist yet; allowing reserves it, not creates it. */
+  missing: boolean;
+  plan: boolean;
+  read_only: boolean;
+  deadline_at_ms: number;
+  approval: ApprovalRef;
+};
+
+export type ConsentState = "pending" | "allowed" | "denied" | "timed_out" | "cancelled" | "unavailable";
+
+export type Approvals = { available: boolean; reason: string | null };
+
+/** SessionView is everything a live session view shows, as of event `seq`. */
+export type SessionView = {
+  seq: number;
+  session_id: string;
+  name: string;
+  repo: string;
+  model: string;
+  effort: string;
+  /** live is true while a process serves the session. */
+  live: boolean;
+  state: string;
+  rows: SessionRow[];
+  run: { run_id: string; activity: string } | null;
+  preview: string;
+  approvals: Approvals;
+  consent: Consent | null;
+  resolved: { approval_id: string; state: ConsentState } | null;
+};
+
+export type SessionEvent =
+  | { type: "snapshot"; seq: number; view: SessionView }
+  | { type: "rows"; seq: number; rows: SessionRow[] }
+  | { type: "preview"; seq: number; run_id: string; restarted: boolean; text: string }
+  | { type: "status"; seq: number; state: string; run: SessionView["run"]; preview: string; consent: Consent | null; approvals: Approvals }
+  | { type: "resolved"; seq: number; resolved: SessionView["resolved"]; consent: Consent | null }
+  | { type: "approvals"; seq: number; approvals: Approvals };
 
 export class ApiError extends Error {
   constructor(
@@ -206,6 +268,17 @@ export const api = {
   fileUrl: (chatId: string, path: string) =>
     `/api/chats/${chatId}/files/${path.split("/").map(encodeURIComponent).join("/")}`,
   speechUrl: (chatId: string, messageId: string) => `/api/chats/${chatId}/messages/${messageId}/speech`,
+  sessionEventsUrl: (id: string) => `/api/coding-sessions/${id}/events`,
+  /** sessionSend gives a coding session a message; queued says it waits for the turn in progress. */
+  sessionSend: (id: string, requestId: string, text: string) =>
+    request<{ queued: boolean }>("POST", `/api/coding-sessions/${id}/messages`, { request_id: requestId, text }),
+  /** sessionDecide relays one answer to one exact workspace request; re:agent decides whether it counts. */
+  sessionDecide: (id: string, requestId: string, approval: ApprovalRef, decision: "allow" | "deny") =>
+    request<{ request_id: string }>("POST", `/api/coding-sessions/${id}/approvals/${approval.approval_id}`, {
+      request_id: requestId,
+      decision,
+      approval,
+    }),
 };
 
 /** Describe turns any thrown value into a sentence for a notice. */

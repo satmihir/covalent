@@ -16,6 +16,10 @@ pub struct Action {
     pub operation: Option<String>,
     /// error is a failed call's message.
     pub error: Option<String>,
+    /// session is the re:agent Session a successful `session_start` or `session_send` reached,
+    /// so the thread can link to its live view. Rows stored before it have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
 }
 
 /// Record adds a Run's new tool calls, and the outcomes of earlier ones, from one Entry.
@@ -45,6 +49,7 @@ pub fn record(activity: &mut Vec<Action>, content: &EntryContent) -> bool {
                     state: "working".into(),
                     operation: None,
                     error: None,
+                    session: None,
                 });
             }
             activity.len() > before
@@ -68,6 +73,10 @@ pub fn record(activity: &mut Vec<Action>, content: &EntryContent) -> bool {
             }
             if !outcome.ok {
                 action.error = Some(text(&outcome.message));
+            }
+            let reached = matches!(action.tool.as_str(), "session_start" | "session_send");
+            if outcome.ok && reached && data["backend"] == crate::coding::BACKEND {
+                action.session = data["session_id"].as_str().map(str::to_owned);
             }
             true
         }
@@ -105,4 +114,60 @@ fn target(tool: &str, arguments: &[u8]) -> Option<String> {
     let start = arguments.find(&format!("\"{key}\":"))? + key.len() + 3;
     let mut value = serde_json::Deserializer::from_str(arguments[start..].trim_start());
     String::deserialize(&mut value).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn bytes(text: &str) -> Value {
+        json!({"bytes": text.as_bytes(), "original_bytes": text.len(), "omitted_bytes": 0})
+    }
+
+    /// Outcome records one call of `tool` and its outcome, and returns the Session it links.
+    fn outcome(tool: &str, ok: bool, data: Value) -> Option<String> {
+        let call = json!({"kind": "assistant", "omitted_blocks": 0, "native_bytes_omitted": 0,
+            "blocks": [{"kind": "tool_call", "call_id": bytes("a"), "name": bytes(tool),
+                "arguments": bytes(r#"{"session":"fix-it"}"#)}]});
+        let result = json!({"kind": "tool", "call_id": bytes("a"), "name": bytes(tool),
+            "outcome": {"ok": ok, "code": bytes(""), "message": bytes(""),
+                "data": bytes(&data.to_string()), "workspace": bytes(""), "truncated": false,
+                "effect": bytes(""), "effect_unknown": false}});
+        let mut activity = vec![];
+        for entry in [call, result] {
+            assert!(record(
+                &mut activity,
+                &serde_json::from_value(entry).unwrap()
+            ));
+        }
+        activity.pop().unwrap().session
+    }
+
+    #[test]
+    fn only_a_reagent_session_a_tool_reached_is_linked() {
+        let reached = json!({"backend": "re:agent", "session_id": "0123456789abcdef"});
+        for tool in ["session_start", "session_send"] {
+            assert_eq!(
+                outcome(tool, true, reached.clone()).as_deref(),
+                Some("0123456789abcdef")
+            );
+        }
+        let native = json!({"backend": "claude-code", "session_id": "native-1"});
+        assert_eq!(outcome("session_start", true, native), None);
+        assert_eq!(outcome("session_start", false, reached.clone()), None);
+        assert_eq!(outcome("session_status", true, reached), None);
+        assert_eq!(
+            outcome("session_send", true, json!({"name": "fix-it"})),
+            None
+        );
+    }
+
+    #[test]
+    fn an_action_stored_before_sessions_were_linked_still_reads() {
+        let old = json!({"call_id": "a", "tool": "session_start", "target": "fix-it", "state": "done", "operation": null, "error": null});
+        let action: Action = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(action.session, None);
+        assert_eq!(serde_json::to_value(&action).unwrap(), old);
+    }
 }

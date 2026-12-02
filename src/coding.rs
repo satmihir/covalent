@@ -24,13 +24,24 @@ pub(crate) const REPLY: usize = 2000;
 /// READ bounds the text one page of a Session's history returns.
 pub(crate) const READ: usize = 12_000;
 
-/// NOTE goes with every message to a coding Session, which nobody is watching.
+/// NOTE goes with every message a chat sends to a coding Session, which nobody is watching.
 pub(crate) const NOTE: &str =
     "This message comes from Covalent, a chat the user may be speaking to from \
     their phone; they are not watching this terminal. Work in this worktree on its own branch \
     and commit your work there. Push and open a pull request only when the message asks for \
     one, and never merge. When you finish, or need the user to decide something, end with a \
     short plain summary that reads well aloud: what you did, what is left, and any question.";
+
+/// VIEW_NOTE goes with a message the user typed in Covalent's live view of this Session, where
+/// they are watching it.
+pub(crate) const VIEW_NOTE: &str =
+    "This message comes from the user, typed in Covalent's live view of this session, \
+    where they are watching your work. Work in this worktree on its own branch and commit your \
+    work there. Push and open a pull request only when the message asks for one, and never \
+    merge.";
+
+/// BACKEND names re:agent Sessions in tool data, as Claude Code's say `claude-code`.
+pub(crate) const BACKEND: &str = "re:agent";
 
 /// Coding starts and reaches coding Sessions: re:agent Sessions working in worktrees, each in
 /// a process of its own, run by `launcher` (this binary's `reagent` mode).
@@ -79,13 +90,13 @@ pub struct Ended {
 }
 
 /// Listed is one coding Session as the tools name it.
-struct Listed {
-    saved: SavedSession,
+pub(crate) struct Listed {
+    pub(crate) saved: SavedSession,
     /// name is the worktree's branch for Sessions Covalent started, else the folder's name.
-    name: String,
+    pub(crate) name: String,
     /// repo is `owner/name` for Sessions Covalent started, else empty.
-    repo: String,
-    state: &'static str,
+    pub(crate) repo: String,
+    pub(crate) state: &'static str,
 }
 
 impl Listed {
@@ -289,7 +300,7 @@ impl Coding {
         }
         let started = self
             .launch(&args, &format!("{}-{name}", repo.replace('/', "-")))
-            .and_then(|id| self.send_to(&id, task).map(|run| (id, run)));
+            .and_then(|id| self.send_to(&id, task, NOTE).map(|run| (id, run)));
         let (id, run) = match started {
             Ok(started) => started,
             Err(e) => {
@@ -301,7 +312,7 @@ impl Coding {
             name: name.into(),
             run,
         };
-        let data = json!({"name": name, "repo": repo, "session_id": id, "model": model, "effort": effort, "branch": name, "state": "working"});
+        let data = json!({"name": name, "backend": BACKEND, "repo": repo, "session_id": id, "model": model, "effort": effort, "branch": name, "state": "working"});
         Ok((data, begun))
     }
 
@@ -319,12 +330,52 @@ impl Coding {
         }
         let s = self.find(which)?;
         self.serve(&s)?;
-        let run = self.send_to(&s.saved.session_id, message)?;
+        let run = self.send_to(&s.saved.session_id, message, NOTE)?;
         let begun = Begun {
             name: s.name.clone(),
             run,
         };
-        Ok((json!({"name": s.name, "state": "working"}), begun))
+        let data = json!({"name": s.name, "backend": BACKEND, "session_id": s.saved.session_id, "state": "working"});
+        Ok((data, begun))
+    }
+
+    /// Send_from_view gives an attachable Session a message the user typed while watching it,
+    /// starting its process if it has none, and says whether it waits behind a working turn.
+    pub(crate) fn send_from_view(
+        &self,
+        s: &Listed,
+        request_id: &str,
+        text: &str,
+    ) -> Result<bool, reagent::session_api::ApiError> {
+        let unavailable = |message: String| reagent::session_api::ApiError {
+            code: "unavailable",
+            message,
+        };
+        self.serve(s).map_err(unavailable)?;
+        let id = &s.saved.session_id;
+        let queued = call::<SessionSnapshot>(id, &Request::GetSnapshot)?
+            .active_conversation_run
+            .is_some();
+        let request = Request::SendMessage {
+            request_id: request_id.into(),
+            text: text.into(),
+            note: Some(VIEW_NOTE.into()),
+        };
+        call::<CommandInfo>(id, &request)?;
+        Ok(queued)
+    }
+
+    /// Attachable finds the Session with exactly this ID if Covalent launched it here with
+    /// re:agent, in a worktree of its own; nothing else may be watched or answered from a view.
+    pub(crate) fn attachable(&self, id: &str) -> Option<Listed> {
+        let id_like = id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if !id_like {
+            return None;
+        }
+        let saved = saved_sessions().ok()?;
+        let saved = saved.into_iter().find(|s| s.session_id == id)?;
+        let listed = self.listed(saved)?;
+        (!listed.repo.is_empty()).then_some(listed)
     }
 
     /// Ask puts a question to a coding Session's model about its own work, without tools and
@@ -389,33 +440,35 @@ impl Coding {
     /// Sessions reads every saved Session that is not a Covalent chat.
     fn sessions(&self) -> Result<Vec<Listed>, String> {
         let saved = saved_sessions().map_err(|e| e.message)?;
+        Ok(saved.into_iter().filter_map(|s| self.listed(s)).collect())
+    }
+
+    /// Listed names a saved Session, or is None for a Covalent chat.
+    fn listed(&self, saved: SavedSession) -> Option<Listed> {
+        if saved.origin == "covalent" {
+            return None;
+        }
         // re:agent saves canonical paths, so a symlinked data folder is compared as it resolves.
         let area = self.data.join("worktrees");
         let area = std::fs::canonicalize(&area).unwrap_or(area);
-        Ok(saved
-            .into_iter()
-            .filter(|s| s.origin != "covalent")
-            .map(|saved| {
-                let folder = PathBuf::from(&saved.workspace);
-                let (name, repo) = match folder.strip_prefix(&area).ok().map(parts) {
-                    Some(Some((owner, repo, name))) => (name, format!("{owner}/{repo}")),
-                    _ => (
-                        folder
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default(),
-                        String::new(),
-                    ),
-                };
-                let state = state(&saved);
-                Listed {
-                    saved,
-                    name,
-                    repo,
-                    state,
-                }
-            })
-            .collect())
+        let folder = PathBuf::from(&saved.workspace);
+        let (name, repo) = match folder.strip_prefix(&area).ok().map(parts) {
+            Some(Some((owner, repo, name))) => (name, format!("{owner}/{repo}")),
+            _ => (
+                folder
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                String::new(),
+            ),
+        };
+        let state = state(&saved);
+        Some(Listed {
+            saved,
+            name,
+            repo,
+            state,
+        })
     }
 
     /// Exact stable IDs win. Names must be unique across both backends.
@@ -494,7 +547,7 @@ impl Coding {
 
     /// Launch starts a detached re:agent process with `args` and returns the Session ID it
     /// names once it listens. Its stderr is kept in `coding-logs/<log>.log`.
-    fn launch(&self, args: &[OsString], log: &str) -> Result<String, String> {
+    pub(crate) fn launch(&self, args: &[OsString], log: &str) -> Result<String, String> {
         let logs = self.data.join("coding-logs");
         std::fs::create_dir_all(&logs).map_err(|e| format!("make {}: {e}", logs.display()))?;
         let path = logs.join(format!("{log}.log"));
@@ -542,11 +595,11 @@ impl Coding {
         }
     }
 
-    fn send_to(&self, id: &str, text: &str) -> Result<RunRef, String> {
+    fn send_to(&self, id: &str, text: &str, note: &str) -> Result<RunRef, String> {
         let request = Request::SendMessage {
             request_id: reagent::types::new_id(),
             text: text.into(),
-            note: Some(NOTE.into()),
+            note: Some(note.into()),
         };
         call::<CommandInfo>(id, &request)
             .map_err(|e| e.message)?
@@ -851,8 +904,9 @@ pub(crate) mod tests {
 
     /// Answer plays the coding model: a request naming HOLD_ME (and no later FOLLOW_UP) is
     /// held open until the client goes away or the test releases the fixture. A request
-    /// naming ASK_ME is answered as a question, and normal coding turns get "Done."
-    /// (plus some detail for the second routing test turn).
+    /// naming ASK_ME is answered as a question, one whose latest words are
+    /// `CONSENT_FIXTURE NAME` asks for the folder NAME in the root, and normal coding turns get
+    /// "Done." (plus some detail for the second routing test turn).
     fn answer(mut stream: TcpStream, stop: &AtomicBool, release_hold: &Path) {
         stream
             .set_write_timeout(Some(Duration::from_secs(5)))
@@ -887,6 +941,15 @@ pub(crate) mod tests {
                 json!({"session":"fix-it","message":"SECOND_TEST_TURN"}),
             )),
             input if input.contains("LIST_TEST_SESSIONS") => Some(("session_list", json!({}))),
+            input if input.contains("CONSENT_FIXTURE ") => {
+                let (_, rest) = input.split_once("CONSENT_FIXTURE ").unwrap();
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                    .collect();
+                let root = release_hold.parent().unwrap();
+                Some(("request_workspace_access", json!({"path": root.join(name)})))
+            }
             _ => last
                 .and_then(|input| input["content"][0]["text"].as_str())
                 .and_then(|text| text.split_once(' '))
@@ -1045,7 +1108,7 @@ pub(crate) mod tests {
 
     /// Coding keeps its area in `root/data`, where `me/proj` is already cloned from a local
     /// origin, and runs coding Sessions as this test binary.
-    fn coding(root: &Path) -> Coding {
+    pub(crate) fn coding(root: &Path) -> Coding {
         std::fs::write(
             root.join("gitconfig"),
             "[user]\n\tname = Test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n",

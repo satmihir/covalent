@@ -199,3 +199,13 @@ export function PaperclipIcon() {
     </svg>
   );
 }
+
+/** TerminalIcon marks a link to a coding session's live view. */
+export function TerminalIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true">
+      <rect x="3" y="4" width="18" height="16" rx="2.5" {...stroke} />
+      <path d="M7.5 9.5l3 2.5-3 2.5M13 15h3.5" {...stroke} />
+    </svg>
+  );
+}

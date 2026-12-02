@@ -43,6 +43,16 @@ export default defineConfig({
     statusProject("desktop-light", "Desktop Chrome", "light"),
     statusProject("desktop-dark", "Desktop Chrome", "dark"),
     statusProject("mobile", "Pixel 7", "light"),
+    {
+      name: "session-desktop-light",
+      testMatch: "**/browser/session-view.spec.ts",
+      use: { viewport: { width: 1280, height: 800 }, colorScheme: "light" },
+    },
+    {
+      name: "session-phone-dark",
+      testMatch: "**/browser/session-view.spec.ts",
+      use: { ...devices["Pixel 7"], colorScheme: "dark" },
+    },
   ],
   webServer: [
     {

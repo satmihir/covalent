@@ -1,4 +1,5 @@
 use crate::access::{self, Token};
+use crate::attach::Attach;
 use crate::chats::{Chats, Failure, Reply};
 use crate::personalization::Personalization;
 use crate::speech::{self, Voice};
@@ -27,8 +28,15 @@ const RECORDING: usize = 10 * 1024 * 1024;
 #[derive(Clone)]
 struct App {
     chats: Arc<Chats>,
+    attach: Arc<Attach>,
     voice: Option<Voice>,
     token: Token,
+}
+
+impl FromRef<App> for Arc<Attach> {
+    fn from_ref(app: &App) -> Self {
+        app.attach.clone()
+    }
 }
 
 impl FromRef<App> for Token {
@@ -84,6 +92,12 @@ pub fn router(
         .route("/api/chats/{id}/model", post(switch_model))
         .route("/api/chats/{id}/archive", post(archive))
         .route("/api/events", get(events))
+        .route("/api/coding-sessions/{id}/events", get(session_events))
+        .route("/api/coding-sessions/{id}/messages", post(session_send))
+        .route(
+            "/api/coding-sessions/{id}/approvals/{approval}",
+            post(session_approval),
+        )
         .route("/login", get(login_page).post(login))
         .fallback_service(frontend)
         // The later layer runs first: a request from another site is refused before its
@@ -97,6 +111,7 @@ pub fn router(
             local,
         ))
         .with_state(App {
+            attach: Attach::new(chats.coding().clone()),
             chats,
             voice,
             token,
@@ -492,6 +507,64 @@ async fn events(
         Ok(Event::default().data(data))
     });
     Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+/// Session_events streams a live view of one coding Session: a snapshot first, then changes,
+/// and a fresh snapshot whenever this tab fell behind or the Session's process changed.
+async fn session_events(
+    State(attach): State<Arc<Attach>>,
+    Path(id): Path<String>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Failure> {
+    let mut tab = tokio::task::spawn_blocking(move || attach.subscribe(&id))
+        .await
+        .map_err(|e| Failure::new(500, "internal", format!("request worker failed: {e}")))??;
+    let first = std::mem::take(&mut tab.first);
+    // Keep the receiver subscribed before the snapshot was taken, so no later change is missed.
+    let fresh = tab.events.resubscribe();
+    let events = BroadcastStream::new(std::mem::replace(&mut tab.events, fresh));
+    // The tab moves into the stream, so a closed page releases its subscription.
+    let stream = tokio_stream::once(first)
+        .chain(events.map(move |item| item.unwrap_or_else(|_| tab.snapshot())))
+        .map(|event| Ok(Event::default().data(event.to_string())));
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+#[derive(Deserialize)]
+struct SessionMessage {
+    request_id: String,
+    text: String,
+}
+
+async fn session_send(
+    State(attach): State<Arc<Attach>>,
+    Path(id): Path<String>,
+    Json(body): Json<SessionMessage>,
+) -> impl IntoResponse {
+    blocking(move || attach.send(&id, &body.request_id, &body.text)).await
+}
+
+#[derive(Deserialize)]
+struct SessionApproval {
+    request_id: String,
+    decision: reagent::session_api::WorkspaceDecision,
+    approval: reagent::session_api::WorkspaceApprovalRef,
+}
+
+async fn session_approval(
+    State(attach): State<Arc<Attach>>,
+    Path((id, approval)): Path<(String, String)>,
+    Json(body): Json<SessionApproval>,
+) -> impl IntoResponse {
+    blocking(move || {
+        attach.resolve(
+            &id,
+            &approval,
+            &body.request_id,
+            body.decision,
+            &body.approval,
+        )
+    })
+    .await
 }
 
 #[cfg(test)]
