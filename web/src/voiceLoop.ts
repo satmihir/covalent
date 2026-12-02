@@ -1,18 +1,23 @@
 /** VoiceLoop holds voice mode's turn-taking rules apart from the microphone, network and
  *  speakers, which it is given, so the rules can be tested on their own. */
 
+import { trimConversationText } from "./confirmation.ts";
+
 export type VoiceStatus = "listening" | "transcribing" | "thinking" | "speaking";
 
 /** Speech is a reply being read aloud. */
 export type Speech = { stop: () => void; done: Promise<void> };
 
 export type Reply = { chatId: string; replyId: string };
+export type VoiceContext = { chatId: string | null; id: string | null };
 
 export type VoiceDeps = {
   transcribe: (audio: Float32Array) => Promise<string>;
   /** send posts a spoken message and says where its reply will appear; null means it failed
    *  and the failure was already shown. */
-  send: (text: string) => Promise<Reply | null>;
+  send: (text: string, context?: VoiceContext) => Promise<Reply | null>;
+  /** Captured at utterance start by the detector, frozen before transcription awaits. */
+  context?: () => VoiceContext | undefined;
   /** speak reads a reply aloud as it is written; onAudio runs when the first sound is due. */
   speak: (reply: Reply, onAudio: () => void) => Speech;
   /** pending reports whether a reply is still being written. */
@@ -47,10 +52,11 @@ export class VoiceLoop {
   async heard(audio: Float32Array): Promise<void> {
     this.interrupt();
     const turn = this.turn;
+    const context = this.deps.context?.();
     this.set("transcribing");
     let text: string;
     try {
-      text = (await this.deps.transcribe(audio)).trim();
+      text = trimConversationText(await this.deps.transcribe(audio));
     } catch (error) {
       return this.fail(turn, error);
     }
@@ -59,7 +65,7 @@ export class VoiceLoop {
     this.set("thinking");
     let reply: Reply | null;
     try {
-      reply = await this.deps.send(text);
+      reply = await this.deps.send(text, context);
     } catch (error) {
       return this.fail(turn, error);
     }

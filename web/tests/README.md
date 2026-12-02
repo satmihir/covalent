@@ -14,7 +14,7 @@ To use an installed Chrome instead of Playwright's download:
 PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/google-chrome npm run test:browser
 ```
 
-The command runs **both** browser suites after building the production app. It
+The command runs all browser suites after building the production app. It
 starts the sidebar suite's isolated Vite server on `127.0.0.1:5178` (all API calls
 intercepted by its fixtures) and the status suite's production-build fixture server
 on `127.0.0.1:5187`. Neither server may reuse an existing listener. See
@@ -58,3 +58,37 @@ collapsed, reopens to the unseen dot, views the full reply while collapsed, and
 reopens to the faint dot. It checks the 260px main-column expansion, preserved
 draft, and subsequent return to an animated active dot. Screenshots are saved as
 `reopened-unseen.png` and `reopened-faint.png`.
+
+## Conversation confirmation widgets
+
+`confirmation-desktop-light` and `confirmation-phone-dark` run 29 cases each against
+Vite on port 5178, using fully intercepted API requests and a controllable
+EventSource mock that invokes `onopen` and supports disconnect/reconnect. Run just
+these projects with:
+
+```sh
+npm run build
+npx playwright test --project=confirmation-desktop-light --project=confirmation-phone-dark
+```
+
+Coverage includes Yes/No clicks and actual phone-emulation taps, exact typed
+answers, explicit null binding, stale draft review (including U+0085), U+FEFF
+preservation as ordinary text, ambiguous and attached text,
+rapid duplicate dispatch, preserved drafts/files and their subsequent ordinary
+send, malformed/unknown widget fallback, inert prompt text, stale GET/SSE ordering,
+terminal-state reloads, conflicting revisions, disconnect/resync, archived/busy and
+native-voice blocking, native keyboard behavior and 44px targets, unsupported
+endpoints, uncertain button and typed answers retried only explicitly with the same
+request, and prevention of fresh-message Retry for failed confirmation continuations.
+Pending/answered screenshots are saved in each click case's output directory.
+
+These tests validate the browser's protocol and interaction behavior, not server
+admission, durable receipts, live speech recognition, or physical iOS/WebKit. The
+native-voice case simulates the host bridge without opening a microphone.
+
+Verification on 2026-12-01: `npm test` passed all 52 Node checks; `npm run build`
+passed; the complete browser suite passed 123 checks with one preexisting mobile
+skip (124 discovered). An initial full-suite launch collided with another test
+run's port 5178; running serially with an isolated output directory succeeded.
+A preceding focused run also hit a Playwright trace-file teardown collision;
+the isolated-output rerun passed. No live provider or physical-device checks ran.

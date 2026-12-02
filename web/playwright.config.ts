@@ -53,6 +53,16 @@ export default defineConfig({
       testMatch: "**/browser/session-view.spec.ts",
       use: { ...devices["Pixel 7"], colorScheme: "dark" },
     },
+    {
+      name: "confirmation-desktop-light",
+      testMatch: "**/browser/confirmation-widget.spec.ts",
+      use: { viewport: { width: 1280, height: 800 }, colorScheme: "light" },
+    },
+    {
+      name: "confirmation-phone-dark",
+      testMatch: "**/browser/confirmation-widget.spec.ts",
+      use: { ...devices["Pixel 7"], colorScheme: "dark" },
+    },
   ],
   webServer: [
     {

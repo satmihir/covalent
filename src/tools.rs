@@ -57,6 +57,8 @@ pub fn declarations(models: &str, claude_code_configured: bool) -> Vec<HostTool>
     };
     let session = json!({"type":"string","description":"The stable session_id from session_list (native-… for Claude Code), or the session's name if unambiguous."});
     vec![
+        tool("show_confirmation", true, "Ask one ordinary Yes/No conversation question. Include all context the user must agree to. This does not request or grant tool permissions. After success, finish with exactly the returned fallback_text and wait for the user's next message.",
+            json!({"prompt":{"type":"string"}}), &["prompt"]),
         tool("repo_find", true, "Find GitHub repositories by part of their name: Covalent's clones first, then the user's own repositories (private ones too), then public ones. Says which are cloned.",
             json!({"query":{"type":"string","description":"Part of the repository's name, or owner/name."}}), &["query"]),
         tool("repo_clone", false, "Clone a GitHub repository into Covalent's area, if it is not there already. session_start clones by itself, so this is only for cloning ahead.",
@@ -88,6 +90,9 @@ pub fn declarations(models: &str, claude_code_configured: bool) -> Vec<HostTool>
 /// Answer runs one coding tool call, and returns the Run it started in a coding Session, if
 /// it started one.
 pub fn answer(coding: &Coding, call: &HostToolCall) -> (HostToolOutcome, Option<Begun>) {
+    if call.name == "show_confirmation" {
+        return (crate::confirmation::answer(&call.arguments), None);
+    }
     let args = &call.arguments;
     let text = |key: &str| args[key].as_str().unwrap_or("");
     let plain = |result: Result<Value, String>| result.map(|data| (data, None));
@@ -182,6 +187,35 @@ pub fn models() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirmation_is_a_strict_read_only_host_tool_not_a_coding_action() {
+        let tool = declarations("example-model", false)
+            .into_iter()
+            .find(|t| t.name == "show_confirmation")
+            .unwrap();
+        assert!(tool.read_only);
+        assert_eq!(tool.input_schema["required"], json!(["prompt"]));
+        assert_eq!(tool.input_schema["additionalProperties"], false);
+        let dir = tempfile::tempdir().unwrap();
+        let coding = Coding::new(dir.path().to_owned());
+        for (args, ok) in [
+            (json!({"prompt":"Continue?"}), true),
+            (json!({"prompt":"Continue?", "approval_ref":"x"}), false),
+        ] {
+            let (outcome, begun) = answer(
+                &coding,
+                &HostToolCall {
+                    name: "show_confirmation".into(),
+                    arguments: args,
+                    cancelled: Default::default(),
+                },
+            );
+            assert_eq!(outcome.ok, ok);
+            assert!(begun.is_none());
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn the_claude_code_option_is_explicit_even_without_opt_in() {

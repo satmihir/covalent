@@ -17,6 +17,8 @@ import {
 } from "./icons";
 import { nativeApp } from "./nativeApp";
 import { liveSessions } from "./sessionView";
+import { Confirmation } from "./Confirmation";
+import { messageConfirmation, pendingConfirmation, isConfirmationAnswer, type ConfirmationAttempt, type ConfirmationValue } from "./confirmation";
 
 type Props = {
   chatId: string | null;
@@ -33,6 +35,10 @@ type Props = {
   /** speaking is the ID of the reply being read aloud. */
   speaking: string | null;
   onCodingReplyViewed: (noticeId: string) => void;
+  confirmationDisabled?: string;
+  confirmationAttempts?: Record<string, ConfirmationAttempt>;
+  onConfirmation?: (message: Message, value: ConfirmationValue) => void;
+  onCheckConfirmation?: (message: Message) => void;
 };
 
 export const Reply = memo(function Reply({ text }: { text: string }) {
@@ -242,6 +248,7 @@ const VERBS: Record<string, [string, string, string]> = {
   session_send: ["Sending to", "Sent to", "send to"],
   session_ask: ["Asking", "Asked", "ask"],
   session_stop: ["Stopping", "Stopped", "stop"],
+  show_confirmation: ["Asking for confirmation", "Asked for confirmation", "ask for confirmation"],
 };
 
 /** Label says what one tool call did, in the words the thread shows. */
@@ -404,7 +411,7 @@ function ReadAloud({ active, onClick }: { active: boolean; onClick: () => void }
   );
 }
 
-export function Thread({ chatId, messages, previews, fileUrl, onOpenFile, onRetry, onSpeak, speaking, onCodingReplyViewed }: Props) {
+export function Thread({ chatId, messages, previews, fileUrl, onOpenFile, onRetry, onSpeak, speaking, onCodingReplyViewed, confirmationDisabled, confirmationAttempts, onConfirmation, onCheckConfirmation }: Props) {
   const scroller = useRef<HTMLDivElement>(null);
   const stuck = useRef(true);
 
@@ -456,7 +463,16 @@ export function Thread({ chatId, messages, previews, fileUrl, onOpenFile, onRetr
                 <>
                   {m.activity.length > 0 && <Activity actions={m.activity} live={false} onOpenFile={onOpenFile} />}
                   {m.images.length > 0 && <Images images={m.images} fileUrl={fileUrl} />}
-                  {m.text && <Reply text={m.text} />}
+                  {messageConfirmation(m) ? (
+                    <Confirmation
+                      widget={messageConfirmation(m)!}
+                      disabledReason={m.widgetConflict ? "This question could not be synchronized. Reload the conversation before answering." : confirmationDisabled ||
+                        (messageConfirmation(m)?.state === "pending" && pendingConfirmation(messages) !== messageConfirmation(m)?.id ? "This question is no longer active." : undefined)}
+                      attempt={confirmationAttempts?.[`${m.chat_id}:${messageConfirmation(m)!.id}`]}
+                      onAnswer={(value) => onConfirmation?.(m, value)}
+                      onCheck={() => onCheckConfirmation?.(m)}
+                    />
+                  ) : m.text && <Reply text={m.text} />}
                   {m.status === "complete" && m.sources.length > 0 && <Sources sources={m.sources} />}
                   {m.status === "complete" && m.text && (
                     <div className="reply-actions">
@@ -464,7 +480,10 @@ export function Thread({ chatId, messages, previews, fileUrl, onOpenFile, onRetr
                       {onSpeak && <ReadAloud active={speaking === m.id} onClick={() => onSpeak(m)} />}
                     </div>
                   )}
-                  <Status message={m} onRetry={onRetry} />
+                  <Status message={m} onRetry={(() => {
+                    const prompt = messages.slice(0, messages.indexOf(m)).reverse().find((row) => row.role === "user");
+                    return prompt && isConfirmationAnswer(prompt, messages) ? undefined : onRetry;
+                  })()} />
                 </>
               )}
             </div>

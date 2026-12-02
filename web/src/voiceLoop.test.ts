@@ -233,3 +233,25 @@ test("a spoken send gets its own reply with a trailing notice or on replay", () 
   assert.equal(pairedReply(replay, "a", "notice"), undefined);
   assert.equal(pairedReply([row("request", "user"), row("other", "assistant", "b")], "a", "request"), undefined);
 });
+
+
+test("spoken confirmation keeps its utterance-start context while transcription is in flight", async () => {
+  const transcript = deferred<string>();
+  let context = { chatId: "chat", id: "original-question" };
+  const sent: unknown[] = [];
+  const loop = new VoiceLoop({
+    context: () => context,
+    transcribe: () => transcript.promise,
+    send: async (text, binding) => { sent.push({ text, binding }); return null; },
+    speak: () => ({ stop: () => {}, done: Promise.resolve() }),
+    pending: () => false,
+    cancel: () => {},
+    onStatus: () => {},
+    onError: (error) => { throw error; },
+  });
+  const heard = loop.heard(audio);
+  context = { chatId: "chat", id: "new-question" };
+  transcript.resolve("Yes!");
+  await heard;
+  assert.deepEqual(sent, [{ text: "Yes!", binding: { chatId: "chat", id: "original-question" } }]);
+});

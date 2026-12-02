@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import {
   api,
+  ApiError,
   describe,
   type Chat,
   type CodingStatus,
@@ -13,7 +14,8 @@ import {
 import { play, type Playback } from "./audio";
 import { CODING_READ_PREFIX, codingDots, codingReads, codingStatusRefresh } from "./codingStatus";
 import { Composer } from "./Composer";
-import type { Reply } from "./voiceLoop";
+import { trimConversationText, confirmationValue, isConfirmationAnswer, messageConfirmation, pendingConfirmation, reconcile, upsert, type ConfirmationAttempt, type ConfirmationValue } from "./confirmation";
+import type { Reply, VoiceContext } from "./voiceLoop";
 
 // Voice mode brings a speech detector and ONNX Runtime; they load when it is first opened.
 const Voice = lazy(() => import("./Voice").then((m) => ({ default: m.Voice })));
@@ -61,29 +63,6 @@ function idFromPath(): string | null {
   return /^\/c\/([0-9a-f]{16})$/.exec(location.pathname)?.[1] ?? null;
 }
 
-/** Upsert replaces a message by id, or appends it. */
-function upsert(list: Message[], message: Message): Message[] {
-  const i = list.findIndex((m) => m.id === message.id);
-  if (i < 0) return [...list, message];
-  const next = list.slice();
-  next[i] = message;
-  return next;
-}
-
-/** Reconcile adopts the server's list but keeps finished replies and notices that raced it. */
-function reconcile(server: Message[], local: Message[], chatId: string): Message[] {
-  const byId = new Map(local.map((m) => [m.id, m]));
-  const next = server.map((m) => {
-    const seen = byId.get(m.id);
-    byId.delete(m.id);
-    return seen && m.status === "pending" && seen.status !== "pending" ? seen : m;
-  });
-  for (const message of byId.values()) {
-    if (message.role === "notice" && message.chat_id === chatId) next.push(message);
-  }
-  return next;
-}
-
 /** Bump moves a chat to the top of the list as the most recently active. */
 function bump(chats: Chat[], id: string): Chat[] {
   const chat = chats.find((c) => c.id === id);
@@ -105,6 +84,19 @@ export function App() {
   }, [reads]);
   const [messages, setMessages] = useState<Message[]>([]);
   const [draft, setDraft] = useState("");
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const draftBinding = useRef<{ chatId: string | null; id: string | null } | null>(null);
+  const [, updateBinding] = useReducer((n: number) => n + 1, 0);
+  const [dictating, setDictating] = useState(false);
+  const [sending, setSending] = useState(false);
+  const sendLock = useRef(false);
+  const typedAttempt = useRef<{ chatId: string | null; text: string; spoken: boolean; binding: string | null; requestId: string } | null>(null);
+  const [confirmationAttempts, setConfirmationAttempts] = useState<Record<string, ConfirmationAttempt>>({});
+  const attempts = useRef<Record<string, ConfirmationAttempt>>({});
+  const connected = useRef(false);
+  const connectionEpoch = useRef(0);
+  const [readyChat, setReadyChat] = useState<string | null>(null);
   // Attachments wait here until the message they belong to is sent.
   const [attached, setAttached] = useState<File[]>([]);
   const [dropping, setDropping] = useState(false);
@@ -164,6 +156,17 @@ export function App() {
   const messagesRef = useRef<Message[]>([]);
   messagesRef.current = messages;
 
+  const captureBinding = () => ({ chatId: current.current, id: pendingConfirmation(messagesRef.current) });
+  const changeDraft = (text: string) => {
+    if (trimConversationText(text) && !draftBinding.current) draftBinding.current = captureBinding();
+    if (!trimConversationText(text)) draftBinding.current = null;
+    draftRef.current = text;
+    setDraft(text);
+  };
+  const beginDictation = () => {
+    if (!draftBinding.current) draftBinding.current = captureBinding();
+  };
+
   const stopSpeaking = useCallback(() => {
     playback.current?.stop();
     playback.current = null;
@@ -180,6 +183,7 @@ export function App() {
       current.current = id;
       setChatId(id);
       setMessages([]);
+      setReadyChat(null);
       setOpenChat(null);
       showPreviews({});
       setNotice(null);
@@ -194,18 +198,30 @@ export function App() {
 
   const load = useCallback(
     async (id: string) => {
+      const epoch = connectionEpoch.current;
       try {
-        const { chat, messages, previews } = await api.chat(id);
-        if (current.current !== id) return;
-        setOpenChat(chat);
-        setMessages((list) => reconcile(messages, list, id));
-        showPreviews(previews);
+        const snapshot = await api.chat(id);
+        if (current.current !== id) return snapshot;
+        setOpenChat(snapshot.chat);
+        setMessages((list) => reconcile(snapshot.messages, list, id));
+        showPreviews(snapshot.previews);
+        if (connected.current && epoch === connectionEpoch.current) setReadyChat(id);
+        return snapshot;
       } catch (error) {
         if (current.current === id) setNotice({ text: describe(error), tone: "error" });
+        return null;
       }
     },
     [showPreviews],
   );
+
+  const refreshedConflicts = useRef(new Set<string>());
+  useEffect(() => {
+    if (messages.some((m) => m.widgetConflict && !refreshedConflicts.current.has(m.id))) {
+      for (const message of messages) if (message.widgetConflict) refreshedConflicts.current.add(message.id);
+      if (current.current) void load(current.current);
+    }
+  }, [messages, load]);
 
   /** FlushPreviews applies queued preview events in order; a missed one means reloading the chat. */
   const flushPreviews = useCallback(() => {
@@ -214,6 +230,7 @@ export function App() {
     let gap = false;
     for (const event of queued.current.splice(0)) {
       if (event.chat_id !== current.current) continue;
+      if (messagesRef.current.some((m) => m.id === event.message_id && m.status !== "pending")) continue;
       const known = next[event.message_id];
       const seq = known?.seq ?? 0;
       if (event.seq <= seq) continue;
@@ -230,7 +247,11 @@ export function App() {
       };
     }
     showPreviews(next);
-    if (gap && current.current) void load(current.current);
+    if (gap && current.current) {
+      connectionEpoch.current++;
+      setReadyChat(null);
+      void load(current.current);
+    }
   }, [load, showPreviews]);
 
   const open = useCallback(
@@ -243,6 +264,8 @@ export function App() {
   );
 
   const resync = useCallback(() => {
+    connectionEpoch.current++;
+    setReadyChat(null);
     api.chats().then(setChats, () => {});
     void refreshCodingStatus();
     if (current.current) void load(current.current);
@@ -281,7 +304,10 @@ export function App() {
     const source = new EventSource("/api/events");
     // Events are not replayed. Take a snapshot after subscribing, including on first open,
     // so a completion between the initial load and the subscription isn't missed.
-    source.onopen = resync;
+    source.onopen = () => { connected.current = true; connectionEpoch.current++; resync(); };
+    source.onerror = () => { connected.current = false; connectionEpoch.current++; setReadyChat(null); };
+    const foreground = () => { if (document.visibilityState === "visible") resync(); };
+    document.addEventListener("visibilitychange", foreground);
     source.onmessage = (e) => {
       const event = JSON.parse(e.data) as ServerEvent;
       if (event.type === "message") {
@@ -321,6 +347,8 @@ export function App() {
     };
     return () => {
       source.close();
+      connected.current = false;
+      document.removeEventListener("visibilitychange", foreground);
       cancelAnimationFrame(frame.current);
       frame.current = 0;
     };
@@ -360,9 +388,28 @@ export function App() {
   const send = async (
     text: string,
     spoken = false,
-    { files = [], paths = [] }: { files?: File[]; paths?: string[] } = {},
+    { files = [], paths = [], binding = draftBinding.current }: { files?: File[]; paths?: string[]; binding?: { chatId: string | null; id: string | null } | null } = {},
   ): Promise<Reply | null> => {
-    const requestId = crypto.randomUUID();
+    // VoiceLoop owns concurrent utterances and barge-in; do not serialize its sends.
+    if (!spoken && sendLock.current) return null;
+    const binary = confirmationValue(text, files.length + paths.length) !== null;
+    const target = binding ?? { chatId: current.current, id: null };
+    const prior = typedAttempt.current;
+    const replay = binary && prior && prior.chatId === current.current && prior.text === text && prior.spoken === spoken && prior.binding === target.id;
+    if (binary && !replay && (target.chatId !== current.current || target.id !== pendingConfirmation(messagesRef.current))) {
+      setNotice({ text: "The question changed. Review it before sending this answer.", tone: "error" });
+      return null;
+    }
+    if (binary && current.current && readyChat !== current.current) {
+      setNotice({ text: "Reconnect and synchronize the conversation before sending this answer.", tone: "error" });
+      return null;
+    }
+    const requestId = replay ? prior.requestId : crypto.randomUUID();
+    if (binary) typedAttempt.current = { chatId: current.current, text, spoken, binding: target.id, requestId };
+    if (!spoken) {
+      sendLock.current = true;
+      setSending(true);
+    }
     const now = Date.now();
     const optimistic: Message[] = [
       { id: requestId, chat_id: chatId ?? "", role: "user", text, status: "complete", reason: null, created_at_ms: now, sources: [], images: [], activity: [], attachments: [] },
@@ -370,8 +417,11 @@ export function App() {
     ];
     const isOptimistic = (m: Message) => optimistic.some((o) => o.id === m.id);
     setNotice(null);
-    setDraft("");
-    setAttached([]);
+    if (!binary) {
+      setDraft("");
+      draftBinding.current = null;
+      setAttached([]);
+    }
     setMessages((list) => [...list, ...optimistic]);
     let id = current.current;
     try {
@@ -381,7 +431,17 @@ export function App() {
         uploaded.push((await api.upload(id, file)).path);
       }
       const sentTo = id;
-      const server = await api.send(sentTo, requestId, text, spoken, uploaded);
+      if (binary && typedAttempt.current) typedAttempt.current.chatId = sentTo;
+      // Uncertainty is checked before an identical explicit replay, never rebound to a new question.
+      if (replay && !(await load(sentTo))) throw new Error("Could not check the previous answer. Try checking again when connected.");
+      const server = await api.send(sentTo, requestId, text, spoken, uploaded, binary ? target.id : undefined);
+      if (binary) {
+        typedAttempt.current = null;
+        if (!spoken && current.current === sentTo && trimConversationText(draftRef.current) === text) {
+          setDraft("");
+          draftBinding.current = null;
+        }
+      }
       if (current.current === sentTo) setMessages((list) => reconcile(server, list, sentTo));
       setChats((list) => bump(list, sentTo));
       const reply = pairedReply(server, id, requestId);
@@ -389,15 +449,24 @@ export function App() {
     } catch (error) {
       if (current.current !== id) return null;
       setMessages((list) => list.filter((m) => !isOptimistic(m)));
-      if (!spoken) setDraft(text);
-      setAttached(files);
+      if (!spoken && (!binary || trimConversationText(draftRef.current) === text)) {
+        setDraft(text);
+        draftBinding.current = target;
+      }
+      if (!binary) setAttached(files);
       setNotice({ text: describe(error), tone: "error" });
+      if (binary && id) await load(id);
       return null;
+    } finally {
+      if (!spoken) {
+        sendLock.current = false;
+        setSending(false);
+      }
     }
   };
 
-  const sendSpoken = async (text: string) => {
-    const reply = await send(text, true);
+  const sendSpoken = async (text: string, binding: VoiceContext | null = null) => {
+    const reply = await send(text, true, { binding });
     if (reply) setVoiceReply(reply.replyId);
     return reply;
   };
@@ -457,7 +526,7 @@ export function App() {
       .slice(0, i)
       .reverse()
       .find((m) => m.role === "user");
-    if (prompt) void send(prompt.text, false, { paths: prompt.attachments.map((a) => a.path) });
+    if (prompt && !isConfirmationAnswer(prompt, messages)) void send(prompt.text, false, { paths: prompt.attachments.map((a) => a.path) });
   };
 
   // Attachments build on the latest list, since a paste and a drop can land before a render.
@@ -495,6 +564,60 @@ export function App() {
   const title = chats.find((c) => c.id === chatId)?.title ?? openChat?.title;
   const empty = !chatId && messages.length === 0;
   const archived = openChat?.archived_at_ms != null;
+  const confirmationDisabled = archived ? "This chat is archived."
+    : voiceMode ? "Say Yes or No, or leave voice mode to tap."
+    : dictating ? "Finish dictation to use these buttons."
+    : readyChat !== chatId || !connected.current ? "Reconnect and synchronize the conversation to answer."
+    : messages.some((m) => m.role === "assistant" && m.status === "pending") || sending ? "Wait for the current reply before answering." : undefined;
+  const boundDraft = draftBinding.current;
+  const draftChanged = !!confirmationValue(draft, attached.length) && !!boundDraft &&
+    (boundDraft.chatId !== chatId || boundDraft.id !== pendingConfirmation(messages));
+
+  const updateAttempt = (key: string, attempt: ConfirmationAttempt) => {
+    attempts.current = { ...attempts.current, [key]: attempt };
+    setConfirmationAttempts(attempts.current);
+  };
+  const checkConfirmation = async (message: Message) => {
+    const widget = messageConfirmation(message);
+    if (!widget) return;
+    const key = `${message.chat_id}:${widget.id}`;
+    const attempt = attempts.current[key];
+    if (!attempt || attempt.state === "sending") return;
+    const snapshot = await load(message.chat_id);
+    if (!snapshot) return;
+    const canonical = snapshot.messages.map(messageConfirmation).find((w) => w?.id === widget.id);
+    updateAttempt(key, { ...attempt, state: canonical?.state === "pending" ? "retry" : "closed" });
+  };
+  const answerConfirmation = async (message: Message, value: ConfirmationValue) => {
+    const widget = messageConfirmation(message);
+    if (!widget || widget.state !== "pending" || message.widgetConflict || confirmationDisabled || sendLock.current ||
+        pendingConfirmation(messagesRef.current) !== widget.id || current.current !== message.chat_id) return;
+    const key = `${message.chat_id}:${widget.id}`;
+    const previous = attempts.current[key];
+    if (previous && (previous.state !== "retry" || previous.value !== value)) return;
+    const requestId = previous?.requestId ?? crypto.randomUUID();
+    updateAttempt(key, { requestId, value, state: "sending" });
+    sendLock.current = true;
+    setSending(true);
+    try {
+      const result = await api.respond(message.chat_id, widget.id, requestId, value);
+      if (result.response_request_id !== requestId) throw new Error("The answer receipt did not match. Check the conversation.");
+      if (current.current === message.chat_id) setMessages((list) => reconcile(result.messages, list, message.chat_id));
+      setChats((list) => bump(list, message.chat_id));
+      updateAttempt(key, { requestId, value, state: "closed" });
+    } catch (error) {
+      // A 404 is not a reason to post an unbound Yes. Refresh before offering an identical retry.
+      const definitive = error instanceof ApiError && error.status >= 400 && error.status < 500;
+      updateAttempt(key, { requestId, value, state: definitive ? "closed" : "checking", error: definitive
+        ? `${describe(error)} You can write a new message instead.`
+        : "The connection was lost. Your answer may have been sent." });
+      if (definitive) await load(message.chat_id);
+      else await checkConfirmation(message);
+    } finally {
+      sendLock.current = false;
+      setSending(false);
+    }
+  };
   const opened = openChat?.model ? { model: openChat.model, effort: openChat.effort } : null;
   const choice: Choice | null = chatId ? opened : (newChoice ?? defaultChoice);
   const folder = chatId && openChat?.workspace ? chatId : null;
@@ -602,9 +725,24 @@ export function App() {
             onSpeak={voice && !voiceMode ? speak : undefined}
             speaking={speaking}
             onCodingReplyViewed={viewCodingReply}
+            confirmationDisabled={confirmationDisabled}
+            confirmationAttempts={confirmationAttempts}
+            onConfirmation={(message, value) => void answerConfirmation(message, value)}
+            onCheckConfirmation={(message) => void checkConfirmation(message)}
           />
         )}
         <div className="composer-dock">
+          {draftChanged && (
+            <div className="confirmation-review">
+              <p role="status">The question changed. Review it before sending this answer.</p>
+              <button type="button" disabled={sending || readyChat !== chatId} onClick={() => {
+                draftBinding.current = captureBinding();
+                typedAttempt.current = null;
+                updateBinding();
+                setNotice(null);
+              }}>Review current question</button>
+            </div>
+          )}
           {notice && (
             <div className={`notice ${notice.tone}`} role={notice.tone === "error" ? "alert" : "status"}>
               <span>{notice.text}</span>
@@ -623,6 +761,7 @@ export function App() {
             <Suspense fallback={<p className="voice-status voice-loading">Starting voice mode…</p>}>
               <Voice
               send={sendSpoken}
+              onUtteranceStart={captureBinding}
               pending={pending}
               cancel={(id) => void api.cancel(id).catch(() => {})}
               searching={voiceReply !== null && previews[voiceReply]?.searching === true}
@@ -633,9 +772,11 @@ export function App() {
           ) : (
             <Composer
               value={draft}
-              running={running}
+              running={running || sending}
               focusKey={chatId ?? "new"}
-              onChange={setDraft}
+              onChange={changeDraft}
+              onDictationStart={beginDictation}
+              onDictating={setDictating}
               onSend={(text) => void send(text, false, { files: attached })}
               files={takesFiles ? attached : null}
               onAttach={attach}

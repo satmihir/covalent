@@ -2065,3 +2065,21 @@ a.session-link:focus-visible {
     width: calc(100% - 24px);
   }
 }
+
+/* Ordinary conversation choices: no permission treatment or selected default. */
+.confirmation-prompt { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 0 12px; }
+.confirmation [role="group"] { display: flex; gap: 10px; }
+.confirmation button, .confirmation-review button {
+  min-width: 44px; min-height: 44px; padding: 8px 18px;
+  border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface); color: var(--text);
+}
+.confirmation button:hover:not(:disabled), .confirmation-review button:hover { background: var(--hover); }
+.confirmation button:disabled { cursor: default; opacity: .55; }
+.confirmation button:focus-visible, .confirmation-status:focus-visible, .confirmation-review button:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 3px;
+}
+.confirmation-status { color: var(--muted); margin: 10px 0; font-size: 14px; }
+.confirmation-error { color: var(--danger); font-size: 14px; }
+.confirmation-review { padding: 10px; font-size: 14px; }
+.confirmation-review p { margin: 0 0 8px; }
