@@ -345,6 +345,9 @@ impl Follower {
     /// Publish changes the View and announces the change under the same lock, numbered after
     /// every earlier one; a change that returns no event is not announced.
     fn publish(&self, change: impl FnOnce(&mut View) -> Option<Value>) {
+        if self.stopped() {
+            return;
+        }
         let mut view = self.view.lock().unwrap();
         view.seq += 1;
         match change(&mut view) {
@@ -383,6 +386,9 @@ impl Follower {
     /// Resync rebuilds the whole View and announces it as a snapshot, which replaces what every
     /// tab holds. It returns where to read events from, or None when no process serves it.
     fn resync(self: &Arc<Self>) -> Option<EventCursor> {
+        if self.stopped() {
+            return None;
+        }
         let listed = self.coding.attachable(&self.id);
         let snapshot = call::<SessionSnapshot>(&self.id, &Request::GetSnapshot)
             .ok()
@@ -452,17 +458,25 @@ impl Follower {
     }
 
     /// Register makes this follower's connection the Session's consent owner, and records why
-    /// approvals are unavailable if it cannot.
+    /// approvals are unavailable if it cannot. A stopped follower never registers.
     fn register(&self) {
         self.owner.lock().unwrap().take();
+        // Each attempt holds the owner lock and checks for a stop first. Release sets the stop
+        // before it takes that lock, so it either prevents the attempt or drops its connection.
         let attempt = || {
+            let mut owner = self.owner.lock().unwrap();
+            if self.stopped() {
+                return Ok(false);
+            }
             let mut connection = Connection::open(&self.id)?;
             let request = Request::RegisterWorkspaceConsent {
                 timeout_ms: CONSENT_MS,
             };
-            connection.call::<Value>(&request).map(|_| connection)
+            connection.call::<Value>(&request)?;
+            *owner = Some(connection);
+            Ok(true)
         };
-        let mut result = attempt();
+        let mut result: Result<bool, ApiError> = attempt();
         // The connection a previous follower just closed may not have been noticed yet.
         for _ in 0..10 {
             if !matches!(&result, Err(e) if e.code == "busy") || self.stopped() {
@@ -472,16 +486,11 @@ impl Follower {
             result = attempt();
         }
         let approvals = match result {
-            Ok(connection) => {
-                let mut owner = self.owner.lock().unwrap();
-                if !self.stopped() {
-                    *owner = Some(connection);
-                }
-                Approvals {
-                    available: true,
-                    reason: None,
-                }
-            }
+            Ok(false) => return,
+            Ok(true) => Approvals {
+                available: true,
+                reason: None,
+            },
             Err(e) if e.code == "busy" => {
                 unavailable("Something else, such as another Covalent, holds this session's approvals.")
             }
@@ -511,12 +520,13 @@ impl Follower {
         };
         // A cursor that expired or belongs to an earlier opening, or a process that went
         // away, all start again from a snapshot.
-        let Ok(page) = call::<EventPage>(&self.id, &read) else {
-            return self.resync();
-        };
+        let page = call::<EventPage>(&self.id, &read);
         if self.stopped() {
             return None;
         }
+        let Ok(page) = page else {
+            return self.resync();
+        };
         if page.end_of_opening || page.events.iter().any(|e| e.history_rewritten) {
             return self.resync();
         }
@@ -1203,7 +1213,7 @@ mod tests {
         );
 
         // A tab opened mid-run starts from the whole current state, the request included.
-        let b = Tab::open(&app, &id).await;
+        let mut b = Tab::open(&app, &id).await;
         assert_eq!(b.first["type"], "snapshot");
         assert_eq!(b.view["consent"], consent);
         assert_eq!(b.view["run"]["activity"], "workspace_consent");
@@ -1226,7 +1236,8 @@ mod tests {
             loser.1["error"].as_str(),
             Some("conflict" | "not_found")
         ));
-        for tab in [&mut a] {
+        // Both tabs see the one outcome re:agent reported, whichever tab's answer won.
+        for tab in [&mut a, &mut b] {
             tab.until("the winning decision", |v| {
                 v["resolved"]["approval_id"] == consent["approval_id"]
                     && v["resolved"]["state"] == winner
@@ -1294,6 +1305,116 @@ mod tests {
         eventually("the unowned request to be refused", || {
             idle(&id) && last_access(&id) == "permission_required"
         });
+        exited(&[&id]);
+    }
+
+    /// Open_over_tcp opens a session's event stream over a real connection, as a browser does,
+    /// and returns it with the first event.
+    fn open_over_tcp(address: std::net::SocketAddr, id: &str) -> (std::net::TcpStream, Value) {
+        use std::io::{BufRead, BufReader, Write};
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "GET /api/coding-sessions/{id}/events HTTP/1.1\r\nHost: {address}\r\n\
+             Authorization: Bearer {TOKEN}\r\nAccept: text/event-stream\r\n\r\n"
+        )
+        .unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut status = String::new();
+        reader.read_line(&mut status).unwrap();
+        assert!(status.contains(" 200 "), "{status}");
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert!(reader.read_line(&mut line).unwrap() > 0, "the stream ended");
+            if let Some(data) = line.trim_end().strip_prefix("data: ") {
+                return (stream, serde_json::from_str(data).unwrap());
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_closed_browser_connection_gives_up_the_sessions_approvals() {
+        let Some(root) =
+            isolated("attach::tests::a_closed_browser_connection_gives_up_the_sessions_approvals")
+        else {
+            return;
+        };
+        let (app, _chats, coding) = app(&root);
+        std::fs::create_dir(root.join("gone")).unwrap();
+        // A held turn keeps the process serving until the test lets the model answer.
+        let (started, _) = coding
+            .start("me/proj", "fix-it", "HOLD_ME please", "gpt-6.1-sol", "high")
+            .unwrap();
+        let id = started["session_id"].as_str().unwrap().to_owned();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = app.clone();
+        tokio::spawn(async move { axum::serve(listener, server).await });
+
+        let opened = {
+            let id = id.clone();
+            tokio::task::spawn_blocking(move || open_over_tcp(address, &id))
+        };
+        let (stream, first) = opened.await.unwrap();
+        assert_eq!(first["type"], "snapshot");
+        assert_eq!(first["view"]["live"], true, "{first}");
+        assert_eq!(first["view"]["approvals"]["available"], true, "{first}");
+
+        let cursor = call::<SessionSnapshot>(&id, &Request::GetSnapshot)
+            .unwrap()
+            .event_cursor;
+        stream.shutdown(std::net::Shutdown::Both).unwrap();
+        drop(stream);
+        let closed = Instant::now();
+        let released = {
+            let id = id.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut cursor = cursor;
+                loop {
+                    assert!(
+                        closed.elapsed() < Duration::from_secs(60),
+                        "the owner was never released"
+                    );
+                    let read = Request::ReadEvents {
+                        cursor,
+                        limit: 100,
+                        wait_ms: 10_000,
+                    };
+                    let page = call::<EventPage>(&id, &read).unwrap();
+                    if page.events.iter().any(|e| {
+                        matches!(
+                            e.change,
+                            EventKind::WorkspaceConsentOwnerChanged { registered: false }
+                        )
+                    }) {
+                        return closed.elapsed();
+                    }
+                    cursor = page.next_cursor;
+                }
+            })
+        };
+        let elapsed = released.await.unwrap();
+        println!("owner released {elapsed:?} after the browser connection closed");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "released only after {elapsed:?}"
+        );
+
+        std::fs::write(root.join("release-held-model"), b"").unwrap();
+        say(&app, &id, "CONSENT_FIXTURE gone").await;
+        let refused = {
+            let id = id.clone();
+            tokio::task::spawn_blocking(move || {
+                eventually("the unowned request to be refused", || {
+                    idle(&id) && last_access(&id) == "permission_required"
+                })
+            })
+        };
+        refused.await.unwrap();
         exited(&[&id]);
     }
 
