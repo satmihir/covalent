@@ -13,7 +13,9 @@ import {
   ImageIcon,
   SpeakerIcon,
   StopIcon,
+  TerminalIcon,
 } from "./icons";
+import { nativeApp } from "./nativeApp";
 
 type Props = {
   chatId: string | null;
@@ -32,7 +34,7 @@ type Props = {
   onCodingReplyViewed: (noticeId: string) => void;
 };
 
-const Reply = memo(function Reply({ text }: { text: string }) {
+export const Reply = memo(function Reply({ text }: { text: string }) {
   return (
     <div className="markdown">
       <Markdown
@@ -266,9 +268,11 @@ function opens(action: Action): boolean {
   return action.state === "done" && !!action.target && ["write_file", "edit_file", "generate_image"].includes(action.tool);
 }
 
-function ActionRow({ action, onOpenFile }: { action: Action; onOpenFile?: (path: string) => void }) {
+export function ActionRow({ action, onOpenFile }: { action: Action; onOpenFile?: (path: string) => void }) {
   const text = label(action);
   const target = action.target;
+  // The iPhone app has no tabs to open a live view in.
+  const session = nativeApp ? undefined : action.session;
   return (
     <li className={`action ${action.state}`} title={action.error ?? undefined}>
       <span className="action-mark" aria-hidden>
@@ -280,6 +284,18 @@ function ActionRow({ action, onOpenFile }: { action: Action; onOpenFile?: (path:
         </button>
       ) : (
         <span>{text}</span>
+      )}
+      {session && (
+        <a
+          className="session-link"
+          href={`/s/${session}`}
+          target="_blank"
+          rel="noreferrer"
+          aria-label="Open live session view"
+          title="Open live session view"
+        >
+          <TerminalIcon />
+        </a>
       )}
     </li>
   );

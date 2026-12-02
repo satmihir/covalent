@@ -398,6 +398,41 @@ isolated: a session runs commands as you, with your git and `gh` credentials,
 and any device signed in to Covalent can start one. Their spend is not capped
 beyond the model and effort you choose; `session_status` reports tokens used.
 
+### Watching a re:agent session live
+
+In a thread, the row for a `session_start` or `session_send` that reached a
+re:agent session Covalent started on this computer carries a small terminal
+icon. It opens a **live view** of that same session in a new browser tab, at
+`/s/<session id>`: its transcript, what it is doing now and its reply as it is
+written, a box to send it a message, and its workspace requests to answer. It
+is not a terminal: there is no shell and no second agent, only the session
+itself. The icon is not shown in the iPhone app, for Claude Code sessions, for
+sessions started in a terminal, or on rows recorded before the view existed;
+the server checks every request against the same rule and answers anything
+else with 404.
+
+A re:agent session asks before working in a folder outside its worktree. While
+a view is open, Covalent holds the session's one consent slot and relays your
+**Allow** or **Deny** for that exact request; re:agent decides whether the
+answer counts, and the view shows only what the session then reports. When two
+tabs answer at once, one answer wins and the other tab is told it was already
+decided; an old request's buttons can never answer a newer one. Allowing does
+not create a missing folder or lift read-only or planning restrictions.
+
+Limits:
+
+- Requests are only asked while a view is open. With none open, a session that
+  needs another folder is refused at once, as before.
+- A request waits at most five minutes, then is refused.
+- An approval lasts only for that session process's life. After it idles out
+  and starts again, the agent may ask again.
+- An open view keeps the session's process from idling out.
+- A message sent from the view to a working session waits for its current
+  turn. Turns started from the view send no notice to a chat and show no
+  sidebar ring.
+- A session process started by a Covalent from before this view can be watched
+  and messaged, but its requests cannot be answered until it restarts.
+
 ### Claude Code
 
 Install Anthropic's Claude Code CLI yourself and sign in to it directly with an
