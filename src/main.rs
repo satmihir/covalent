@@ -1,5 +1,6 @@
 mod access;
 mod activity;
+mod attach;
 mod chats;
 mod coding;
 mod files;

@@ -317,6 +317,11 @@ impl Chats {
         })
     }
 
+    /// Coding is how these chats reach coding Sessions.
+    pub(crate) fn coding(&self) -> &crate::coding::Coding {
+        &self.coding
+    }
+
     /// Subscribe returns a receiver for every later Event.
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.events.subscribe()
