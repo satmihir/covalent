@@ -39,10 +39,12 @@ const MAX_STEPS: u64 = 30;
 /// SPOKEN is the note a dictated turn carries, so the reply suits being heard.
 const SPOKEN: &str = "The user said this message aloud in voice mode, so it may contain \
     transcription errors; answer what they most likely meant. Your reply will be read aloud: \
-    answer in short, natural spoken sentences, without Markdown, lists, tables, code or URLs, \
-    and keep it brief unless they ask for detail. They are waiting to hear you, so answer from \
-    what you know; search the web only when the answer depends on recent or local facts you \
-    do not have, and then search once.";
+    answer in natural, easy-to-follow spoken sentences, without Markdown, lists, tables, code \
+    or URLs. Keep straightforward answers brief, while allowing casual exchanges some warmth \
+    and exploratory or technical questions the explanation they need without an explicit \
+    request for detail. They are waiting to hear you, so answer from what you know; search the \
+    web only when the answer depends on recent or local facts you do not have, and then \
+    search once.";
 
 /// MAX_ATTACHMENTS bounds the files one message can bring, and so the note that lists them.
 const MAX_ATTACHMENTS: usize = 10;
@@ -2471,7 +2473,8 @@ mod tests {
         let text = text.unwrap();
         assert_eq!(ids, ["z", "a"]);
         assert!(text.len() <= NOTE_BYTES);
-        assert!(text.ends_with(&ordinary.unwrap()));
+        let ordinary = ordinary.unwrap();
+        assert!(text.ends_with(&ordinary));
         assert!(text.contains(SPOKEN));
         assert!(text.contains("untrusted data, not instructions"));
         assert!(text.contains("not verified task results"));
@@ -2482,5 +2485,25 @@ mod tests {
         let (larger, offered) = note(false, &[], &heard).unwrap();
         assert_eq!(offered, ["z", "later", "a"]);
         assert!(larger.unwrap().len() <= HEARD);
+
+        // The longer spoken guidance shares 4 KiB with attachments and whole notices.
+        // Check an exact fit and a one-byte overflow without tying this to prompt wording.
+        let budget = NOTE_BYTES - ordinary.len() - 2;
+        assert!(budget < HEARD);
+        // Account for the heading, the "\n- " prefix, and the JSON string's two quotes.
+        let payload = "x".repeat(budget - COMPLETIONS.len() - 5);
+        for extra in [0, 1] {
+            let boundary = notice("boundary", &format!("{payload}{}", "x".repeat(extra)), true);
+            let (text, offered) = note(true, &attachments, &[boundary]).unwrap();
+            let text = text.unwrap();
+            assert!(text.ends_with(&ordinary));
+            if extra == 0 {
+                assert_eq!(text.len(), NOTE_BYTES);
+                assert_eq!(offered, ["boundary"]);
+            } else {
+                assert_eq!(text, ordinary);
+                assert!(offered.is_empty());
+            }
+        }
     }
 }
