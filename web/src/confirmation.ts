@@ -1,9 +1,9 @@
 import type { Message } from "./api.ts";
+import { equalWidgetData, normalizeWidget, widgetSpec, widgetValue, type WidgetSpec, type WidgetValue } from "./widget.ts";
 
-export type ConfirmationValue = "yes" | "no";
+export type ConfirmationValue = "yes" | "no" | WidgetValue;
 export type ConfirmationSource = "button" | "text" | "voice";
-export type ConfirmationWidget = {
-  type: "confirmation";
+type WidgetLifecycle = {
   version: 1;
   id: string;
   revision: number;
@@ -18,6 +18,9 @@ export type ConfirmationWidget = {
   };
   reason: string | null;
 };
+export type ConfirmationWidget = WidgetLifecycle & { type: "confirmation" };
+export type GenericWidget = WidgetLifecycle & { type: "widget"; spec: WidgetSpec };
+export type ConversationWidget = ConfirmationWidget | GenericWidget;
 
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 const nonempty = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
@@ -25,26 +28,29 @@ const nullableId = (value: unknown) => value === null || nonempty(value);
 const keys = (value: Record<string, unknown>, expected: string[]) => Object.keys(value).length === expected.length && expected.every((key) => key in value);
 
 /** Network data is untrusted, including from a newer server. Unknown shapes are text only. */
-export function confirmation(value: unknown): ConfirmationWidget | null {
-  if (!object(value) || !keys(value, ["type", "version", "id", "revision", "prompt", "state", "response", "reason"]) ||
-      value.type !== "confirmation" || value.version !== 1 || !nonempty(value.id) ||
+export function confirmation(value: unknown): ConversationWidget | null {
+  if (!object(value) || !["confirmation", "widget"].includes(value.type as string)) return null;
+  const spec = value.type === "widget" ? widgetSpec(value.spec) : null;
+  if (value.type === "widget" && !spec) return null;
+  if (!keys(value, ["type", "version", "id", "revision", "prompt", "state", "response", "reason", ...(spec ? ["spec"] : [])]) ||
+      value.version !== 1 || !nonempty(value.id) ||
       !Number.isSafeInteger(value.revision) || (value.revision as number) < 1 || !nonempty(value.prompt) ||
-      new TextEncoder().encode(value.prompt).length > 2048 || /[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(value.prompt) ||
+      new TextEncoder().encode(value.prompt).length > (spec ? 4096 : 2048) || /[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(value.prompt) ||
       !["pending", "submitting", "resolved", "stale", "unresolved"].includes(value.state as string) ||
       !(value.reason === null || ["superseded", "archived", "context_changed", "admission_rejected", "admission_unknown"].includes(value.reason as string))) return null;
   const response = value.response;
   if (response !== null && (!object(response) ||
       !keys(response, ["request_id", "value", "source", "user_message_id", "reply_message_id"]) ||
-      !nonempty(response.request_id) || !["yes", "no"].includes(response.value as string) ||
+      !nonempty(response.request_id) || !(spec ? widgetValue(spec, response.value) : response.value === "yes" || response.value === "no") ||
       !["button", "text", "voice"].includes(response.source as string) ||
       !nullableId(response.user_message_id) || !nullableId(response.reply_message_id))) return null;
   if (value.state === "pending" && response !== null) return null;
   if (["submitting", "resolved", "unresolved"].includes(value.state as string) && response === null) return null;
   if (value.state === "resolved" && (!response || !nonempty(response.user_message_id) || !nonempty(response.reply_message_id))) return null;
-  return value as ConfirmationWidget;
+  return value as ConversationWidget;
 }
 
-export function messageConfirmation(message: Message): ConfirmationWidget | null {
+export function messageConfirmation(message: Message): ConversationWidget | null {
   return message.role === "assistant" && message.status === "complete" ? confirmation(message.widget) : null;
 }
 
@@ -54,7 +60,7 @@ export function trimConversationText(text: string): string {
 }
 
 /** Only a whole, attachment-free Yes/No is a bound answer. Keep aligned with the server. */
-export function confirmationValue(text: string, attachments = 0): ConfirmationValue | null {
+export function confirmationValue(text: string, attachments = 0): "yes" | "no" | null {
   if (attachments) return null;
   const value = trimConversationText(text).replace(/[.!?]$/, "").toLowerCase();
   return value === "yes" || value === "no" ? value : null;
@@ -68,12 +74,20 @@ export function pendingConfirmation(messages: Message[]): string | null {
   return widget?.state === "pending" ? widget.id : null;
 }
 
-const terminal = (widget: ConfirmationWidget) => ["resolved", "stale", "unresolved"].includes(widget.state);
-const same = (a: ConfirmationWidget, b: ConfirmationWidget) =>
-  a.id === b.id && a.revision === b.revision && a.prompt === b.prompt && a.state === b.state && a.reason === b.reason &&
-  a.response?.request_id === b.response?.request_id && a.response?.value === b.response?.value &&
-  a.response?.source === b.response?.source && a.response?.user_message_id === b.response?.user_message_id &&
-  a.response?.reply_message_id === b.response?.reply_message_id;
+const terminal = (widget: ConversationWidget) => ["resolved", "stale", "unresolved"].includes(widget.state);
+const same = (a: ConversationWidget, b: ConversationWidget) => equalWidgetData(a, b);
+
+/** Classify against the utterance/draft's captured question, not whichever question is now latest. */
+export function boundAnswerValue(messages: Message[], id: string | null, text: string, attachments = 0): ConfirmationValue | null {
+  if (attachments) return null;
+  const widget = messages.map(messageConfirmation).find((widget) => widget?.id === id);
+  return widget?.type === "widget" ? normalizeWidget(widget.spec, text) : confirmationValue(text);
+}
+
+export function validAnswerValue(widget: ConversationWidget, value: unknown): value is ConfirmationValue {
+  return widget.type === "widget" ? widgetValue(widget.spec, value) : value === "yes" || value === "no";
+}
+export { equalWidgetData };
 
 /** Full-message SSE and GET share one merge rule. A conflicting revision fails closed. */
 export function mergeMessage(seen: Message, incoming: Message): Message {

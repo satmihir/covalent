@@ -2083,3 +2083,23 @@ a.session-link:focus-visible {
 .confirmation-error { color: var(--danger); font-size: 14px; }
 .confirmation-review { padding: 10px; font-size: 14px; }
 .confirmation-review p { margin: 0 0 8px; }
+
+/* Declarative widgets use only these fixed, responsive native-control styles. */
+.widget-form { display: grid; gap: 14px; min-width: 0; }
+.widget-form fieldset { min-width: 0; margin: 0; }
+.widget-group { border: 1px solid var(--border); border-radius: 8px; padding: 12px; display: grid; gap: 14px; }
+.widget-group > legend { padding: 0 5px; }
+.widget-field { display: grid; gap: 8px; border: 0; padding: 0; }
+.widget-field > legend { margin-bottom: 8px; padding: 0; }
+.widget-field label, .widget-field legend, .widget-group legend, .widget-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.widget-required { color: var(--muted); font-size: 12px; }
+.widget-text { margin: 0; }
+.widget-options { display: grid; gap: 4px; }
+.widget-option { display: flex; align-items: center; gap: 10px; min-height: 44px; }
+.widget-option input { flex: 0 0 auto; width: 20px; height: 20px; accent-color: var(--accent); }
+.widget-field input[type="text"] { box-sizing: border-box; width: 100%; min-width: 0; min-height: 44px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); font: inherit; }
+.widget-field input:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.widget-buttons { display: flex; flex-wrap: wrap; gap: 10px; }
+.widget-buttons button { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; }
+.widget-buttons button[aria-pressed="true"] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.widget-form > button { justify-self: start; }

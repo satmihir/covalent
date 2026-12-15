@@ -1,0 +1,1249 @@
+//! Strict, declarative conversation questions. These are never tool or workspace approvals.
+use reagent::session_api::HostToolOutcome;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value as Json};
+use std::collections::BTreeSet;
+
+pub const PROMPT: &str =
+    "\n\nWhen an ordinary conversation question benefits from choices or a small form, use \
+    show_widget once, after gathering information. Supply spoken text describing the question \
+    and options, plus only the supported declarative components. Include all context needed \
+    to answer. Every input field is required. After success finish with exactly the returned \
+    fallback_text and wait for the next user message. This is not a tool approval: never use \
+    it for workspace, trust, or permission requests, and never execute a proposed action \
+    before the user's answer.";
+
+const MAX_BYTES: usize = 4096;
+const MAX_ANSWER_BYTES: usize = 16384;
+const MAX_COMPONENTS: usize = 32;
+const MAX_FIELDS: usize = 12;
+const MAX_GROUP_DEPTH: usize = 3;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Spec {
+    pub spoken: String,
+    pub components: Vec<Component>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Component {
+    Text {
+        text: String,
+    },
+    Buttons {
+        id: String,
+        label: String,
+        options: Vec<ChoiceOption>,
+    },
+    SingleChoice {
+        id: String,
+        label: String,
+        options: Vec<ChoiceOption>,
+    },
+    MultiChoice {
+        id: String,
+        label: String,
+        options: Vec<ChoiceOption>,
+    },
+    TextInput {
+        id: String,
+        label: String,
+    },
+    Group {
+        label: String,
+        components: Vec<Component>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChoiceOption {
+    pub value: String,
+    pub label: String,
+}
+
+/// JSON Schema describes only the DSL, not presentation, actions, or arbitrary HTML.
+/// Nesting is expanded finitely so no provider needs recursive-reference support.
+pub fn schema() -> Json {
+    fn string(limit: usize) -> Json {
+        json!({"type":"string", "minLength":1, "maxLength":limit,
+            "allOf":[{"pattern":r"\S"},
+                {"pattern":r"^[^\u0000-\u0008\u000B-\u001F\u007F-\u009F]*$"}]})
+    }
+    fn id() -> Json {
+        json!({"type":"string", "minLength":1, "maxLength":32,
+            "pattern":"^[a-z][a-z0-9_-]{0,31}$"})
+    }
+    fn object(properties: Json, required: &[&str]) -> Json {
+        json!({"type":"object", "properties":properties, "required":required,
+            "additionalProperties":false})
+    }
+    fn component(depth: usize) -> Json {
+        let option = object(
+            json!({"value":id(), "label":string(256)}),
+            &["value", "label"],
+        );
+        let mut variants = vec![object(
+            json!({"type":{"const":"text"}, "text":string(1024)}),
+            &["type", "text"],
+        )];
+        for kind in ["buttons", "single_choice", "multi_choice"] {
+            variants.push(object(
+                json!({"type":{"const":kind}, "id":id(), "label":string(256),
+                "options":{"type":"array", "minItems":2, "maxItems":8, "items":option}}),
+                &["type", "id", "label", "options"],
+            ));
+        }
+        variants.push(object(
+            json!({"type":{"const":"text_input"}, "id":id(), "label":string(256)}),
+            &["type", "id", "label"],
+        ));
+        if depth > 0 {
+            variants.push(object(json!({"type":{"const":"group"}, "label":string(256),
+                "components":{"type":"array", "minItems":1, "maxItems":32, "items":component(depth - 1)}}),
+                &["type", "label", "components"]));
+        }
+        // The pinned re:agent decoder walks `properties` and `items`, not oneOf.
+        // Give it a typed superset; oneOf and our validator still reject fields
+        // that do not belong to the selected component. Keep nested schemas once.
+        let mut properties = Map::new();
+        for variant in &variants {
+            properties.extend(variant["properties"].as_object().unwrap().clone());
+        }
+        properties.insert("type".into(), json!({"type":"string"}));
+        for variant in &mut variants {
+            if variant["properties"].get("components").is_some() {
+                variant["properties"]["components"] = json!({});
+            }
+        }
+        json!({"type":"object", "properties":properties, "required":["type"],
+            "additionalProperties":false, "oneOf":variants})
+    }
+    object(
+        json!({"spoken":string(2048),
+        "components":{"type":"array", "minItems":1, "maxItems":32, "items":component(MAX_GROUP_DEPTH)}}),
+        &["spoken", "components"],
+    )
+}
+
+fn valid_string(value: &str, max: usize, name: &str) -> Result<(), String> {
+    if value.trim().is_empty()
+        || value.len() > max
+        || value
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        return Err(format!("{name} must be nonblank, at most {max} UTF-8 bytes, with no controls except newline/tab"));
+    }
+    Ok(())
+}
+fn valid_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 32
+        && value.as_bytes()[0].is_ascii_lowercase()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+fn folded(text: &str) -> String {
+    text.trim().to_lowercase()
+}
+fn spoken_none(text: &str) -> bool {
+    let text = text.trim();
+    text.eq_ignore_ascii_case("none")
+        || text
+            .strip_suffix(['.', '!', '?'])
+            .is_some_and(|text| text.eq_ignore_ascii_case("none"))
+}
+
+/// Enforce semantic and serialized-byte limits in addition to the strict serde shape.
+pub fn validate(arguments: &Json) -> Result<Spec, String> {
+    if arguments.to_string().len() > MAX_BYTES {
+        return Err("show_widget arguments exceed the 4096-byte complete observation limit; shorten the question".into());
+    }
+    let spec: Spec = serde_json::from_value(arguments.clone()).map_err(|e| {
+        format!("invalid show_widget DSL (only spoken and supported components are allowed): {e}")
+    })?;
+    valid_string(&spec.spoken, 2048, "spoken")?;
+    let mut count = 0;
+    let mut ids = BTreeSet::new();
+    fn walk(
+        components: &[Component],
+        depth: usize,
+        count: &mut usize,
+        ids: &mut BTreeSet<String>,
+    ) -> Result<(), String> {
+        if components.is_empty() {
+            return Err("components must not be empty".into());
+        }
+        for component in components {
+            *count += 1;
+            if *count > MAX_COMPONENTS {
+                return Err("a widget may contain at most 32 components in total".into());
+            }
+            match component {
+                Component::Text { text } => valid_string(text, 1024, "text")?,
+                Component::Group { label, components } => {
+                    valid_string(label, 256, "group label")?;
+                    if depth >= MAX_GROUP_DEPTH {
+                        return Err("groups may be nested at most 3 levels deep".into());
+                    }
+                    walk(components, depth + 1, count, ids)?;
+                }
+                _ => {
+                    let field = field(component).expect("input component");
+                    if !valid_id(field.id) {
+                        return Err("field ids must start with a lowercase ASCII letter and contain only lowercase letters, digits, underscore or hyphen (at most 32 bytes)".into());
+                    }
+                    if !ids.insert(field.id.to_owned()) {
+                        return Err(format!("duplicate field id: {}", field.id));
+                    }
+                    if ids.len() > MAX_FIELDS {
+                        return Err("a widget may contain at most 12 input fields".into());
+                    }
+                    valid_string(field.label, 256, "field label")?;
+                    if let Some(options) = field.options {
+                        if !(2..=8).contains(&options.len()) {
+                            return Err(format!("field {} must have 2 to 8 options", field.id));
+                        }
+                        let mut values = BTreeSet::new();
+                        let mut labels = BTreeSet::new();
+                        for option in options {
+                            if !valid_id(&option.value) {
+                                return Err(format!("option values for {} must be lowercase ASCII identifiers of at most 32 bytes", field.id));
+                            }
+                            valid_string(&option.label, 256, "option label")?;
+                            if field.multi && (option.value == "none" || spoken_none(&option.label))
+                            {
+                                return Err(format!("multi-choice field {} reserves option value 'none' and labels 'none' with optional terminal punctuation (.!?) for an empty selection", field.id));
+                            }
+                            if !values.insert(&option.value) {
+                                return Err(format!("duplicate option value in {}", field.id));
+                            }
+                            if !labels.insert(folded(&option.label)) {
+                                return Err(format!(
+                                    "ambiguous duplicate option label in {}",
+                                    field.id
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    walk(&spec.components, 0, &mut count, &mut ids)?;
+    if ids.is_empty() {
+        return Err("a widget must contain at least one input field".into());
+    }
+    if outcome_data(&spec).to_string().len() > MAX_BYTES {
+        return Err("widget fallback exceeds the 4096-byte complete tool-result limit; shorten spoken text, labels, or options".into());
+    }
+    Ok(spec)
+}
+
+#[derive(Clone, Copy)]
+struct Field<'a> {
+    id: &'a str,
+    label: &'a str,
+    options: Option<&'a [ChoiceOption]>,
+    multi: bool,
+}
+fn field(component: &Component) -> Option<Field<'_>> {
+    match component {
+        Component::Buttons { id, label, options }
+        | Component::SingleChoice { id, label, options } => Some(Field {
+            id,
+            label,
+            options: Some(options),
+            multi: false,
+        }),
+        Component::MultiChoice { id, label, options } => Some(Field {
+            id,
+            label,
+            options: Some(options),
+            multi: true,
+        }),
+        Component::TextInput { id, label } => Some(Field {
+            id,
+            label,
+            options: None,
+            multi: false,
+        }),
+        _ => None,
+    }
+}
+fn fields(spec: &Spec) -> Vec<Field<'_>> {
+    fn collect<'a>(components: &'a [Component], result: &mut Vec<Field<'a>>) {
+        for component in components {
+            if let Component::Group { components, .. } = component {
+                collect(components, result);
+            } else if let Some(field) = field(component) {
+                result.push(field);
+            }
+        }
+    }
+    let mut result = Vec::new();
+    collect(&spec.components, &mut result);
+    result
+}
+
+/// Always append the canonical question content; never trust spoken to name the options.
+pub fn fallback(spec: &Spec) -> String {
+    fn append(components: &[Component], output: &mut String) {
+        for component in components {
+            match component {
+                Component::Text { text } => {
+                    output.push_str(text);
+                    output.push('\n');
+                }
+                Component::Group { label, components } => {
+                    output.push_str(label);
+                    output.push_str(":\n");
+                    append(components, output);
+                }
+                _ => {
+                    let field = field(component).expect("input component");
+                    output.push_str(field.label);
+                    output.push_str(" (");
+                    output.push_str(field.id);
+                    output.push_str("): ");
+                    if let Some(options) = field.options {
+                        for (index, option) in options.iter().enumerate() {
+                            if index > 0 {
+                                output.push_str("; ");
+                            }
+                            output.push_str(&option.label);
+                            output.push_str(" (");
+                            output.push_str(&option.value);
+                            output.push(')');
+                        }
+                        output.push_str(if field.multi {
+                            ". Select any; separate spoken choices with commas, or say none."
+                        } else {
+                            ". Choose one label or value."
+                        });
+                    } else {
+                        output.push_str("Enter or say your answer.");
+                    }
+                    output.push('\n');
+                }
+            }
+        }
+    }
+    let mut output = format!("{}\n\n", spec.spoken);
+    append(&spec.components, &mut output);
+    if fields(spec).len() == 1 {
+        output.push_str("Reply with your answer. All fields are required.");
+    } else {
+        output.push_str("Answer every field as field_id: answer; field_id: answer. Use the field IDs shown in parentheses. All fields are required.");
+    }
+    output
+}
+fn outcome_data(spec: &Spec) -> Json {
+    json!({"type":"widget", "version":1, "fallback_text":fallback(spec)})
+}
+pub fn answer(arguments: &Json) -> HostToolOutcome {
+    match validate(arguments) {
+        Ok(spec) => HostToolOutcome {
+            ok: true,
+            message: String::new(),
+            data: outcome_data(&spec),
+        },
+        Err(message) => HostToolOutcome {
+            ok: false,
+            message,
+            data: Json::Null,
+        },
+    }
+}
+
+/// Accept only a complete, exact object keyed by declared field IDs. Canonicalize
+/// multi-choice arrays to option order so retries have a stable fingerprint.
+pub fn validate_values(spec: &Spec, values: &Json) -> Result<Json, String> {
+    if values.to_string().len() > MAX_ANSWER_BYTES {
+        return Err("widget values exceed the 16384-byte complete answer limit".into());
+    }
+    let values = values
+        .as_object()
+        .ok_or("widget values must be an object")?;
+    let fields = fields(spec);
+    if values.len() != fields.len() || values.keys().any(|id| !fields.iter().any(|f| f.id == id)) {
+        return Err(
+            "widget values must contain every field exactly once and no unknown fields".into(),
+        );
+    }
+    let mut canonical = Map::new();
+    for field in fields {
+        let value = values
+            .get(field.id)
+            .ok_or_else(|| format!("missing required field: {}", field.id))?;
+        let value = if let Some(options) = field.options {
+            if field.multi {
+                let selected = value
+                    .as_array()
+                    .ok_or_else(|| format!("{} must be an array of option values", field.id))?;
+                if selected.len() > options.len() {
+                    return Err(format!("too many selected options for {}", field.id));
+                }
+                let mut seen = BTreeSet::new();
+                for item in selected {
+                    let item = item.as_str().ok_or_else(|| {
+                        format!("{} must contain only option value strings", field.id)
+                    })?;
+                    if !options.iter().any(|option| option.value == item) || !seen.insert(item) {
+                        return Err(format!(
+                            "unknown or duplicate option value for {}",
+                            field.id
+                        ));
+                    }
+                }
+                Json::Array(
+                    options
+                        .iter()
+                        .filter(|o| seen.contains(o.value.as_str()))
+                        .map(|o| Json::String(o.value.clone()))
+                        .collect(),
+                )
+            } else {
+                let selected = value
+                    .as_str()
+                    .ok_or_else(|| format!("{} must be an option value string", field.id))?;
+                if !options.iter().any(|option| option.value == selected) {
+                    return Err(format!("unknown option value for {}", field.id));
+                }
+                Json::String(selected.to_owned())
+            }
+        } else {
+            let text = value
+                .as_str()
+                .ok_or_else(|| format!("{} must be a string", field.id))?;
+            valid_string(text, 2048, "text answer")?;
+            Json::String(text.trim().to_owned())
+        };
+        canonical.insert(field.id.to_owned(), value);
+    }
+    Ok(Json::Object(canonical))
+}
+
+fn choice_value<'a>(options: &'a [ChoiceOption], text: &str, terminal: bool) -> Option<&'a str> {
+    fn exact<'a>(options: &'a [ChoiceOption], text: &str) -> Result<Option<&'a str>, ()> {
+        // IDs are always an explicit escape hatch, even when another label matches.
+        if let Some(option) = options
+            .iter()
+            .find(|option| option.value.eq_ignore_ascii_case(text))
+        {
+            return Ok(Some(&option.value));
+        }
+        let mut matches = options
+            .iter()
+            .filter(|option| folded(&option.label) == text.to_lowercase());
+        let value = matches.next();
+        if matches.next().is_some() {
+            return Err(());
+        }
+        Ok(value.map(|option| option.value.as_str()))
+    }
+    let text = text.trim();
+    match exact(options, text) {
+        Ok(Some(value)) => Some(value),
+        Err(()) => None,
+        Ok(None) if terminal => exact(options, text.strip_suffix(['.', '!', '?'])?).ok()?,
+        Ok(None) => None,
+    }
+}
+fn normalize_field(field: Field<'_>, text: &str) -> Option<Json> {
+    if field.options.is_none() {
+        valid_string(text, 2048, "text answer").ok()?;
+    }
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Some(options) = field.options {
+        if field.multi {
+            if spoken_none(text) {
+                return Some(Json::Array(Vec::new()));
+            }
+            // Strip terminal punctuation only from the final item, not each list item.
+            let pieces: Vec<_> = text.split(',').collect();
+            let last = pieces.len() - 1;
+            let mut values = Vec::new();
+            for (index, piece) in pieces.into_iter().enumerate() {
+                values.push(Json::String(
+                    choice_value(options, piece, index == last)?.to_owned(),
+                ));
+            }
+            Some(Json::Array(values))
+        } else {
+            Some(Json::String(choice_value(options, text, true)?.to_owned()))
+        }
+    } else {
+        Some(Json::String(text.to_owned()))
+    }
+}
+
+/// Speech/text is data, not an instruction language. Reject partial, ambiguous,
+/// or conversational answers rather than guessing a user's selections.
+pub fn normalize(spec: &Spec, text: &str) -> Option<Json> {
+    if text
+        .chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        return None;
+    }
+    let fields = fields(spec);
+    let mut values = Map::new();
+    if fields.len() == 1 {
+        values.insert(fields[0].id.to_owned(), normalize_field(fields[0], text)?);
+    } else {
+        for segment in text.split(';') {
+            let (label, answer) = segment.split_once(':')?;
+            let name = folded(label);
+            let field = if let Some(field) = fields.iter().find(|field| field.id == name) {
+                *field
+            } else {
+                let mut matches = fields.iter().filter(|field| folded(field.label) == name);
+                let field = *matches.next()?;
+                if matches.next().is_some() {
+                    return None;
+                }
+                field
+            };
+            if values.contains_key(field.id) {
+                return None;
+            }
+            values.insert(field.id.to_owned(), normalize_field(field, answer)?);
+        }
+    }
+    validate_values(spec, &Json::Object(values)).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::confirmation::{Candidate, Collector};
+    use reagent::session_api::{BlockView, EntryContent};
+
+    fn choice(kind: &str) -> Json {
+        json!({"type":kind, "id":"color", "label":"Color", "options":[
+            {"value":"red", "label":"Red"}, {"value":"blue", "label":"Blue"}]})
+    }
+    fn arguments(components: Vec<Json>) -> Json {
+        json!({"spoken":"Please answer the question.", "components":components})
+    }
+    fn spec(components: Vec<Json>) -> Spec {
+        validate(&arguments(components)).unwrap()
+    }
+    fn input(id: &str, label: &str) -> Json {
+        json!({"type":"text_input", "id":id, "label":label})
+    }
+    fn bytes(text: &str) -> Json {
+        json!({"bytes":text.as_bytes(), "original_bytes":text.len(), "omitted_bytes":0})
+    }
+    fn entries(id: &str, args: Json) -> [EntryContent; 2] {
+        let outcome = answer(&args);
+        [serde_json::from_value(json!({"kind":"assistant", "omitted_blocks":0, "native_bytes_omitted":0,
+            "blocks":[{"kind":"tool_call", "call_id":bytes(id), "name":bytes("show_widget"), "arguments":bytes(&args.to_string())}]})).unwrap(),
+         serde_json::from_value(json!({"kind":"tool", "call_id":bytes(id), "name":bytes("show_widget"),
+            "outcome":{"ok":outcome.ok, "code":bytes("ok"), "message":bytes(&outcome.message), "data":bytes(&outcome.data.to_string()),
+            "workspace":bytes(""), "truncated":false, "effect":bytes("none"), "effect_unknown":false}})).unwrap()]
+    }
+    fn collected(entries: &[EntryContent], fallback: &str) -> Option<Candidate> {
+        let mut collector = Collector::default();
+        for entry in entries {
+            collector.record(entry);
+        }
+        collector.finish(fallback)
+    }
+
+    #[test]
+    fn all_component_shapes_round_trip_without_presentation_or_actions() {
+        let args = arguments(vec![
+            json!({"type":"text", "text":"Context"}),
+            json!({"type":"group", "label":"Questions", "components":[choice("buttons")]}),
+            {
+                let mut v = choice("single_choice");
+                v["id"] = json!("second");
+                v
+            },
+            {
+                let mut v = choice("multi_choice");
+                v["id"] = json!("third");
+                v
+            },
+            input("notes", "Notes"),
+        ]);
+        let spec = validate(&args).unwrap();
+        assert_eq!(serde_json::to_value(&spec).unwrap(), args);
+        assert!(answer(&args).ok);
+        assert_eq!(answer(&args).data["type"], "widget");
+        assert_eq!(answer(&args).data["version"], 1);
+        for key in [
+            "html", "css", "style", "layout", "url", "on_click", "action", "script", "required",
+        ] {
+            let mut hostile = args.clone();
+            hostile[key] = json!("attack");
+            assert!(validate(&hostile).is_err(), "top level {key}");
+            let mut hostile = args.clone();
+            hostile["components"][1][key] = json!("attack");
+            assert!(validate(&hostile).is_err(), "group {key}");
+            let mut hostile = args.clone();
+            hostile["components"][2][key] = json!("attack");
+            assert!(validate(&hostile).is_err(), "field {key}");
+            let mut hostile = args.clone();
+            hostile["components"][2]["options"][0][key] = json!("attack");
+            assert!(validate(&hostile).is_err(), "option {key}");
+        }
+    }
+
+    #[test]
+    fn missing_wrong_unknown_and_empty_shapes_are_errors() {
+        for args in [
+            Json::Null,
+            json!({}),
+            json!({"spoken":"?"}),
+            json!({"spoken":"?", "components":null}),
+            json!({"spoken":true, "components":[]}),
+            arguments(vec![]),
+            arguments(vec![json!({"type":"text", "text":"No field"})]),
+            arguments(vec![json!({"type":"slider", "id":"x", "label":"X"})]),
+            arguments(vec![json!({"type":"text_input", "id":"x"})]),
+            arguments(vec![json!({"type":"buttons", "id":"x", "label":"X"})]),
+            arguments(vec![
+                json!({"type":"group", "label":"Empty", "components":[]}),
+            ]),
+        ] {
+            assert!(validate(&args).is_err(), "{args}");
+            let outcome = answer(&args);
+            assert!(!outcome.ok);
+            assert!(outcome.data.is_null());
+            assert!(!outcome.message.is_empty());
+        }
+    }
+
+    #[test]
+    fn string_limits_count_utf8_and_reject_controls() {
+        for bad in ["", " \n\t", "x\0", "x\r", "x\u{7f}", "x\u{85}"] {
+            let mut args = arguments(vec![input("x", "X")]);
+            args["spoken"] = json!(bad);
+            assert!(validate(&args).is_err(), "spoken {bad:?}");
+            let mut args = arguments(vec![input("x", bad)]);
+            assert!(validate(&args).is_err(), "label {bad:?}");
+            args = arguments(vec![json!({"type":"text", "text":bad}), input("x", "X")]);
+            assert!(validate(&args).is_err(), "text {bad:?}");
+            let mut c = choice("buttons");
+            c["options"][0]["label"] = json!(bad);
+            assert!(validate(&arguments(vec![c])).is_err(), "option {bad:?}");
+        }
+        assert!(validate(&arguments(vec![input("x", &"é".repeat(128))])).is_ok());
+        assert!(validate(&arguments(vec![input("x", &"é".repeat(129))])).is_err());
+        assert!(validate(&arguments(vec![
+            json!({"type":"text", "text":"é".repeat(512)}),
+            input("x", "X")
+        ]))
+        .is_ok());
+        assert!(validate(&arguments(vec![
+            json!({"type":"text", "text":"é".repeat(513)}),
+            input("x", "X")
+        ]))
+        .is_err());
+        let mut args = arguments(vec![input("x", "X")]);
+        args["spoken"] = json!("é".repeat(1024));
+        assert!(validate(&args).is_ok());
+        args["spoken"] = json!("é".repeat(1025));
+        assert!(validate(&args).is_err());
+        assert!(validate(&arguments(vec![input("x", "Line\nwith\ttab")])).is_ok());
+    }
+
+    #[test]
+    fn identifiers_and_options_are_strict_and_globally_unique() {
+        for id in ["", "A", "1abc", "_abc", "a.b", "a b", "é", &"a".repeat(33)] {
+            assert!(validate(&arguments(vec![input(id, "X")])).is_err(), "{id}");
+            let mut c = choice("buttons");
+            c["options"][0]["value"] = json!(id);
+            assert!(validate(&arguments(vec![c])).is_err(), "{id}");
+        }
+        assert!(validate(&arguments(vec![
+            input(&"a".repeat(32), "X"),
+            input("a_1-2", "Y")
+        ]))
+        .is_ok());
+        assert!(validate(&arguments(vec![
+            input("same", "X"),
+            json!({"type":"group", "label":"G", "components":[input("same", "Y")]})
+        ]))
+        .is_err());
+        for key in ["value", "label"] {
+            let mut c = choice("buttons");
+            c["options"][1][key] = c["options"][0][key].clone();
+            assert!(validate(&arguments(vec![c])).is_err());
+        }
+        let mut c = choice("buttons");
+        c["options"][1]["label"] = json!(" rED ");
+        assert!(validate(&arguments(vec![c])).is_err());
+        let mut c = choice("buttons");
+        c["options"][0]["label"] = json!("É");
+        c["options"][1]["label"] = json!("é");
+        assert!(validate(&arguments(vec![c])).is_err());
+        for count in [0, 1, 9] {
+            let mut c = choice("buttons");
+            c["options"] = json!((0..count)
+                .map(|i| json!({"value":format!("o{i}"), "label":format!("Option {i}")}))
+                .collect::<Vec<_>>());
+            assert!(validate(&arguments(vec![c])).is_err());
+        }
+        let mut c = choice("buttons");
+        c["options"] = json!((0..8)
+            .map(|i| json!({"value":format!("o{i}"), "label":format!("Option {i}")}))
+            .collect::<Vec<_>>());
+        assert!(validate(&arguments(vec![c])).is_ok());
+    }
+
+    #[test]
+    fn total_component_field_and_group_depth_limits() {
+        let mut components = vec![input("x", "X")];
+        components.extend((0..31).map(|_| json!({"type":"text", "text":"T"})));
+        assert!(validate(&arguments(components.clone())).is_ok());
+        components.push(json!({"type":"text", "text":"T"}));
+        assert!(validate(&arguments(components)).is_err());
+        assert!(validate(&arguments(
+            (0..12)
+                .map(|i| input(&format!("f{i}"), &format!("F{i}")))
+                .collect()
+        ))
+        .is_ok());
+        assert!(validate(&arguments(
+            (0..13)
+                .map(|i| input(&format!("f{i}"), &format!("F{i}")))
+                .collect()
+        ))
+        .is_err());
+        let mut nested = input("x", "X");
+        for depth in 1..=4 {
+            nested = json!({"type":"group", "label":"G", "components":[nested]});
+            assert_eq!(
+                validate(&arguments(vec![nested.clone()])).is_ok(),
+                depth <= 3
+            );
+        }
+        // Group containers themselves count toward the total.
+        let components = vec![json!({"type":"group", "label":"G", "components":
+            (0..32).map(|i| if i == 0 { input("x", "X") } else { json!({"type":"text", "text":"T"}) }).collect::<Vec<_>>()})];
+        assert!(validate(&arguments(components)).is_err());
+    }
+
+    #[test]
+    fn complete_fallback_always_appends_content_and_instructions() {
+        let s = spec(vec![
+            json!({"type":"text", "text":"Important context"}),
+            json!({"type":"group", "label":"Details", "components":[choice("multi_choice"), input("notes", "Notes")]}),
+        ]);
+        let fallback = fallback(&s);
+        for required in [
+            "Please answer the question.",
+            "Important context",
+            "Details",
+            "Color (color):",
+            "Red (red)",
+            "Blue (blue)",
+            "Select any; separate spoken choices with commas, or say none.",
+            "Notes (notes):",
+            "field_id: answer; field_id: answer",
+            "Use the field IDs shown in parentheses.",
+            "All fields are required",
+        ] {
+            assert!(fallback.contains(required), "missing {required}");
+        }
+    }
+
+    #[test]
+    fn escaped_arguments_and_results_never_exceed_observation_cap() {
+        for unit in ["a", "é", "\"", "\\", "a\n", "a\t"] {
+            for count in [10, 900, 1000, 1024, 1500, 2048] {
+                let mut args = arguments(vec![input("x", "X")]);
+                args["spoken"] = json!(unit.repeat(count));
+                let output = answer(&args);
+                if output.ok {
+                    assert!(args.to_string().len() <= MAX_BYTES);
+                    assert!(output.data.to_string().len() <= MAX_BYTES);
+                }
+            }
+        }
+        // The arguments fit but appending canonical labels can push the result over the cap.
+        let mut args = arguments(vec![input("x", &"\"".repeat(256))]);
+        args["spoken"] = json!("\"".repeat(1740));
+        assert!(args.to_string().len() <= MAX_BYTES);
+        assert!(validate(&args).unwrap_err().contains("tool-result"));
+        args["spoken"] = json!(" ".repeat(4096));
+        assert!(!answer(&args).ok);
+    }
+
+    #[test]
+    fn submitted_values_are_complete_exact_typed_and_canonical() {
+        let s = spec(vec![choice("multi_choice"), input("name", "Name"), {
+            let mut c = choice("single_choice");
+            c["id"] = json!("second");
+            c
+        }]);
+        assert_eq!(
+            validate_values(
+                &s,
+                &json!({"color":["blue", "red"], "name":" Ada ", "second":"blue"})
+            )
+            .unwrap(),
+            json!({"color":["red", "blue"], "name":"Ada", "second":"blue"})
+        );
+        assert!(validate_values(&s, &json!({"color":[], "name":"Ada", "second":"red"})).is_ok());
+        for bad in [
+            Json::Null,
+            json!([]),
+            json!({}),
+            json!({"color":[], "name":"Ada"}),
+            json!({"color":[], "name":"Ada", "second":"red", "action":"run"}),
+            json!({"color":["red", "red"], "name":"Ada", "second":"red"}),
+            json!({"color":["unknown"], "name":"Ada", "second":"red"}),
+            json!({"color":[true], "name":"Ada", "second":"red"}),
+            json!({"color":"red", "name":"Ada", "second":"red"}),
+            json!({"color":[], "name":5, "second":"red"}),
+            json!({"color":[], "name":" ", "second":"red"}),
+            json!({"color":[], "name":"bad\r", "second":"red"}),
+            json!({"color":[], "name":"Ada", "second":"Red"}),
+            json!({"color":[], "name":"Ada", "second":["red"]}),
+        ] {
+            assert!(validate_values(&s, &bad).is_err(), "{bad}");
+        }
+        let s = spec(vec![input("x", "X")]);
+        assert!(validate_values(&s, &json!({"x":"é".repeat(1024)})).is_ok());
+        assert!(validate_values(&s, &json!({"x":"é".repeat(1025)})).is_err());
+    }
+
+    #[test]
+    fn complete_answer_limit_counts_serialized_bytes_and_normalization_obeys_it() {
+        let s = spec(
+            (0..8)
+                .map(|i| input(&format!("f{i}"), &format!("F{i}")))
+                .collect(),
+        );
+        let mut values = Map::new();
+        for i in 0..8 {
+            values.insert(
+                format!("f{i}"),
+                json!("a".repeat(if i == 7 { 1983 } else { 2048 })),
+            );
+        }
+        let at_limit = Json::Object(values.clone());
+        assert_eq!(at_limit.to_string().len(), MAX_ANSWER_BYTES);
+        assert_eq!(validate_values(&s, &at_limit), Ok(at_limit.clone()));
+        let spoken = values
+            .iter()
+            .map(|(id, value)| format!("{id}:{}", value.as_str().unwrap()))
+            .collect::<Vec<_>>()
+            .join("; ");
+        assert_eq!(normalize(&s, &spoken), Some(at_limit));
+        values.insert("f7".into(), json!("a".repeat(1984)));
+        let over_limit = Json::Object(values);
+        assert_eq!(over_limit.to_string().len(), MAX_ANSWER_BYTES + 1);
+        assert!(validate_values(&s, &over_limit)
+            .unwrap_err()
+            .contains("16384-byte"));
+        assert_eq!(normalize(&s, &format!("{spoken}a")), None);
+        // Do not trim away bytes from the final field before enforcing its text limit.
+        let text_fields = spec(vec![input("a", "A"), input("b", "B")]);
+        let text = format!("a:x; b:{}", "a".repeat(2048));
+        assert!(normalize(&text_fields, &text).is_some());
+        assert_eq!(normalize(&text_fields, &format!("{text} ")), None);
+
+        let s = spec(
+            (0..4)
+                .map(|i| input(&format!("f{i}"), &format!("F{i}")))
+                .collect(),
+        );
+        let escaped = Json::Object(
+            (0..4)
+                .map(|i| (format!("f{i}"), json!("\\".repeat(2048))))
+                .collect(),
+        );
+        assert!(escaped.to_string().len() > MAX_ANSWER_BYTES);
+        assert!(validate_values(&s, &escaped).is_err());
+        let spoken = (0..4)
+            .map(|i| format!("f{i}:{}", "\\".repeat(2048)))
+            .collect::<Vec<_>>()
+            .join("; ");
+        assert_eq!(normalize(&s, &spoken), None);
+    }
+
+    #[test]
+    fn empty_multi_choice_has_a_reserved_spoken_answer() {
+        let s = spec(vec![choice("multi_choice")]);
+        for text in ["none", " NONE ", "None.", "none!", "none?"] {
+            assert_eq!(normalize(&s, text), Some(json!({"color":[]})), "{text}");
+        }
+        for text in [
+            "none!!",
+            "none !",
+            "none, red",
+            "none please",
+            "none\r",
+            "none\0",
+        ] {
+            assert_eq!(normalize(&s, text), None, "{text:?}");
+        }
+        assert_eq!(
+            validate_values(&s, &json!({"color":[]})),
+            Ok(json!({"color":[]}))
+        );
+        let s = spec(vec![choice("multi_choice"), input("notes", "Notes")]);
+        assert_eq!(
+            normalize(&s, "color: none; notes: none!"),
+            Some(json!({"color":[], "notes":"none!"}))
+        );
+        for key in ["value", "label"] {
+            let mut c = choice("multi_choice");
+            c["options"][0][key] = json!(if key == "label" { " NoNe " } else { "none" });
+            assert!(validate(&arguments(vec![c]))
+                .unwrap_err()
+                .contains("reserves"));
+        }
+        for label in ["None!", "None.", "None?", " \tNoNe!\n "] {
+            let mut c = choice("multi_choice");
+            c["options"][0]["label"] = json!(label);
+            assert!(
+                validate(&arguments(vec![c]))
+                    .unwrap_err()
+                    .contains("reserves"),
+                "{label:?}"
+            );
+        }
+        for label in ["None!!", "None !", "None of these"] {
+            let mut c = choice("multi_choice");
+            c["options"][0]["label"] = json!(label);
+            let s = spec(vec![c]);
+            assert_eq!(
+                normalize(&s, label),
+                Some(json!({"color":["red"]})),
+                "{label}"
+            );
+        }
+        // A single-selection control can offer an actual "none" option.
+        for kind in ["buttons", "single_choice"] {
+            let mut c = choice(kind);
+            c["options"][0] = json!({"value":"none", "label":"None"});
+            let s = spec(vec![c]);
+            assert_eq!(normalize(&s, "none!"), Some(json!({"color":"none"})));
+            assert!(validate_values(&s, &json!({"color":[]})).is_err());
+        }
+    }
+
+    #[test]
+    fn normalization_matches_only_complete_choice_labels_or_values() {
+        for kind in ["buttons", "single_choice"] {
+            let s = spec(vec![choice(kind)]);
+            for text in ["red", " RED ", "Red.", "red!", "red?"] {
+                assert_eq!(normalize(&s, text), Some(json!({"color":"red"})), "{text}");
+            }
+            for text in [
+                "r",
+                "red please",
+                "red or blue",
+                "red, blue",
+                "red!!",
+                "\"red\"",
+                "",
+                "red !",
+            ] {
+                assert_eq!(normalize(&s, text), None, "{text}");
+            }
+        }
+        let mut c = choice("single_choice");
+        c["options"][0]["label"] = json!("Bright Red");
+        let s = spec(vec![c]);
+        assert_eq!(normalize(&s, "bright red!"), Some(json!({"color":"red"})));
+        assert_eq!(normalize(&s, "red"), Some(json!({"color":"red"})));
+        let s = spec(vec![choice("multi_choice")]);
+        assert_eq!(
+            normalize(&s, "BLUE, Red."),
+            Some(json!({"color":["red","blue"]}))
+        );
+        assert_eq!(normalize(&s, "blue"), Some(json!({"color":["blue"]})));
+        for text in [
+            "red and blue",
+            "red, red",
+            "red,",
+            "red, unknown",
+            ",red",
+            "red!, blue",
+        ] {
+            assert_eq!(normalize(&s, text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn normalization_prioritizes_values_then_exact_labels_before_punctuation() {
+        for kind in ["buttons", "single_choice", "multi_choice"] {
+            let mut c = choice(kind);
+            c["options"][0]["label"] = json!("blue");
+            c["options"][1]["label"] = json!("red");
+            let s = spec(vec![c]);
+            for (text, value) in [("BLUE", "blue"), ("red", "red"), ("blue!", "blue")] {
+                let value = if kind == "multi_choice" {
+                    json!([value])
+                } else {
+                    json!(value)
+                };
+                assert_eq!(
+                    normalize(&s, text),
+                    Some(json!({"color":value})),
+                    "{kind}: {text}"
+                );
+            }
+        }
+        let mut c = choice("buttons");
+        c["options"][0]["label"] = json!("Blue!");
+        let s = spec(vec![c]);
+        assert_eq!(normalize(&s, "Blue!"), Some(json!({"color":"red"})));
+        assert_eq!(normalize(&s, "Blue?"), Some(json!({"color":"blue"})));
+        // Even a malformed in-memory spec cannot turn duplicate labels into a guess.
+        let mut s = spec(vec![choice("buttons")]);
+        if let Component::Buttons { options, .. } = &mut s.components[0] {
+            options[0].label = "Same".into();
+            options[1].label = "same".into();
+        }
+        assert_eq!(normalize(&s, "same"), None);
+        assert_eq!(normalize(&s, "same!"), None);
+        assert_eq!(normalize(&s, "red"), Some(json!({"color":"red"})));
+    }
+
+    #[test]
+    fn field_ids_escape_duplicate_labels_delimiters_and_cross_aliases() {
+        let s = spec(vec![input("a", "Same"), input("b", "same")]);
+        assert_eq!(normalize(&s, "Same: one; same: two"), None);
+        assert_eq!(
+            normalize(&s, "A: one; b: two"),
+            Some(json!({"a":"one", "b":"two"}))
+        );
+        let s = spec(vec![input("a", "Name: first; last"), input("b", "a")]);
+        assert_eq!(
+            normalize(&s, "a: Ada; b: Lovelace"),
+            Some(json!({"a":"Ada", "b":"Lovelace"}))
+        );
+        assert!(fallback(&s).contains("Name: first; last (a):"));
+        assert!(fallback(&s).contains("a (b):"));
+        let s = spec(vec![input("a", "b"), input("b", "a")]);
+        assert_eq!(
+            normalize(&s, "a: one; b: two"),
+            Some(json!({"a":"one", "b":"two"}))
+        );
+    }
+
+    #[test]
+    fn normalization_handles_required_multifield_answers_without_partial_binding() {
+        let s = spec(vec![choice("single_choice"), input("notes", "Notes")]);
+        let expected = json!({"color":"blue", "notes":"Keep punctuation!"});
+        assert_eq!(
+            normalize(&s, "Notes: Keep punctuation!; Color: BLUE."),
+            Some(expected.clone())
+        );
+        assert_eq!(validate_values(&s, &expected), Ok(expected));
+        for text in [
+            "blue",
+            "Color: blue",
+            "Notes: hi",
+            "Color: blue; Unknown: hi",
+            "Color: blue; Color: red",
+            "Color: blue; Notes: ",
+            "Color: blue; Notes: hi;",
+            "Color: blue; Notes: hi; Notes: again",
+        ] {
+            assert_eq!(normalize(&s, text), None, "{text}");
+        }
+        let s = spec(vec![input("text", "Text")]);
+        assert_eq!(
+            normalize(&s, "  A whole utterance: keep; punctuation!  "),
+            Some(json!({"text":"A whole utterance: keep; punctuation!"}))
+        );
+        assert_eq!(normalize(&s, " \n\t"), None);
+        assert_eq!(normalize(&s, "bad\rcontrol"), None);
+        assert_eq!(normalize(&s, "answer\r"), None);
+        assert_eq!(normalize(&s, &format!("{}answer", " ".repeat(2048))), None);
+    }
+
+    #[test]
+    fn schema_is_strict_finite_and_has_the_same_group_bound() {
+        let schema = schema();
+        assert_eq!(schema["additionalProperties"], false);
+        assert!(!schema.to_string().contains("$ref"));
+        let mut component = &schema["properties"]["components"]["items"];
+        for depth in 0..=MAX_GROUP_DEPTH {
+            // A real host call must survive the pinned decoder's typed-property walk.
+            assert_eq!(component["type"], "object");
+            assert_eq!(component["properties"]["type"]["type"], "string");
+            assert_eq!(component["additionalProperties"], false);
+            let variants = component["oneOf"].as_array().unwrap();
+            assert!(variants.iter().all(|v| v["additionalProperties"] == false));
+            assert_eq!(
+                variants
+                    .iter()
+                    .any(|v| v["properties"]["type"]["const"] == "group"),
+                depth < MAX_GROUP_DEPTH
+            );
+            if depth < MAX_GROUP_DEPTH {
+                component = &component["properties"]["components"]["items"];
+            } else {
+                assert!(component["properties"].get("components").is_none());
+            }
+        }
+        assert_eq!(schema["properties"]["components"]["maxItems"], 32);
+        assert!(schema.to_string().len() < 40000);
+    }
+
+    #[test]
+    fn collector_pairs_one_exact_success_and_deduplicates_observations() {
+        let args = arguments(vec![choice("buttons")]);
+        let s = validate(&args).unwrap();
+        let fallback = fallback(&s);
+        let entries = entries("a", args);
+        let mut collector = Collector::default();
+        for entry in &entries {
+            collector.record(entry);
+            collector.record(entry);
+        }
+        assert_eq!(
+            collector.finish(&fallback),
+            Some(Candidate {
+                call_id: "a".into(),
+                prompt: fallback.clone(),
+                spec: Some(s)
+            })
+        );
+        assert!(collector.finish("changed").is_none());
+        assert!(collector.finish(&format!(" {fallback}")).is_none());
+        assert!(collector.finish(&format!("{fallback}\n")).is_none());
+        assert!(collected(&entries[..1], &fallback).is_none());
+        assert!(collected(&entries[1..], &fallback).is_none());
+        for entry in self::entries("b", arguments(vec![choice("buttons")])) {
+            collector.record(&entry);
+        }
+        assert!(collector.finish(&fallback).is_none());
+    }
+
+    #[test]
+    fn collector_rejects_forgery_truncation_and_incomplete_projections() {
+        let args = arguments(vec![choice("buttons")]);
+        let fallback = fallback(&validate(&args).unwrap());
+        for mutate in 0..16 {
+            let mut entries = entries("a", args.clone());
+            if let EntryContent::Tool {
+                call_id,
+                name,
+                outcome,
+            } = &mut entries[1]
+            {
+                match mutate {
+                    0 => outcome.effect_unknown = true,
+                    1 => outcome.truncated = true,
+                    2 => outcome.data.omitted_bytes = 1,
+                    3 => outcome.data.original_bytes += 1,
+                    4 => {
+                        outcome.data.bytes = b"{}".to_vec();
+                        outcome.data.original_bytes = 2;
+                    }
+                    5 => outcome.ok = false,
+                    6 => name.bytes = b"other".to_vec(),
+                    7 => call_id.bytes = b"b".to_vec(),
+                    8 => outcome.workspace.omitted_bytes = 1,
+                    9 => outcome.message.omitted_bytes = 1,
+                    10 => outcome.code.omitted_bytes = 1,
+                    11 => outcome.effect.omitted_bytes = 1,
+                    12 => {
+                        outcome.message.bytes = b"forged".to_vec();
+                        outcome.message.original_bytes = 6;
+                    }
+                    _ => {}
+                }
+            }
+            if let EntryContent::Assistant {
+                omitted_blocks,
+                blocks,
+                ..
+            } = &mut entries[0]
+            {
+                if mutate == 13 {
+                    *omitted_blocks = 1;
+                }
+                if let BlockView::ToolCall {
+                    arguments, name, ..
+                } = &mut blocks[0]
+                {
+                    if mutate == 14 {
+                        arguments.omitted_bytes = 1;
+                    }
+                    if mutate == 15 {
+                        name.original_bytes += 1;
+                    }
+                }
+            }
+            assert!(
+                collected(&entries, &fallback).is_none(),
+                "mutation {mutate}"
+            );
+        }
+    }
+
+    #[test]
+    fn collector_ignores_failed_attempts_but_rejects_conflicting_ids_and_raw_oversize() {
+        let args = arguments(vec![choice("buttons")]);
+        let fallback = fallback(&validate(&args).unwrap());
+        let mut collector = Collector::default();
+        for entry in entries("bad", arguments(vec![]))
+            .into_iter()
+            .chain(entries("good", args.clone()))
+        {
+            collector.record(&entry);
+        }
+        assert!(collector.finish(&fallback).is_some());
+        let mut conflicting = args.clone();
+        conflicting["spoken"] = json!("Changed");
+        for entry in entries("good", conflicting) {
+            collector.record(&entry);
+        }
+        assert!(collector.finish(&fallback).is_none());
+        // Even an invalid attempt cannot reuse the successful call's identity.
+        for failed_first in [true, false] {
+            let mut collector = Collector::default();
+            let failed = entries("same", arguments(vec![]));
+            let good = entries("same", args.clone());
+            let ordered = if failed_first {
+                [failed, good]
+            } else {
+                [good, failed]
+            };
+            for entry in ordered.into_iter().flatten() {
+                collector.record(&entry);
+            }
+            assert!(collector.finish(&fallback).is_none());
+        }
+        // A failed outcome cannot contradict a successful result under the same ID.
+        let mut duplicate = entries("duplicate", args.clone());
+        let mut collector = Collector::default();
+        for entry in &duplicate {
+            collector.record(entry);
+        }
+        if let EntryContent::Tool { outcome, .. } = &mut duplicate[1] {
+            outcome.ok = false;
+        }
+        collector.record(&duplicate[1]);
+        assert!(collector.finish(&fallback).is_none());
+        let mut entries = entries("raw", args);
+        if let EntryContent::Assistant { blocks, .. } = &mut entries[0] {
+            if let BlockView::ToolCall { arguments, .. } = &mut blocks[0] {
+                arguments.bytes.extend(vec![b' '; MAX_BYTES]);
+                arguments.original_bytes = arguments.bytes.len() as u64;
+            }
+        }
+        assert!(collected(&entries, &fallback).is_none());
+    }
+}

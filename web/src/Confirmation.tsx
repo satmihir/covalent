@@ -1,8 +1,9 @@
 import { useId, useRef } from "react";
-import type { ConfirmationAttempt, ConfirmationValue, ConfirmationWidget } from "./confirmation";
+import type { ConfirmationAttempt, ConfirmationValue, ConversationWidget } from "./confirmation";
+import { WidgetForm } from "./WidgetForm";
 
 type Props = {
-  widget: ConfirmationWidget;
+  widget: ConversationWidget;
   disabledReason?: string;
   attempt?: ConfirmationAttempt;
   onAnswer: (value: ConfirmationValue) => void;
@@ -16,16 +17,16 @@ export function Confirmation({ widget, disabledReason, attempt, onAnswer, onChec
   const pending = widget.state === "pending";
   const sending = attempt?.state === "sending" || widget.state === "submitting";
   const disabled = !pending || !!disabledReason || !!attempt;
-  const text = widget.state === "resolved" ? `Answered ${widget.response?.value === "yes" ? "Yes" : "No"}`
+  const text = widget.state === "resolved" ? (widget.type === "widget" ? "Answer submitted." : `Answered ${widget.response?.value === "yes" ? "Yes" : "No"}`)
     : widget.state === "stale" ? "This question is no longer active."
     : widget.state === "unresolved" ? "Your answer may have been sent. Check the conversation before trying again."
     : sending ? "Sending answer…"
     : attempt?.state === "checking" ? "Your answer may have been sent. Check its status before trying again."
-    : disabledReason || "You can also reply Yes or No.";
+    : disabledReason || (widget.type === "widget" ? "Complete every field, or reply using its field ID or label." : "You can also reply Yes or No.");
   return (
     <section className="confirmation">
-      <p className="confirmation-prompt" id={`${id}-prompt`}>{widget.prompt}</p>
-      <div role="group" aria-labelledby={`${id}-prompt`} aria-describedby={`${id}-status${attempt?.error ? ` ${id}-error` : ""}`}>
+      <p className="confirmation-prompt" id={`${id}-prompt`}>{widget.type === "widget" ? widget.spec.spoken : widget.prompt}</p>
+      {widget.type === "widget" ? <WidgetForm key={widget.id} widget={widget} disabled={disabled} promptId={`${id}-prompt`} statusId={`${id}-status`} status={status} onAnswer={onAnswer} /> : <div role="group" aria-labelledby={`${id}-prompt`} aria-describedby={`${id}-status${attempt?.error ? ` ${id}-error` : ""}`}>
         {(["yes", "no"] as const).map((value) => (
           <button type="button" key={value} disabled={disabled} onClick={(event) => {
             // A local keyboard action retains a focus destination when its button disables.
@@ -33,7 +34,7 @@ export function Confirmation({ widget, disabledReason, attempt, onAnswer, onChec
             onAnswer(value);
           }}>{value === "yes" ? "Yes" : "No"}</button>
         ))}
-      </div>
+      </div>}
       <p id={`${id}-status`} ref={status} className="confirmation-status" role="status" tabIndex={-1}>{text}</p>
       {attempt?.error && <p id={`${id}-error`} className="confirmation-error">{attempt.error}</p>}
       {pending && !disabledReason && attempt?.state === "retry" && (

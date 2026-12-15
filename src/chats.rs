@@ -115,6 +115,7 @@ impl Launch {
         }
         instructions.push_str(crate::tools::CODING);
         instructions.push_str(confirmation::PROMPT);
+        instructions.push_str(crate::widget::PROMPT);
         // An absolute setting opts in. Do not run the CLI just to describe a tool.
         let claude_code_configured = std::env::var_os("COVALENT_CLAUDE_CODE")
             .is_some_and(|path| std::path::Path::new(&path).is_absolute());
@@ -613,14 +614,15 @@ impl Chats {
         request_id: &str,
         value: AnswerValue,
     ) -> Result<Vec<Message>, Failure> {
-        let text = match value {
-            AnswerValue::Yes => "Yes",
-            AnswerValue::No => "No",
+        let text = match &value {
+            AnswerValue::Yes => "Yes".to_owned(),
+            AnswerValue::No => "No".to_owned(),
+            AnswerValue::Fields(fields) => fields.to_string(),
         };
         self.send_inner(
             chat_id,
             request_id,
-            text,
+            &text,
             false,
             &[],
             Target::Id(widget_id.into()),
@@ -712,18 +714,39 @@ impl Chats {
                 "request_id is already in use",
             ));
         }
-        let value = attachments
-            .is_empty()
-            .then(|| confirmation::normalize(text))
-            .flatten();
+        let active = self.store.lock().unwrap().active_confirmation(chat_id)?;
+        let observed = match &target {
+            Target::Id(id) => Some(
+                self.store
+                    .lock()
+                    .unwrap()
+                    .confirmation(chat_id, id)?
+                    .ok_or_else(|| Failure::new(404, "not_found", "Question widget not found."))?,
+            ),
+            _ => active.clone(),
+        };
+        let value = if let Some(button) = &button {
+            Some(
+                observed
+                    .as_ref()
+                    .ok_or_else(|| Failure::new(404, "not_found", "Question widget not found."))?
+                    .validate_value(button)
+                    .map_err(|message| Failure::new(400, "invalid_argument", &message))?,
+            )
+        } else if attachments.is_empty() {
+            observed
+                .as_ref()
+                .map_or_else(|| confirmation::normalize(text), |w| w.normalize(text))
+        } else {
+            None
+        };
         if !matches!(target, Target::Absent) && (value.is_none() || !attachments.is_empty()) {
             return Err(Failure::new(
                 400,
                 "invalid_argument",
-                "Only an unattached Yes/No reply can bind a question.",
+                "Only an unattached, unambiguous answer to all fields can bind a question. Use the displayed field labels and options.",
             ));
         }
-        let active = self.store.lock().unwrap().active_confirmation(chat_id)?;
         let answering = match &target {
             Target::Id(id) => {
                 let widget = self
@@ -746,7 +769,7 @@ impl Chats {
         };
         if let Some(widget) = &answering {
             if widget.state != "pending" {
-                return Err(confirmation_failure(widget, value));
+                return Err(confirmation_failure(widget, value.clone()));
             }
             let latest = messages.iter().rev().find(|m| m.role != "notice");
             if !latest.is_some_and(|m| {
@@ -845,7 +868,7 @@ impl Chats {
                     chat_id,
                     &widget.id,
                     request_id,
-                    value.unwrap(),
+                    value.clone().unwrap(),
                     answer_source,
                     text,
                     spoken,
@@ -919,7 +942,7 @@ impl Chats {
             widget: None,
             confirmation_response: answering.as_ref().map(|widget| confirmation::Answer {
                 widget_id: widget.id.clone(),
-                value: value.unwrap(),
+                value: value.clone().unwrap(),
                 source: answer_source,
             }),
         };
@@ -1086,6 +1109,11 @@ impl Chats {
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_session(&self, chat_id: &str) -> SessionApi {
+        self.session(chat_id).unwrap()
     }
 
     fn session(&self, chat_id: &str) -> Result<SessionApi, Failure> {
@@ -1277,10 +1305,9 @@ impl Chats {
         crate::activity::stop(&mut activity);
         let candidate = if status == "complete"
             && !refused
-            && activity
-                .iter()
-                .any(|a| a.tool == "show_confirmation" && a.state == "done")
-        {
+            && activity.iter().any(|a| {
+                matches!(a.tool.as_str(), "show_confirmation" | "show_widget") && a.state == "done"
+            }) {
             read_confirmation(api, run, widget_entries, &text)
         } else {
             None
@@ -1313,18 +1340,27 @@ impl Chats {
         reply.images = images;
         reply.activity = activity;
         if let Some(candidate) = candidate {
-            reply.text = confirmation::fallback(&candidate.prompt);
+            reply.text = candidate.spec.as_ref().map_or_else(
+                || confirmation::fallback(&candidate.prompt),
+                crate::widget::fallback,
+            );
             let archived = store
                 .chat(chat_id)
                 .ok()
                 .flatten()
                 .is_none_or(|chat| chat.archived_at_ms.is_some());
             reply.widget = Some(confirmation::Widget {
-                kind: "confirmation".into(),
+                kind: if candidate.spec.is_some() {
+                    "widget"
+                } else {
+                    "confirmation"
+                }
+                .into(),
                 version: 1,
                 id: reagent::types::new_id(),
                 revision: 1,
                 prompt: candidate.prompt,
+                spec: candidate.spec,
                 source_call_id: candidate.call_id,
                 message_id: reply.id.clone(),
                 state: if superseded || archived {
@@ -1652,7 +1688,7 @@ fn confirmation_failure(widget: &confirmation::Widget, value: Option<AnswerValue
                 && widget
                     .response
                     .as_ref()
-                    .is_some_and(|r| Some(r.value) != value) =>
+                    .is_some_and(|r| Some(&r.value) != value.as_ref()) =>
         {
             (
                 "widget_answer_conflict",

@@ -9,10 +9,11 @@ export const chat: Chat = {
 export const PROMPT = "Would you like a shorter version of that explanation?";
 export const WIDGET = "confirm-17";
 export type Widget = {
-  type: "confirmation"; version: number; id: string; revision: number; prompt: string;
+  type: "confirmation" | "widget"; version: number; id: string; revision: number; prompt: string;
+  spec?: { spoken: string; components: unknown[] };
   state: "pending" | "submitting" | "resolved" | "stale" | "unresolved";
   response: null | {
-    request_id: string; value: "yes" | "no"; source: "button" | "text" | "voice";
+    request_id: string; value: "yes" | "no" | Record<string, string | string[]>; source: "button" | "text" | "voice";
     user_message_id: string | null; reply_message_id: string | null;
   };
   reason: string | null;
@@ -69,9 +70,9 @@ export class ConfirmationFixture {
     const answer = clicked ? value : target ? String(text).replace(/[.!?]$/, "").toLowerCase() : null;
     const user = message({
       id: String(requestId), role: "user", widget: undefined,
-      text: clicked ? (value === "yes" ? "Yes" : "No") : String(text),
+      text: clicked ? (typeof value === "object" ? JSON.stringify(value) : value === "yes" ? "Yes" : "No") : String(text),
     });
-    if (answer === "yes" || answer === "no") {
+    if (answer === "yes" || answer === "no" || (clicked && answer !== null && typeof answer === "object" && !Array.isArray(answer))) {
       this.messages = this.messages.map((row) => {
         const current = row.widget as Widget | undefined;
         if (current?.id !== (clicked ? decodeURIComponent(posted.path.split("/")[5]) : target)) return row;

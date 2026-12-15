@@ -108,7 +108,9 @@ putting something in front of it, and then these matter:
 The backend is one Rust binary that embeds re:agent as a library through its
 Session API; the frontend is a small React app it serves. Each chat is a
 re:agent Session. Covalent keeps the displayed transcript and titles in its
-own SQLite file.
+own SQLite file. New chats can ask questions through fixed, voice-accessible
+[declarative widgets](docs/reagent-widget-tool.md); the tool is exclusive to
+Covalent's embedded re:agent runtime, not Claude Code or detached coding CLIs.
 
 Copyright 2026 Mihir Sathe. Covalent is licensed under the
 [Apache License 2.0](LICENSE).

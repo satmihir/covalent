@@ -568,7 +568,7 @@ async fn respond(
             return Err(Failure::new(
                 400,
                 "invalid_argument",
-                "Expected a request_id and a yes/no value only.",
+                "Expected a request_id and a value (yes/no or a widget field object) only.",
             ))
         }
     };
@@ -624,6 +624,7 @@ mod tests {
     use tower::ServiceExt;
 
     include!("confirmation_http_tests.rs");
+    include!("widget_http_tests.rs");
 
     const CHILD: &str = "COVALENT_TEST_CHILD";
 

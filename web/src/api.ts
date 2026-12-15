@@ -1,3 +1,5 @@
+import type { ConfirmationValue } from "./confirmation";
+
 export type Chat = {
   id: string;
   title: string | null;
@@ -89,7 +91,7 @@ export type Message = {
   attachments: Attachment[];
   /** Validated at the rendering boundary; future or malformed widgets stay text only. */
   widget?: unknown;
-  confirmation_response?: { widget_id: string; value: "yes" | "no"; source: "button" | "text" | "voice" };
+  confirmation_response?: { widget_id: string; value: ConfirmationValue; source: "button" | "text" | "voice" };
   /** Local-only protocol conflict: refresh, but never enable ambiguous controls. */
   widgetConflict?: boolean;
 };
@@ -240,7 +242,7 @@ export const api = {
       attachments,
       ...(confirmationId !== undefined ? { confirmation_id: confirmationId } : {}),
     }).then((d) => d.messages),
-  respond: (chatId: string, widgetId: string, requestId: string, value: "yes" | "no") =>
+  respond: (chatId: string, widgetId: string, requestId: string, value: ConfirmationValue) =>
     request<{ messages: Message[]; response_request_id: string }>("POST", `/api/chats/${encodeURIComponent(chatId)}/widgets/${encodeURIComponent(widgetId)}/responses`, {
       request_id: requestId,
       value,

@@ -11,23 +11,48 @@ pub const PROMPT: &str = "\n\nWhen one ordinary Yes/No conversation answer is us
     fallback_text and wait for the next user message. Ask open-ended questions normally. \
     This is not a tool approval: never use it for workspace, trust, or permission requests.";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {
     Yes,
     No,
+    Fields(Json),
 }
 impl Value {
-    pub fn as_str(self) -> &'static str {
+    /// Durable legacy strings or the complete canonical field object as JSON.
+    pub fn as_str(&self) -> String {
         match self {
-            Self::Yes => "yes",
-            Self::No => "no",
+            Self::Yes => "yes".into(),
+            Self::No => "no".into(),
+            Self::Fields(fields) => fields.to_string(),
         }
     }
-    pub fn text(self) -> &'static str {
+    pub fn text(&self) -> String {
         match self {
-            Self::Yes => "Yes",
-            Self::No => "No",
+            Self::Yes => "Yes".into(),
+            Self::No => "No".into(),
+            Self::Fields(fields) => fields.to_string(),
+        }
+    }
+}
+impl Serialize for Value {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Yes => s.serialize_str("yes"),
+            Self::No => s.serialize_str("no"),
+            Self::Fields(fields) if fields.is_object() => fields.serialize(s),
+            Self::Fields(_) => Err(serde::ser::Error::custom("widget answers must be objects")),
+        }
+    }
+}
+impl<'de> Deserialize<'de> for Value {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match Json::deserialize(d)? {
+            Json::String(value) if value == "yes" => Ok(Self::Yes),
+            Json::String(value) if value == "no" => Ok(Self::No),
+            value @ Json::Object(_) => Ok(Self::Fields(value)),
+            _ => Err(serde::de::Error::custom(
+                "expected yes, no, or a widget field object",
+            )),
         }
     }
 }
@@ -97,6 +122,8 @@ pub struct Widget {
     pub id: String,
     pub revision: u64,
     pub prompt: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spec: Option<crate::widget::Spec>,
     pub state: String,
     pub response: Option<Response>,
     pub reason: Option<String>,
@@ -104,6 +131,32 @@ pub struct Widget {
     pub message_id: String,
     #[serde(skip)]
     pub source_call_id: String,
+}
+impl Widget {
+    pub fn normalize(&self, text: &str) -> Option<Value> {
+        match &self.spec {
+            Some(spec) if self.kind == "widget" => {
+                crate::widget::normalize(spec, text).map(Value::Fields)
+            }
+            None if self.kind == "confirmation" => normalize(text),
+            _ => None,
+        }
+    }
+    pub fn validate_value(&self, value: &Value) -> Result<Value, String> {
+        match (&self.spec, value) {
+            (Some(spec), Value::Fields(fields)) if self.kind == "widget" => {
+                crate::widget::validate_values(spec, fields).map(Value::Fields)
+            }
+            (None, Value::Yes | Value::No) if self.kind == "confirmation" => Ok(value.clone()),
+            _ => Err("answer does not match the question".into()),
+        }
+    }
+    pub fn fallback(&self) -> String {
+        match &self.spec {
+            Some(spec) => crate::widget::fallback(spec),
+            None => fallback(&self.prompt),
+        }
+    }
 }
 #[derive(Clone, Debug)]
 pub struct Receipt {
@@ -116,6 +169,23 @@ pub struct Receipt {
 pub struct Candidate {
     pub call_id: String,
     pub prompt: String,
+    pub spec: Option<crate::widget::Spec>,
+}
+impl Candidate {
+    pub fn fallback(&self) -> String {
+        self.spec
+            .as_ref()
+            .map(crate::widget::fallback)
+            .unwrap_or_else(|| fallback(&self.prompt))
+    }
+    fn outcome(&self) -> HostToolOutcome {
+        match &self.spec {
+            Some(spec) => crate::widget::answer(
+                &serde_json::to_value(spec).expect("serializable widget spec"),
+            ),
+            None => answer(&json!({"prompt": self.prompt})),
+        }
+    }
 }
 
 pub fn normalize(text: &str) -> Option<Value> {
@@ -197,8 +267,10 @@ fn text(bytes: &ContentBytes) -> Option<&str> {
 /// A gap or incomplete projection fails closed; duplicate observations are harmless.
 #[derive(Default)]
 pub struct Collector {
-    calls: BTreeMap<String, String>,
-    outcomes: BTreeMap<String, Json>,
+    calls: BTreeMap<String, Candidate>,
+    seen_calls: BTreeMap<String, (String, Vec<u8>)>,
+    statuses: BTreeMap<String, (String, bool)>,
+    outcomes: BTreeMap<String, (String, Json)>,
     invalid: bool,
 }
 impl Collector {
@@ -229,27 +301,48 @@ impl Collector {
                                 self.invalid = true;
                                 continue;
                             };
-                            if name != "show_confirmation" {
+                            if !matches!(name, "show_confirmation" | "show_widget") {
                                 continue;
                             }
                             let Some(id) = text(call_id).filter(|id| !id.is_empty()) else {
                                 self.invalid = true;
                                 continue;
                             };
-                            if !complete(arguments) {
+                            if !complete(arguments) || arguments.bytes.len() > 4096 {
                                 self.invalid = true;
                                 continue;
                             }
+                            let identity = (name.to_owned(), arguments.bytes.clone());
+                            if self.seen_calls.get(id).is_some_and(|old| old != &identity) {
+                                self.invalid = true;
+                            }
+                            self.seen_calls.insert(id.into(), identity);
                             let Ok(args) = serde_json::from_slice::<Json>(&arguments.bytes) else {
                                 continue;
                             };
-                            let Ok(prompt) = prompt(&args) else {
-                                continue;
+                            let candidate = if name == "show_widget" {
+                                let Ok(spec) = crate::widget::validate(&args) else {
+                                    continue;
+                                };
+                                Candidate {
+                                    call_id: id.into(),
+                                    prompt: crate::widget::fallback(&spec),
+                                    spec: Some(spec),
+                                }
+                            } else {
+                                let Ok(prompt) = prompt(&args) else {
+                                    continue;
+                                };
+                                Candidate {
+                                    call_id: id.into(),
+                                    prompt,
+                                    spec: None,
+                                }
                             };
-                            if self.calls.get(id).is_some_and(|old| old != &prompt) {
+                            if self.calls.get(id).is_some_and(|old| old != &candidate) {
                                 self.invalid = true;
                             }
-                            self.calls.insert(id.into(), prompt);
+                            self.calls.insert(id.into(), candidate);
                         }
                         _ => {}
                     }
@@ -264,7 +357,7 @@ impl Collector {
                     self.invalid = true;
                     return;
                 };
-                if name != "show_confirmation" {
+                if !matches!(name, "show_confirmation" | "show_widget") {
                     return;
                 }
                 let Some(id) = text(call_id).filter(|id| !id.is_empty()) else {
@@ -286,17 +379,27 @@ impl Collector {
                     self.invalid = true;
                     return;
                 }
+                let status = (name.to_owned(), outcome.ok);
+                if self.statuses.get(id).is_some_and(|old| old != &status) {
+                    self.invalid = true;
+                }
+                self.statuses.insert(id.into(), status);
                 if !outcome.ok {
+                    return;
+                }
+                if !outcome.message.bytes.is_empty() || outcome.data.bytes.len() > 4096 {
+                    self.invalid = true;
                     return;
                 }
                 let Ok(data) = serde_json::from_slice::<Json>(&outcome.data.bytes) else {
                     self.invalid = true;
                     return;
                 };
-                if self.outcomes.get(id).is_some_and(|old| old != &data) {
+                let observed = (name.to_owned(), data);
+                if self.outcomes.get(id).is_some_and(|old| old != &observed) {
                     self.invalid = true;
                 }
-                self.outcomes.insert(id.into(), data);
+                self.outcomes.insert(id.into(), observed);
             }
             EntryContent::Omitted { .. } => self.invalid = true,
             _ => {}
@@ -307,23 +410,24 @@ impl Collector {
             return None;
         }
         let mut candidates = Vec::new();
-        for (id, data) in &self.outcomes {
-            let Some(prompt) = self.calls.get(id) else {
-                return None;
+        for (id, (name, data)) in &self.outcomes {
+            let candidate = self.calls.get(id)?;
+            let output = candidate.outcome();
+            let expected_name = if candidate.spec.is_some() {
+                "show_widget"
+            } else {
+                "show_confirmation"
             };
-            if *data != answer(&json!({"prompt":prompt})).data {
+            if name != expected_name || !output.ok || *data != output.data {
                 return None;
             }
-            candidates.push(Candidate {
-                call_id: id.clone(),
-                prompt: prompt.clone(),
-            });
+            candidates.push(candidate.clone());
         }
         if candidates.len() != 1 {
             return None;
         }
         let candidate = candidates.pop()?;
-        (final_text.trim() == fallback(&candidate.prompt)).then_some(candidate)
+        (final_text == candidate.fallback()).then_some(candidate)
     }
 }
 
@@ -334,10 +438,17 @@ mod tests {
         json!({"bytes":text.as_bytes(), "original_bytes":text.len(), "omitted_bytes":0})
     }
     fn entries(id: &str, args: Json) -> [EntryContent; 2] {
-        let outcome = answer(&args);
+        named_entries("show_confirmation", id, args)
+    }
+    fn named_entries(name: &str, id: &str, args: Json) -> [EntryContent; 2] {
+        let outcome = if name == "show_widget" {
+            crate::widget::answer(&args)
+        } else {
+            answer(&args)
+        };
         [serde_json::from_value(json!({"kind":"assistant", "omitted_blocks":0, "native_bytes_omitted":0,
-            "blocks":[{"kind":"tool_call", "call_id":bytes(id), "name":bytes("show_confirmation"), "arguments":bytes(&args.to_string())}]})).unwrap(),
-         serde_json::from_value(json!({"kind":"tool", "call_id":bytes(id), "name":bytes("show_confirmation"),
+            "blocks":[{"kind":"tool_call", "call_id":bytes(id), "name":bytes(name), "arguments":bytes(&args.to_string())}]})).unwrap(),
+         serde_json::from_value(json!({"kind":"tool", "call_id":bytes(id), "name":bytes(name),
             "outcome":{"ok":outcome.ok, "code":bytes("ok"), "message":bytes(&outcome.message), "data":bytes(&outcome.data.to_string()),
             "workspace":bytes(""), "truncated":false, "effect":bytes("none"), "effect_unknown":false}})).unwrap()]
     }
@@ -383,6 +494,32 @@ mod tests {
         assert!(collector.finish(&fallback(&"\"".repeat(2048))).is_none());
         // Trimming cannot hide an oversized argument observation.
         assert!(!answer(&json!({"prompt":format!("{}Question?", " ".repeat(4096))})).ok);
+    }
+
+    #[test]
+    fn answer_wire_preserves_legacy_strings_and_rejects_nonobject_fields() {
+        for (value, json) in [
+            (Value::Yes, json!("yes")),
+            (Value::No, json!("no")),
+            (
+                Value::Fields(json!({"choice":"one"})),
+                json!({"choice":"one"}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&value).unwrap(), json);
+            assert_eq!(serde_json::from_value::<Value>(json).unwrap(), value);
+        }
+        for json in [
+            Json::Null,
+            json!(true),
+            json!(3),
+            json!([]),
+            json!("unknown"),
+            json!("{\"choice\":\"one\"}"),
+        ] {
+            assert!(serde_json::from_value::<Value>(json).is_err());
+        }
+        assert!(serde_json::to_value(Value::Fields(Json::Null)).is_err());
     }
 
     #[test]
@@ -438,6 +575,45 @@ mod tests {
         );
         assert!(serde_json::from_value::<Body>(json!({"confirmation_id":true})).is_err());
     }
+    #[test]
+    fn generic_collector_requires_one_complete_match_and_exact_full_fallback() {
+        let args = json!({"spoken":"Choose a format.","components":[{
+            "type":"single_choice","id":"length","label":"Length",
+            "options":[{"value":"short","label":"Short"},{"value":"long","label":"Long"}]
+        }]});
+        let spec = crate::widget::validate(&args).unwrap();
+        let fallback = crate::widget::fallback(&spec);
+        let entries = named_entries("show_widget", "generic", args);
+        let mut collector = Collector::default();
+        for entry in &entries {
+            collector.record(entry);
+            collector.record(entry);
+        }
+        let candidate = collector.finish(&fallback).unwrap();
+        assert_eq!(candidate.spec, Some(spec));
+        assert_eq!(candidate.prompt, fallback);
+        assert!(collector.finish("Choose a format.").is_none());
+        for entry in self::entries("legacy", json!({"prompt":"Question?"})) {
+            collector.record(&entry);
+        }
+        assert!(collector.finish(&fallback).is_none());
+        for mutate in 0..3 {
+            let mut entries = entries.clone();
+            if let EntryContent::Tool { outcome, .. } = &mut entries[1] {
+                match mutate {
+                    0 => outcome.truncated = true,
+                    1 => outcome.data.omitted_bytes = 1,
+                    _ => outcome.data.bytes = b"{}".to_vec(),
+                }
+            }
+            let mut collector = Collector::default();
+            for entry in entries {
+                collector.record(&entry);
+            }
+            assert!(collector.finish(&fallback).is_none());
+        }
+    }
+
     #[test]
     fn matched_complete_candidate_only() {
         let entries = entries("a", json!({"prompt":"Question?"}));

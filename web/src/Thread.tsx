@@ -250,6 +250,7 @@ const VERBS: Record<string, [string, string, string]> = {
   session_ask: ["Asking", "Asked", "ask"],
   session_stop: ["Stopping", "Stopped", "stop"],
   show_confirmation: ["Asking for confirmation", "Asked for confirmation", "ask for confirmation"],
+  show_widget: ["Preparing a question", "Asked a question", "prepare a question"],
 };
 
 /** Label says what one tool call did, in the words the thread shows. */

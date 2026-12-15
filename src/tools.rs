@@ -46,6 +46,19 @@ fn tool(
 /// Declarations are saved when a chat opens. `claude_code_configured` reflects opt-in only;
 /// the running backend checks the executable, capabilities and auth at start, not here.
 pub fn declarations(models: &str, claude_code_configured: bool) -> Vec<HostTool> {
+    declarations_for_backend(crate::coding::BACKEND, models, claude_code_configured)
+}
+
+/// Application host tools belong only to the embedded re:agent runtime. A provider's
+/// model family (including Claude via re:agent) is not the execution backend.
+fn declarations_for_backend(
+    backend: &str,
+    models: &str,
+    claude_code_configured: bool,
+) -> Vec<HostTool> {
+    if backend != crate::coding::BACKEND {
+        return vec![];
+    }
     let availability = if claude_code_configured {
         "Claude Code was configured when this chat opened; launch still checks CLI capabilities and observes subscription sign-in in a separate preflight, not during dispatch."
     } else {
@@ -53,6 +66,12 @@ pub fn declarations(models: &str, claude_code_configured: bool) -> Vec<HostTool>
     };
     let session = json!({"type":"string","description":"Prefer the stable session_id from session_start, session_list or session_status. Use a name only if unambiguous."});
     vec![
+        HostTool {
+            name: "show_widget".into(),
+            description: "Ask an ordinary conversation question using a small fixed UI form. Supply required plain-text spoken describing the question and options, and components (text, buttons, single_choice, multi_choice, text_input, group). No styling, markup, scripts, permissions or actions. Every field is required. Use at most one question widget per turn. On validation failure correct the spec and retry. After success finish with exactly the returned fallback_text and wait for the next user message; the answer arrives as structured conversation data, not as this tool's result.".into(),
+            input_schema: crate::widget::schema(),
+            read_only: true,
+        },
         tool("show_confirmation", true, "Ask one ordinary Yes/No question with all context the user must agree to. For a coding start, include the complete read-back. This does not request or grant tool permissions. After success, finish with exactly the returned fallback_text and wait for the user's next message.",
             json!({"prompt":{"type":"string"}}), &["prompt"]),
         tool("repo_find", true, "Find GitHub repositories by part of their name: Covalent's clones first, then the user's own repositories (private ones too), then public ones. Says which are cloned.",
@@ -118,6 +137,9 @@ fn reagent_options(call: &HostToolCall) -> Result<(&str, &str), String> {
 /// Answer runs one coding tool call, and returns the Run it started in a coding Session, if
 /// it started one.
 pub fn answer(coding: &Coding, call: &HostToolCall) -> (HostToolOutcome, Option<Begun>) {
+    if call.name == "show_widget" {
+        return (crate::widget::answer(&call.arguments), None);
+    }
     if call.name == "show_confirmation" {
         return (crate::confirmation::answer(&call.arguments), None);
     }
@@ -209,6 +231,37 @@ pub fn models() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn widget_exposure_is_by_runtime_backend_not_provider_or_cli_opt_in() {
+        for configured in [false, true] {
+            let tools = declarations_for_backend("re:agent", "Claude or OpenAI", configured);
+            let widget = tools.iter().find(|t| t.name == "show_widget").unwrap();
+            assert!(widget.read_only);
+            assert_eq!(widget.input_schema["additionalProperties"], false);
+            assert_eq!(
+                widget.input_schema["required"],
+                json!(["spoken", "components"])
+            );
+            for backend in ["claude-code", "unknown", "", "reagent"] {
+                assert!(declarations_for_backend(backend, "", configured).is_empty());
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let coding = Coding::new(dir.path().to_owned());
+        let (outcome, begun) = answer(
+            &coding,
+            &HostToolCall {
+                name: "show_widget".into(),
+                arguments: json!({"spoken":"Continue?", "components":[], "html":"<script>"}),
+                cancelled: Default::default(),
+            },
+        );
+        assert!(!outcome.ok);
+        assert!(!outcome.message.is_empty());
+        assert!(begun.is_none());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn confirmation_is_a_strict_read_only_host_tool_not_a_coding_action() {

@@ -1,0 +1,156 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { Message } from "./api.ts";
+import { boundAnswerValue, confirmation, isConfirmationAnswer, mergeMessage, pendingConfirmation, type GenericWidget } from "./confirmation.ts";
+import { equalWidgetData, normalizeWidget, widgetFallback, widgetSpec, widgetValue, type WidgetComponent, type WidgetSpec } from "./widget.ts";
+
+const choices = [{ value: "short", label: "Short" }, { value: "long", label: "Long" }];
+const field: WidgetComponent = { type: "single_choice", id: "length", label: "Length", options: choices };
+const spec = (components: WidgetComponent[] = [field]): WidgetSpec => ({ spoken: "Choose a format.", components });
+const widget = (changes: Partial<GenericWidget> = {}): GenericWidget => ({
+  type: "widget", version: 1, id: "question", revision: 1, prompt: "Choose a format.\nLength: Short or Long.",
+  spec: spec(), state: "pending", response: null, reason: null, ...changes,
+});
+const message = (value = widget()): Message => ({
+  id: "assistant", chat_id: "chat", role: "assistant", text: value.prompt, status: "complete", reason: null,
+  created_at_ms: 1, sources: [], images: [], activity: [], attachments: [], widget: value,
+});
+const receipt = { request_id: "request", value: { length: "short" }, source: "button" as const, user_message_id: "answer", reply_message_id: "reply" };
+
+test("generic specs decode only the inert exact DSL and bounded trees", () => {
+  assert.deepEqual(widgetSpec(spec()), spec());
+  for (const invalid of [null, [], {}, { ...spec(), url: "https://example.com" }, { ...spec(), spoken: "\0" },
+    { ...spec(), spoken: "é".repeat(1025) }, spec([]), spec([{ ...field, type: "html" } as never]),
+    spec([{ ...field, onClick: "execute" } as never]), spec([{ ...field, id: "Upper" }]), spec([field, field]),
+    spec([{ type: "text", text: "Only text" }]), spec([{ type: "text_input", id: "x", label: " " }]),
+    spec([{ ...field, options: [choices[0]] }]), spec([{ ...field, options: [choices[0], { value: "other", label: "SHORT" }] }]),
+    spec([{ ...field, options: [choices[0], { value: "short", label: "Other" }] }]),
+    spec([{ type: "text", text: "x".repeat(1025) }, field]),
+    spec(Array.from({ length: 13 }, (_, index) => ({ type: "text_input", id: `field${index}`, label: "Input" }))),
+    spec([...Array.from({ length: 32 }, (): WidgetComponent => ({ type: "text", text: "x" })), field]),
+    spec([{ type: "text", text: "é".repeat(512) }, { type: "text", text: "é".repeat(512) }, { type: "text", text: "é".repeat(512) }, { type: "text", text: "é".repeat(512) }, field]),
+  ]) assert.equal(widgetSpec(invalid), null);
+  let group: WidgetComponent = field;
+  for (let index = 0; index < 3; index++) group = { type: "group", label: "Group", components: [group] };
+  assert.ok(widgetSpec(spec([group])));
+  assert.equal(widgetSpec(spec([{ type: "group", label: "Too deep", components: [group] }])), null);
+  let hostile: unknown = field;
+  for (let index = 0; index < 20000; index++) hostile = { type: "group", label: "Deep", components: [hostile] };
+  assert.equal(widgetSpec({ spoken: "Question", components: [hostile] }), null);
+  const cyclic: unknown[] = []; cyclic.push(cyclic);
+  assert.equal(widgetSpec({ spoken: "Question", components: cyclic }), null);
+});
+
+test("all generic response fields are required, typed, bounded, and allowlisted", () => {
+  const form = spec([field, { type: "multi_choice", id: "extras", label: "Extras", options: choices }, { type: "text_input", id: "name", label: "Name" }]);
+  const good = { length: "short", extras: ["long"], name: "Ada" };
+  assert.ok(widgetValue(form, good));
+  assert.ok(widgetValue(form, { ...good, extras: [] }), "an explicit empty checkbox selection is a complete server answer");
+  for (const invalid of ["yes", { ...good, other: "x" }, { ...good, length: ["short"] },
+    { ...good, extras: ["long", "long"] }, { ...good, extras: ["unknown"] }, { ...good, name: " " },
+    { ...good, name: "é".repeat(1025) }, { ...good, name: "x\0" }, { length: "short", extras: ["long"] }]) assert.equal(widgetValue(form, invalid), false);
+  assert.ok(confirmation(widget({ state: "resolved", revision: 3, response: receipt })));
+  assert.equal(confirmation(widget({ state: "resolved", response: { ...receipt, value: "yes" } })), null);
+  assert.equal(confirmation({ ...widget({ state: "resolved", response: receipt }), type: "confirmation", spec: undefined }), null);
+  const { spec: _, ...old } = widget({ state: "resolved", response: receipt });
+  assert.equal(confirmation({ ...old, type: "confirmation" }), null, "old confirmations never accept object responses");
+});
+
+test("generic text/voice grammar is exact and complete, never a fuzzy choice", () => {
+  assert.deepEqual(normalizeWidget(spec(), "\u2003SHORT!\u2003"), { length: "short" });
+  for (const text of ["short please", "short or long", "short!!", "short, long", "", "\ufeffshort", "short .", "\u0085SHORT!\u0085", "short\r"]) assert.equal(normalizeWidget(spec(), text), null);
+  const multi = spec([{ ...field, type: "multi_choice" }]);
+  assert.deepEqual(normalizeWidget(multi, "Short, Long."), { length: ["short", "long"] });
+  assert.equal(normalizeWidget(multi, "Short, short"), null);
+  const text = { type: "text_input", id: "name", label: "Name" } as const;
+  assert.deepEqual(normalizeWidget(spec([text]), "  Hello, world!  "), { name: "Hello, world!" });
+  const form = spec([field, text]);
+  assert.deepEqual(normalizeWidget(form, "Name: Ada; Length: LONG!"), { name: "Ada", length: "long" });
+  for (const answer of ["Ada, long", "Name: Ada", "Name: Ada; Name: Lin", "Other: Ada; Length: Long", "Name: Ada; Length: Long;", "Name: ; Length: Long"]) assert.equal(normalizeWidget(form, answer), null);
+  const ambiguous = spec([{ ...field, options: [{ value: "short", label: "Long" }, { value: "long", label: "Short" }] }]);
+  assert.deepEqual(normalizeWidget(ambiguous, "Short"), { length: "short" }, "explicit values take precedence over other labels");
+  assert.deepEqual(boundAnswerValue([message()], "question", "Short"), { length: "short" });
+  assert.equal(boundAnswerValue([message()], "question", "Short", 1), null);
+  assert.equal(boundAnswerValue([message()], "question", "Yes"), null);
+});
+
+test("generic snapshots compare spec and object receipts deeply and preserve durable terminal state", () => {
+  const original = message();
+  assert.equal(pendingConfirmation([original]), "question");
+  assert.equal(mergeMessage(original, structuredClone(original)).widgetConflict, undefined);
+  assert.equal(mergeMessage(original, message(widget({ spec: spec([{ ...field, label: "Changed" }]) }))).widgetConflict, true);
+  const resolved = message(widget({ state: "resolved", revision: 3, response: receipt }));
+  assert.equal(mergeMessage(resolved, structuredClone(resolved)).widgetConflict, undefined);
+  assert.equal(mergeMessage(resolved, message(widget({ state: "resolved", revision: 3, response: { ...receipt, value: { length: "long" } } }))).widgetConflict, true);
+  assert.deepEqual(mergeMessage(resolved, original).widget, resolved.widget);
+  assert.equal(mergeMessage(resolved, message(widget({ revision: 4 }))).widgetConflict, true);
+  assert.equal(pendingConfirmation([resolved]), null);
+  assert.equal(isConfirmationAnswer({ ...original, id: "answer", role: "user", widget: undefined }, [resolved]), true);
+  assert.ok(equalWidgetData({ x: "a", y: ["b"] }, { y: ["b"], x: "a" }));
+  assert.equal(equalWidgetData({ x: ["a", "b"] }, { x: ["b", "a"] }), false);
+});
+
+
+test("explicit option values and exact punctuated labels take precedence over label aliases", () => {
+  const aliases = spec([{ ...field, options: [{ value: "short", label: "Long" }, { value: "long", label: "Short" }] }]);
+  assert.deepEqual(normalizeWidget(aliases, "SHORT"), { length: "short" });
+  assert.deepEqual(normalizeWidget(aliases, "Long!"), { length: "long" });
+  const punctuated = spec([{ ...field, options: [{ value: "one", label: "Pick!" }, { value: "two", label: "Pick" }] }]);
+  assert.deepEqual(normalizeWidget(punctuated, "Pick!"), { length: "one" });
+  assert.deepEqual(normalizeWidget(punctuated, "Pick"), { length: "two" });
+  assert.deepEqual(normalizeWidget(punctuated, "Pick?"), { length: "two" });
+  assert.equal(normalizeWidget(punctuated, "Pick ?"), null);
+  const multi = spec([{ ...field, type: "multi_choice", options: [{ value: "one", label: "Two" }, { value: "two", label: "One" }] }]);
+  assert.deepEqual(normalizeWidget(multi, "TWO, ONE!"), { length: ["one", "two"] });
+  assert.equal(normalizeWidget(multi, "Two!, One"), null, "punctuation fallback applies only to the final list item");
+  const unicode = spec([{ ...field, options: [{ value: "k", label: "Kay" }, { value: "other", label: "Other" }] }]);
+  assert.equal(normalizeWidget(unicode, "K"), null, "value comparison is ASCII case insensitive, not Unicode folding");
+});
+
+test("none explicitly empties multi-choice and cannot be captured by its options", () => {
+  const multi = spec([{ ...field, type: "multi_choice" }]);
+  for (const answer of ["none", " NONE ", "None!", "none.", "none?"]) assert.deepEqual(normalizeWidget(multi, answer), { length: [] });
+  for (const answer of ["none!!", "none .", "none, Short", ""]) assert.equal(normalizeWidget(multi, answer), null);
+  for (const option of [{ value: "none", label: "No extras" }, ...[" NONE ", "None!", " none. ", "NONE?"].map((label) => ({ value: "empty", label }))]) {
+    assert.equal(widgetSpec(spec([{ ...field, type: "multi_choice", options: [option, choices[0]] }])), null);
+    assert.ok(widgetSpec(spec([{ ...field, options: [option, choices[0]] }])), "none is reserved only for multi-choice");
+  }
+});
+
+test("multi-field IDs take precedence and keep duplicate or separator-bearing labels answerable", () => {
+  const form = spec([
+    { type: "text_input", id: "first", label: "Second" },
+    { type: "text_input", id: "second", label: "Name: given; family" },
+    { type: "multi_choice", id: "topics", label: "Name: given; family", options: choices },
+  ]);
+  assert.ok(widgetSpec(form));
+  assert.deepEqual(normalizeWidget(form, "FIRST:Ada;second:Lin;topics:none"), { first: "Ada", second: "Lin", topics: [] });
+  assert.equal(normalizeWidget(form, "Second:Ada;second:Lin;topics:none"), null, "the field ID wins over another field's label");
+  assert.equal(normalizeWidget(form, "first:Ada;Name: given; family:Lin;topics:none"), null);
+  const mixed = spec([{ type: "text_input", id: "first", label: "Name" }, { ...field, id: "second", label: "Format" }]);
+  assert.deepEqual(normalizeWidget(mixed, "first:Ada;Format:Long"), { first: "Ada", second: "long" });
+  const fallback = widgetFallback(form);
+  assert.ok(fallback.includes("Second (first): Enter or say your answer."));
+  assert.ok(fallback.includes("Name: given; family (second): Enter or say your answer."));
+  assert.ok(fallback.includes("or say none."));
+  assert.ok(fallback.endsWith("Answer every field as field_id: answer; field_id: answer. Use the field IDs shown in parentheses. All fields are required."));
+});
+
+test("the full serialized object answer has a 16384-byte cap, including JSON escaping", () => {
+  const fields = Array.from({ length: 8 }, (_, index): WidgetComponent => ({ type: "text_input", id: `field${index}`, label: `Field ${index}` }));
+  const form = spec(fields);
+  assert.ok(widgetSpec(form));
+  const answer: Record<string, string> = Object.fromEntries(fields.map((_, index) => [`field${index}`, "x".repeat(2048)]));
+  const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length;
+  assert.equal(widgetValue(form, answer), false);
+  answer.field7 = answer.field7.slice(0, 2048 - (bytes(answer) - 16384));
+  assert.equal(bytes(answer), 16384);
+  assert.ok(widgetValue(form, answer));
+  assert.deepEqual(normalizeWidget(form, Object.entries(answer).map(([id, text]) => `${id}:${text}`).join(";")), answer);
+  answer.field7 += "x";
+  assert.equal(bytes(answer), 16385);
+  assert.equal(widgetValue(form, answer), false);
+  assert.equal(normalizeWidget(form, Object.entries(answer).map(([id, text]) => `${id}:${text}`).join(";")), null);
+  const escaped = Object.fromEntries(fields.map((_, index) => [`field${index}`, "\"".repeat(1024)]));
+  assert.equal(widgetValue(form, escaped), false, "JSON escaping counts toward the total even when every raw field is within its limit");
+});
