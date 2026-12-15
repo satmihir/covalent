@@ -29,8 +29,9 @@ pub(crate) const NOTE: &str =
     "This message comes from Covalent, a chat the user may be speaking to from \
     their phone; they are not watching this terminal. Work in this worktree on its own branch \
     and commit your work there. Push and open a pull request only when the message asks for \
-    one, and never merge. When you finish, or need the user to decide something, end with a \
-    short plain summary that reads well aloud: what you did, what is left, and any question.";
+    one, and never merge. Start your final reply with two short plain lines for the chat \
+    notice. First summarize what changed, checks and any gaps. Then write 'Next:' with one \
+    concrete suggested next step, or the question you need answered. Put details afterward.";
 
 /// VIEW_NOTE goes with a message the user typed in Covalent's live view of this Session, where
 /// they are watching it.
@@ -87,6 +88,34 @@ pub struct Ended {
     pub text: String,
     /// Full public reply text for a successful conversation, separate from the notice excerpt.
     pub reply: Option<String>,
+}
+
+impl Ended {
+    /// Keep room for the suggested next step even when the summary runs long. The full
+    /// reply remains available separately; this is a report, not a claim of success.
+    pub(crate) fn reported(backend: &str, name: &str, reply: &str) -> Self {
+        let mut lines = reply.lines().map(str::trim).filter(|line| !line.is_empty());
+        let Some(first) = lines.next() else {
+            return Self {
+                outcome: Outcome::Unknown,
+                text: format!("{backend} session {name} ended without a reply. Check its status."),
+                reply: None,
+            };
+        };
+        const EXCERPT: usize = 300;
+        let excerpt = match lines.next() {
+            Some(next) if next.starts_with("Next:") => {
+                let next = clip(next, 120);
+                format!("{} {next}", clip(first, EXCERPT - 1 - next.len()))
+            }
+            _ => clip(first, EXCERPT),
+        };
+        Self {
+            outcome: Outcome::Completed,
+            text: format!("{backend} session {name} reports: {excerpt}"),
+            reply: Some(reply.to_owned()),
+        }
+    }
 }
 
 /// Listed is one coding Session as the tools name it.
@@ -205,6 +234,8 @@ impl Coding {
         let usage = &s.saved.usage;
         Ok(json!({
             "name": s.name,
+            "backend": BACKEND,
+            "session_id": s.saved.session_id,
             "repo": s.repo,
             "folder": s.saved.workspace,
             "state": s.state,
@@ -245,6 +276,9 @@ impl Coding {
         lines.reverse();
         Ok(json!({
             "name": s.name,
+            "backend": BACKEND,
+            "session_id": s.saved.session_id,
+            "repo": s.repo,
             "history": lines,
             "before": (first > 0).then_some(first),
         }))
@@ -272,7 +306,7 @@ impl Coding {
     }
 
     /// Start makes a worktree on a new branch `name` in `repo`, starts a Session there with
-    /// this model and effort, and gives it `task`.
+    /// the resolved CLI settings, and gives it `task`.
     pub fn start(
         &self,
         repo: &str,
@@ -283,21 +317,20 @@ impl Coding {
     ) -> Result<(Value, Begun), String> {
         self.require_session_mutations()?;
         session_name(name)?;
-        offered(model, effort)?;
+        let (model, effort) = resolve(model, effort)?;
         if task.trim().is_empty() {
             return Err("the task is empty".into());
         }
         let worktree = repos::add_worktree(&self.data, repo, name)?;
-        let mut args: Vec<OsString> = vec![
+        let args: Vec<OsString> = vec![
             "serve".into(),
             "--workspace".into(),
             worktree.clone().into(),
             "--model".into(),
-            model.into(),
+            model.as_str().into(),
+            "--reasoning-effort".into(),
+            effort.as_str().into(),
         ];
-        if !effort.is_empty() {
-            args.extend(["--reasoning-effort".into(), effort.into()]);
-        }
         let started = self
             .launch(&args, &format!("{}-{name}", repo.replace('/', "-")))
             .and_then(|id| self.send_to(&id, task, NOTE).map(|run| (id, run)));
@@ -630,16 +663,14 @@ fn describe_end(begun: &Begun, info: Option<RunInfo>) -> Option<Ended> {
         })
         .and_then(|info| info.result);
     let name = &begun.name;
-    let (outcome, text, reply) = match ended {
+    let (outcome, text) = match ended {
         Some(r) if r.status == "cancelled" => return None,
         Some(r) if r.status == "completed" => {
-            let reply = String::from_utf8_lossy(&r.reply);
-            let line = reply.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-            (
-                Outcome::Completed,
-                format!("re:agent session {name} finished: {}", clip(line, 300)),
-                (!line.is_empty()).then(|| reply.into_owned()),
-            )
+            return Some(Ended::reported(
+                BACKEND,
+                name,
+                &String::from_utf8_lossy(&r.reply),
+            ));
         }
         Some(r) => (
             Outcome::Failed,
@@ -647,18 +678,16 @@ fn describe_end(begun: &Begun, info: Option<RunInfo>) -> Option<Ended> {
                 "re:agent session {name} ended with {}: {}",
                 r.status, r.reason
             ),
-            None,
         ),
         None => (
             Outcome::Unknown,
             format!("re:agent session {name} stopped answering before its task ended"),
-            None,
         ),
     };
     Some(Ended {
         outcome,
         text,
-        reply,
+        reply: None,
     })
 }
 
@@ -715,16 +744,24 @@ fn session_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Offered accepts a catalog model whose provider has credentials here, at an effort it lists.
-pub fn offered(model: &str, effort: &str) -> Result<(), String> {
+/// Use the same resolver as `reagent serve` for both the read-back and the launch.
+/// The CLI passes an empty model and `auto` effort when the flags are absent. Keep
+/// Covalent's catalog checks: some providers defer invalid efforts until the first request.
+pub fn resolve(model: &str, effort: &str) -> Result<(String, String), String> {
+    reagent::provider::validate_environment()?;
+    let mut config = json!({"model": model, "reasoning_effort": effort});
+    let configured = reagent::provider::configure(&mut config);
+    let model = config["model"]
+        .as_str()
+        .ok_or("re:agent did not resolve a model")?;
     let info = reagent::catalog::model_info(model);
     if info.is_null() {
-        return Err(format!("{model} is not a model in re:agent's catalog"));
+        return Err(format!("{model:?} is not a model in re:agent's catalog"));
     }
-    let mut config = json!({ "model": model });
-    if reagent::provider::configure(&mut config).is_err() {
-        return Err(format!("there are no credentials here for {model}"));
-    }
+    configured.map_err(|error| format!("Cannot configure re:agent for {model}: {error}"))?;
+    let effort = config["reasoning_effort"]
+        .as_str()
+        .ok_or("re:agent did not resolve an effort")?;
     let efforts: Vec<&str> = info["efforts"]
         .as_array()
         .into_iter()
@@ -742,7 +779,7 @@ pub fn offered(model: &str, effort: &str) -> Result<(), String> {
             efforts.join(", ")
         ));
     }
-    Ok(())
+    Ok((model.to_owned(), effort.to_owned()))
 }
 
 fn text(bytes: &ContentBytes) -> String {
@@ -863,6 +900,18 @@ pub(crate) mod tests {
     use std::time::Instant;
 
     const CHILD: &str = "COVALENT_CODING_TEST_ROOT";
+
+    #[test]
+    fn notice_keeps_the_next_step_and_the_original_reply_separate() {
+        let reply = format!("\n{}\n\nNext: Try signing in.\nDetails…", "💬".repeat(100));
+        let notice = Ended::reported(BACKEND, "login", &reply);
+        assert!(notice.text.ends_with("… Next: Try signing in."));
+        assert!(!notice.text.contains("Details"));
+        assert_eq!(notice.reply.as_deref(), Some(reply.as_str()));
+        let empty = Ended::reported(BACKEND, "login", " \n\t");
+        assert_eq!(empty.outcome, Outcome::Unknown);
+        assert!(empty.reply.is_none());
+    }
 
     /// Reagent is how these tests run a coding Session: the test binary, started with
     /// `-- ARGS`, hands ARGS to re:agent's command line as `covalent reagent` would.
@@ -989,7 +1038,7 @@ pub(crate) mod tests {
             }
             "Done."
         } else if last.is_some_and(|line| line.to_string().contains("SECOND_TEST_TURN")) {
-            "Done.\n\nThe full coding reply contains this detail."
+            "Tests pass.\nNext: Try signing in.\n\nThe full coding reply contains this detail."
         } else {
             "Done."
         };
@@ -1203,12 +1252,16 @@ pub(crate) mod tests {
             assert_eq!(user.text, prompt);
             assert_eq!(reply.role, "assistant");
             assert_eq!(reply.text, "Done.");
-            assert_eq!(notice.text, "re:agent session fix-it finished: Done.");
             assert!(notice.has_coding_reply);
             let expected = if chat == &a {
+                assert_eq!(notice.text, "re:agent session fix-it reports: Done.");
                 "Done."
             } else {
-                "Done.\n\nThe full coding reply contains this detail."
+                assert_eq!(
+                    notice.text,
+                    "re:agent session fix-it reports: Tests pass. Next: Try signing in."
+                );
+                "Tests pass.\nNext: Try signing in.\n\nThe full coding reply contains this detail."
             };
             assert_eq!(chats.coding_reply(chat, &notice.id).unwrap(), expected);
             both.push(notice.id.clone());
@@ -1323,6 +1376,8 @@ pub(crate) mod tests {
         assert_eq!(coding.ended(&begun), None, "a stopped Run needs no notice");
         let stopped = coding.status("fix-it").unwrap();
         assert_eq!(stopped["state"], "stopped");
+        assert_eq!(stopped["session_id"], started["session_id"]);
+        assert_eq!(stopped["backend"], "re:agent");
         assert_eq!(stopped["git"]["pushed"], false);
         assert_eq!(stopped["git"]["commits_ahead_of_default_branch"], 0);
 
@@ -1333,7 +1388,7 @@ pub(crate) mod tests {
             coding.ended(&follow_up),
             Some(Ended {
                 outcome: Outcome::Completed,
-                text: "re:agent session fix-it finished: Done.".into(),
+                text: "re:agent session fix-it reports: Done.".into(),
                 reply: Some("Done.".into()),
             })
         );
@@ -1341,7 +1396,11 @@ pub(crate) mod tests {
             let status = coding.status("fix-it").unwrap();
             status["state"] == "waiting" && status["last_reply"] == "Done."
         });
-        let history = coding.read("fix-it", None).unwrap();
+        let history = coding
+            .read(stopped["session_id"].as_str().unwrap(), None)
+            .unwrap();
+        assert_eq!(history["session_id"], started["session_id"]);
+        assert_eq!(history["backend"], "re:agent");
         let lines = history["history"].as_array().unwrap();
         assert!(lines
             .iter()

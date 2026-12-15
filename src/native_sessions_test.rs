@@ -53,6 +53,7 @@ case "$*" in
     printf '%s\n' launch >> "$HOME/calls"
     if [ ! -f "$HOME/trusted" ]; then printf 'Workspace not trusted. Run `claude` in %s once and accept the trust prompt, then retry.\n' "$PWD" >&2; exit 1; fi
     printf '%s\n' "$3" > "$HOME/label"
+    printf '%s' "${11}" > "$HOME/prompt"
     pwd -P > "$HOME/cwd"
     printf 'busy' > "$HOME/state"
     if [ -f "$HOME/timeout" ]; then exec sleep 60; fi
@@ -411,6 +412,30 @@ fn concurrent_distinct_briefs_admit_one_dispatch_and_cannot_overwrite_its_bindin
 }
 
 #[test]
+fn trust_retry_preserves_the_exact_note_from_an_older_reservation() {
+    let f = Fixture::new();
+    let n = f.native();
+    f.start(&n).unwrap_err();
+    let previous = format!("Original task\n\n{PREVIOUS_NOTE}");
+    let digest = launch_digest(&["me/repo", "ship-it", "opus", "high", &previous]);
+    rusqlite::Connection::open(f.data.join("covalent.db"))
+        .unwrap()
+        .execute(
+            "UPDATE native_sessions SET launch_digest = ?1",
+            [digest.as_slice()],
+        )
+        .unwrap();
+    f.write("trusted", "");
+    assert!(f
+        .start_with(&n, "Different task", &AtomicBool::new(false))
+        .unwrap_err()
+        .contains("different launch brief"));
+    f.start(&n).unwrap();
+    assert_eq!(fs::read_to_string(f.home.join("prompt")).unwrap(), previous);
+    assert_eq!(f.calls(), "launch\nlaunch\n");
+}
+
+#[test]
 fn unbound_legacy_reservation_is_observable_but_not_retryable() {
     let f = Fixture::new();
     let n = f.native();
@@ -639,7 +664,7 @@ fn a_finished_turn_is_reported_from_the_transcript_and_a_follow_up_continues_the
         coding.ended(&begun),
         Some(Ended {
             outcome: Outcome::Completed,
-            text: "Claude Code session ship-it finished: Fixed the bug.".into(),
+            text: "Claude Code session ship-it reports: Fixed the bug.".into(),
             reply: Some("Fixed the bug.\nOpened a pull request.".into()),
         })
     );
@@ -688,13 +713,20 @@ fn a_finished_turn_is_reported_from_the_transcript_and_a_follow_up_continues_the
         UUID,
         &[
             r#"{"type":"user","message":{"content":"Now add a test"}}"#,
-            r#"{"type":"assistant","message":{"id":"m3","content":[{"type":"text","text":"Added one."}]}}"#,
+            r#"{"type":"assistant","message":{"id":"m3","content":[{"type":"text","text":"Added a test.\nNext: Review the PR."}]}}"#,
             r#"{"type":"system","subtype":"turn_duration"}"#,
         ],
     );
     f.write("state", "idle");
     let second = ended(&n, &follow_up).unwrap();
-    assert_eq!(second.reply.as_deref(), Some("Added one."));
+    assert_eq!(
+        second.reply.as_deref(),
+        Some("Added a test.\nNext: Review the PR.")
+    );
+    assert_eq!(
+        second.text,
+        "Claude Code session ship-it reports: Added a test. Next: Review the PR."
+    );
 }
 
 #[test]

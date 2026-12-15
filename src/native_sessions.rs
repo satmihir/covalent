@@ -115,15 +115,23 @@ impl Native {
             ));
         }
         let cli = self.cli()?;
-        let prompt = format!("{task}\n\n{NOTE}");
+        let (owner, name) = repos::repo(repo)?;
+        let repo = format!("{owner}/{name}");
+        let db = self.db()?;
+        let existing = db.for_branch(&repo, branch).map_err(db_error)?;
+        let mut prompt = format!("{task}\n\n{NOTE}");
+        if let Some(stored) = existing.as_ref().and_then(|s| s.launch_digest.as_deref()) {
+            // A trust retry must send the exact original bytes, including Covalent's note.
+            let previous = format!("{task}\n\n{PREVIOUS_NOTE}");
+            if stored == launch_digest(&[&repo, branch, model, effort, &previous]) {
+                prompt = previous;
+            }
+        }
         if prompt.len() > 32 * 1024 || prompt.contains('\0') {
             return Err("Claude Code launch task is too large or contains a NUL".into());
         }
-        let (owner, name) = repos::repo(repo)?;
-        let repo = format!("{owner}/{name}");
         let digest = launch_digest(&[&repo, branch, model, effort, &prompt]);
-        let db = self.db()?;
-        let session = match db.for_branch(&repo, branch).map_err(db_error)? {
+        let session = match existing {
             Some(existing) => existing,
             None => {
                 cli.capabilities()?;
@@ -217,7 +225,7 @@ impl Native {
                 )
                 .map_err(db_error)?
         {
-            return Err(format!("Claude Code requires trust for {}. Open the official Claude Code CLI interactively in that exact folder, approve trust if you trust the project, then explicitly retry session_start with the same repo, branch, task, and pull request intent ({id}). Covalent has not changed trust settings.", worktree.display()));
+            return Err(format!("Claude Code requires trust for {}. Open the official Claude Code CLI interactively in that exact folder, approve trust if you trust the project, then explicitly retry session_start with the same repo, branch, exact task, pull request intent, model and effort ({id}). Covalent has not changed trust settings.", worktree.display()));
         }
         if let Err(LaunchError::BeforeSpawn(e)) = &result {
             let restored = db
@@ -393,12 +401,7 @@ impl Native {
                 .reply()
                 .filter(|_| seen.turn_ended() || state == "waiting")
             {
-                let line = reply.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-                return Some(Ended {
-                    outcome: Outcome::Completed,
-                    text: format!("Claude Code session {name} finished: {}", clip(line, 300)),
-                    reply: Some(reply.to_owned()),
-                });
+                return Some(Ended::reported("Claude Code", name, reply));
             }
             // Covalent's own record of a stop is never about an earlier turn.
             if matches!(session.phase, Phase::Stopping | Phase::Stopped) {
@@ -787,6 +790,14 @@ fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
         Ok(())
     }
 }
+
+/// Only for matching an existing reservation made before notices included a next step.
+const PREVIOUS_NOTE: &str =
+    "This message comes from Covalent, a chat the user may be speaking to from \
+    their phone; they are not watching this terminal. Work in this worktree on its own branch \
+    and commit your work there. Push and open a pull request only when the message asks for \
+    one, and never merge. When you finish, or need the user to decide something, end with a \
+    short plain summary that reads well aloud: what you did, what is left, and any question.";
 
 fn launch_digest(brief: &[&str]) -> [u8; 32] {
     // PR intent is in the approved task brief. Hash the exact framed prompt sent to the CLI,
