@@ -1789,7 +1789,7 @@ fn chat_tool_schema(tools: &[HostTool]) -> ChatToolSchema {
         None if properties.len() == base.len() && requires(&base) => ChatToolSchema::Legacy,
         Some(backend)
             if properties.len() == base.len() + 1
-                // Earlier dual-backend chats required model and effort only at dispatch.
+                // Some saved chats required explicit model and effort; new ones allow CLI defaults.
                 && (requires(&base) || requires(&base[..3]))
                 && backend.as_object().is_some_and(|property| {
                     property.keys().all(|key| matches!(key.as_str(), "type" | "enum" | "description"))
@@ -2047,12 +2047,13 @@ mod tests {
         ambiguous["host_tools"][0]["input_schema"]["required"] =
             json!(["repo", "name", "task", "model"]);
         assert_eq!(schema(&ambiguous), ChatToolSchema::Unknown);
-        ambiguous["host_tools"][0]["input_schema"]["required"] = json!(["repo", "name", "task"]);
+        ambiguous["host_tools"][0]["input_schema"]["required"] =
+            json!(["repo", "name", "task", "model", "effort"]);
         assert_eq!(schema(&ambiguous), ChatToolSchema::Native);
 
         // A missing marker can also be an unknown shape. Only the old required fields
         // and closed property set positively identify a legacy declaration.
-        let mut legacy = ambiguous["host_tools"][0].clone();
+        let mut legacy = start.clone();
         legacy["input_schema"]["properties"]
             .as_object_mut()
             .unwrap()
@@ -2214,7 +2215,7 @@ mod tests {
         let start = session_start(&saved);
         assert_eq!(
             start["input_schema"]["required"],
-            json!(["repo", "name", "task", "model", "effort"])
+            json!(["repo", "name", "task"])
         );
         assert_eq!(
             start["input_schema"]["properties"]["backend"]["enum"],

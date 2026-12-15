@@ -241,6 +241,7 @@ const VERBS: Record<string, [string, string, string]> = {
   generate_image: ["Creating", "Created", "create"],
   repo_find: ["Looking for repositories matching", "Looked for repositories matching", "look for repositories matching"],
   repo_clone: ["Cloning", "Cloned", "clone"],
+  reagent_settings: ["Checking re:agent settings", "Checked re:agent settings", "check re:agent settings"],
   session_start: ["Starting session", "Started session", "start session"],
   session_list: ["Checking sessions", "Checked sessions", "check sessions"],
   session_status: ["Checking on", "Checked on", "check on"],

@@ -306,7 +306,7 @@ impl Coding {
     }
 
     /// Start makes a worktree on a new branch `name` in `repo`, starts a Session there with
-    /// this model and effort, and gives it `task`.
+    /// the resolved CLI settings, and gives it `task`.
     pub fn start(
         &self,
         repo: &str,
@@ -317,21 +317,20 @@ impl Coding {
     ) -> Result<(Value, Begun), String> {
         self.require_session_mutations()?;
         session_name(name)?;
-        offered(model, effort)?;
+        let (model, effort) = resolve(model, effort)?;
         if task.trim().is_empty() {
             return Err("the task is empty".into());
         }
         let worktree = repos::add_worktree(&self.data, repo, name)?;
-        let mut args: Vec<OsString> = vec![
+        let args: Vec<OsString> = vec![
             "serve".into(),
             "--workspace".into(),
             worktree.clone().into(),
             "--model".into(),
-            model.into(),
+            model.as_str().into(),
+            "--reasoning-effort".into(),
+            effort.as_str().into(),
         ];
-        if !effort.is_empty() {
-            args.extend(["--reasoning-effort".into(), effort.into()]);
-        }
         let started = self
             .launch(&args, &format!("{}-{name}", repo.replace('/', "-")))
             .and_then(|id| self.send_to(&id, task, NOTE).map(|run| (id, run)));
@@ -745,16 +744,24 @@ fn session_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Offered accepts a catalog model whose provider has credentials here, at an effort it lists.
-pub fn offered(model: &str, effort: &str) -> Result<(), String> {
+/// Use the same resolver as `reagent serve` for both the read-back and the launch.
+/// The CLI passes an empty model and `auto` effort when the flags are absent. Keep
+/// Covalent's catalog checks: some providers defer invalid efforts until the first request.
+pub fn resolve(model: &str, effort: &str) -> Result<(String, String), String> {
+    reagent::provider::validate_environment()?;
+    let mut config = json!({"model": model, "reasoning_effort": effort});
+    let configured = reagent::provider::configure(&mut config);
+    let model = config["model"]
+        .as_str()
+        .ok_or("re:agent did not resolve a model")?;
     let info = reagent::catalog::model_info(model);
     if info.is_null() {
-        return Err(format!("{model} is not a model in re:agent's catalog"));
+        return Err(format!("{model:?} is not a model in re:agent's catalog"));
     }
-    let mut config = json!({ "model": model });
-    if reagent::provider::configure(&mut config).is_err() {
-        return Err(format!("there are no credentials here for {model}"));
-    }
+    configured.map_err(|error| format!("Cannot configure re:agent for {model}: {error}"))?;
+    let effort = config["reasoning_effort"]
+        .as_str()
+        .ok_or("re:agent did not resolve an effort")?;
     let efforts: Vec<&str> = info["efforts"]
         .as_array()
         .into_iter()
@@ -772,7 +779,7 @@ pub fn offered(model: &str, effort: &str) -> Result<(), String> {
             efforts.join(", ")
         ));
     }
-    Ok(())
+    Ok((model.to_owned(), effort.to_owned()))
 }
 
 fn text(bytes: &ContentBytes) -> String {
