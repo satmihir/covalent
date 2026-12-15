@@ -371,9 +371,9 @@ before chats had folders stay in `images/` in the data folder.
 ## Coding sessions
 
 New chats can start and control coding work on this machine, typed or spoken:
-"start a session in re-agent on Sol 6.2 high to fix the flaky auth test and
-open a pull request", "what are my sessions doing?", "ask it why it changed the
-retry count", "stop it". The chat only controls. By default the work is done by
+"fix the flaky auth test in re-agent using Sol 6.2 high and open a pull
+request", "how's it going?", "ask it why it changed the retry count", "stop it".
+The chat only controls. By default the work is done by
 a **re:agent session**: an ordinary re:agent Session in its own git worktree, on
 a branch named after the session, running as `covalent reagent serve` in a
 process of its own, so it keeps going after the reply and through a restart of
@@ -381,10 +381,15 @@ Covalent.
 
 The chat's model has nine tools: `repo_find` and `repo_clone` (through `gh`),
 `session_start`, `session_list`, `session_status`, `session_read`,
-`session_send`, `session_ask` and `session_stop`. Before starting a session
-it repeats back the backend, repository, branch name, task, and whether to open
-a pull request. For re:agent it also confirms the model and effort; there is
-no default for either. Clones live in `repos/<owner>/<name>/` and worktrees in
+`session_send`, `session_ask` and `session_stop`. Before starting a session,
+the chat asks for missing details, proposes a branch name and reads back the
+backend, repository, branch, model, effort, task and pull request decision.
+You choose the model and effort; neither defaults to your chat settings.
+Confirm to start or correct the plan. Unless you ask for a pull request,
+the plan is to commit on the branch without pushing. For a progress check,
+the chat can read the session's status and git facts without messaging the agent.
+
+Clones live in `repos/<owner>/<name>/` and worktrees in
 `worktrees/<owner>/<repo>/<name>/` in
 Covalent's data folder, and each session process logs to `coding-logs/`.
 Nothing outside those folders is cloned into or branched from. Sessions started
@@ -394,10 +399,11 @@ terminal has them open.
 A re:agent session's process listens on a Unix socket in its session folder
 and exits after ten minutes with nothing to do; the next message or question
 starts it again. When a coding turn ends, the chat that issued that particular
-turn shows a short notice (stopped turns are silent). A confirmed completion
-can come up briefly, if relevant, after the answer to a later message in that
-chat. The notice is the agent's report, not verification that the task
-succeeded. Nothing sends a message or starts speaking on its own. Only notices
+turn shows a short notice (stopped turns are silent). Agents are asked to lead
+with a summary of changes and checks, then a `Next:` line suggesting one step
+or asking for a decision. The notice excerpts that report; it doesn't verify
+success. The chat may briefly mention it after a later answer if relevant.
+Nothing sends a message or starts speaking on its own. Only notices
 that fit the turn's context are offered; they stop being pending once that reply
 finishes normally, whether or not it mentions them. Recorded notices survive
 a restart, but Covalent forgets which unobserved turns it was watching.
