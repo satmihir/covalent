@@ -399,8 +399,25 @@ Before starting, the chat clarifies the repository if necessary, proposes a
 branch and reads back the backend, repository, branch, resolved model and
 effort, task and pull request decision. Confirm to start or correct the plan.
 Unless you ask for a pull request, the plan is to commit on the branch without
-pushing. Existing chats keep their saved instructions and tools; use a new
-chat for this flow.
+pushing. A new session, branch, repository, backend, model or effort needs a
+new start read-back and confirmation; the chat does not turn a follow-up into
+a new session.
+
+For an already-approved coding session, user-requested follow-ups execute
+directly: `session_send` for more instructions or an answer, `session_ask` for
+a question to the agent, and `session_status` or `session_read` for progress
+and history. There is no new read-back, permission request or
+`show_confirmation`; the session keeps its existing settings. The chat only
+clarifies the target if it is ambiguous. A working re:agent session queues
+messages; a working Claude Code session refuses them. The chat does not stop
+working sessions automatically: stopping requires your request and confirmation,
+and it must verify the stop before sending an immediate redirect. Trust and
+permission prompts remain separate; review Claude Code's prompts in the terminal,
+not through `show_confirmation`.
+
+Instructions and tool declarations are saved when a chat opens, so existing
+chats keep their old behavior. Use a new chat for this follow-up policy; it can
+target an existing approved coding session.
 
 Besides `reagent_settings`, the chat has `repo_find` and `repo_clone` (through
 `gh`), `session_start`, `session_list`, `session_status`, `session_read`,
@@ -537,16 +554,18 @@ A Claude Code session works like a re:agent one from the chat:
 - **Follow-ups.** `session_send` gives it another message. Claude Code
   continues a session under its own ID only once its process has stopped, so
   Covalent stops an idle session's process first. It cannot hold a message for
-  a working session: that is refused, and the way to redirect one is to stop it
-  and send again.
+  a working session: that is refused, not a reason to stop it automatically.
+  An immediate redirect requires your request and confirmation to stop, then
+  verification that it stopped before sending again.
 - **Questions.** `session_ask` asks a copy of the session that has no tools and
   is never saved, so the session is not interrupted and never sees the
   question. Each question reads the session's whole context again.
 - **Needing you.** A session that asks something only you can answer shows as
   `needs_input` and sends a notice; answer it with `session_send`. A permission
   prompt can only be answered in the terminal.
-- **Stopping.** `session_stop` stops its process and keeps its conversation; a
-  later `session_send` continues it.
+- **Stopping.** Only on your request and after confirmation, `session_stop`
+  stops its process and keeps its conversation; a later `session_send`
+  continues it. An uncertain stop is not verification that it stopped.
 
 An unresolved start, follow-up or stop means Covalent cannot determine the
 outcome, not that it happened or did not. Check locally before taking further

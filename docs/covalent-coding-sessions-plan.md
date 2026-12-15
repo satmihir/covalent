@@ -17,8 +17,9 @@ end-of-Run notice; checked offline only. As built:
   Sessions against a loopback fake model instead.
 - Pushed means the branch exists on origin, not that it has an upstream:
   worktrees are made with `--no-track`.
-- A message sent to a working Session waits behind its Run; stop-then-send
-  stays the way to redirect it.
+- A message sent to a working re:agent Session waits behind its Run. An
+  immediate redirect requires the user's request and confirmation to stop;
+  verify it stopped before sending. Do not stop work automatically.
 - Not built from milestone 20: a Session's reply read aloud as it is written,
   and permission requests answered by voice. A served Session that asks for
   another folder is refused at once.
@@ -148,14 +149,29 @@ Names say "session", never "job". `session` in an argument is a Session's name,
 
 Rules the tool descriptions and the prompt paragraph carry:
 
-- Before `session_start`, the chat repeats the repo, the name, the model and
-  effort and the task, and waits for a yes. A spoken turn can be transcribed
-  wrongly, and a garbled task is the expensive mistake.
+- Before `session_start`, the chat reads back the backend, repo, name (branch),
+  model, effort, task and pull request decision, and waits for agreement. A
+  spoken turn can be transcribed wrongly, and a garbled task is the expensive
+  mistake. A new session, branch, repository, backend, model or effort requires
+  this start read-back and confirmation, never a silently reinterpreted follow-up.
 - `model` and `effort` are required. If the user did not say them, the chat
   asks; it never picks.
 - `name` is lowercase letters, digits and hyphens, short enough to say. It is
   the branch and the worktree's folder.
-- To redirect work in progress: `session_stop`, then `session_send`.
+- For an already-approved coding Session, user-requested `session_send`,
+  `session_ask`, `session_status` and `session_read` execute directly, without
+  `show_confirmation`, a permission request or another read-back. Retain the
+  Session's settings; clarify only an ambiguous target.
+- Working re:agent queues messages; working Claude Code refuses them. Do not
+  automatically stop a working Session to send a follow-up. Stop only at the
+  user's request and after confirmation; verify it stopped before sending an
+  immediate redirect. An unresolved stop is not a verified stop.
+- Trust and permission prompts are separate from conversational confirmation.
+  Claude Code's prompts require the user at the terminal; `show_confirmation`
+  cannot answer or bypass them.
+- Chat instructions and host-tool declarations are saved when the chat opens.
+  Old chats keep their behavior; a new chat receives the current follow-up
+  policy and may target an existing approved coding Session.
 - The change, push and pull-request facts in `session_status` come from git and
   `gh`, not from what the Session says it did.
 

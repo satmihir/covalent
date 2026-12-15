@@ -137,15 +137,30 @@ Successful `HostToolOutcome.data`:
 
 No widget ID is model-supplied. The handler returns immediately; it does not
 wait for a human, pretend the answer is Yes, or leave the Run suspended. The
-model finishes the turn with `fallback_text`. For a coding read-back, `prompt`
-contains the whole backend/repository/branch/model/effort/task/PR proposal, not
-just “Proceed?” This preserves the existing `CODING` requirements.
+model finishes the turn with `fallback_text`. For a coding start read-back,
+`prompt` contains the whole backend/repository/branch/model/effort/task/PR
+proposal, not just “Proceed?” A new session, branch, repository, backend, model
+or effort still requires this start read-back and agreement; do not reinterpret
+a follow-up as permission to start new work.
 
 Add instructions for new chats: use this only when a binary answer is useful;
 ask open-ended questions normally; call it once per turn, after any information
 gathering; do not execute the proposed action before the answer; finish with the
 returned text; never use it to answer a workspace/trust/permission approval.
-This instruction is conversational behavior, not an execution sandbox.
+For an already-approved coding session, user-requested `session_send`,
+`session_ask`, `session_status` and `session_read` execute directly: no
+`show_confirmation`, permission request or renewed read-back. Keep the existing
+session settings and clarify only an ambiguous target. A working re:agent
+session queues messages; working Claude Code refuses them. Do not stop work
+automatically to send a follow-up: stopping requires the user's request and
+confirmation, then verification it stopped before sending an immediate redirect.
+Trust and permission prompts remain separate and cannot be answered or bypassed
+with this widget; Claude Code's prompts require the user at the terminal.
+
+These instructions and tool declarations are saved when a chat opens. Existing
+chats are unchanged; use a new chat to receive the current follow-up policy,
+including when targeting an existing approved coding session. This instruction
+is conversational behavior, not an execution sandbox.
 
 ### Validation and finalization
 

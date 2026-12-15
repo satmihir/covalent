@@ -9,6 +9,9 @@ pub const PROMPT: &str = "\n\nWhen one ordinary Yes/No conversation answer is us
     agree to (including the complete coding read-back when applicable). Do not execute the \
     proposed action before their answer. After success finish with exactly the returned \
     fallback_text and wait for the next user message. Ask open-ended questions normally. \
+    Requested follow-ups on an existing, already-approved coding session do not need \
+    show_confirmation or a new read-back; execute session_send, session_ask, session_status \
+    or session_read directly. New session starts and user-requested stops still need confirmation. \
     This is not a tool approval: never use it for workspace, trust, or permission requests.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
