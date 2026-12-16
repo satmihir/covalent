@@ -50,6 +50,12 @@ agent can retry. On success it returns `fallback_text`; the agent finishes with
 exactly that text and waits. The user's answer arrives in the **next user turn**,
 not as a suspended tool result.
 
+Requested follow-ups on an existing, already-approved coding session execute
+`session_send`, `session_ask`, `session_status`, or `session_read` directly;
+neither `show_confirmation` nor `show_widget` should add another read-back.
+New session starts and user-requested stops still require confirmation. This
+keeps the default branch's follow-up policy intact with richer widgets enabled.
+
 Example tool arguments:
 
 ```json
@@ -122,7 +128,8 @@ it does not change workspace-approval endpoints or grant tool authority.
 
 ## Verification
 
-Final checks: `cargo fmt --check`, `cargo check`, and all 158 Rust tests passed
+After merging the updated default branch, `cargo fmt --check`, `cargo check`,
+and all 160 Rust tests passed
 (serial test execution); web typecheck, all 60 unit tests, production build,
 and all 151 enabled Chromium browser checks passed (one existing skip).
 Browser checks cover desktop and phone emulation, ordinary Yes/No behavior,

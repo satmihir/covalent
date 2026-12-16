@@ -9,7 +9,10 @@ pub const PROMPT: &str =
     show_widget once, after gathering information. Supply spoken text describing the question \
     and options, plus only the supported declarative components. Include all context needed \
     to answer. Every input field is required. After success finish with exactly the returned \
-    fallback_text and wait for the next user message. This is not a tool approval: never use \
+    fallback_text and wait for the next user message. Requested follow-ups on an existing, \
+    already-approved coding session do not need show_widget or a new read-back; execute \
+    session_send, session_ask, session_status or session_read directly. New session starts \
+    and user-requested stops still need confirmation. This is not a tool approval: never use \
     it for workspace, trust, or permission requests, and never execute a proposed action \
     before the user's answer.";
 
