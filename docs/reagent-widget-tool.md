@@ -16,7 +16,7 @@ Investigation baseline: `src/tools.rs` declares and dispatches
 `src/chats.rs` supply host tools and their callback to embedded re:agent.
 `src/confirmation.rs` verifies authoritative tool call/result pairs, and
 `src/store.rs` owns durable question/answer receipts. Rendering is in
-`web/src/Confirmation.tsx` and `web/src/Thread.tsx`. Covalent also owns browser
+`web/src/ConfirmationPanel.tsx` and `web/src/Thread.tsx`. Covalent also owns browser
 and native voice admission. These are application concerns, not general
 re:agent capabilities.
 

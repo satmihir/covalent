@@ -150,6 +150,7 @@ export const test = base.extend<{ fixture: ConfirmationFixture }>({
       }
       let body: unknown;
       if (method === "GET" && path === "/api/chats") body = { chats: [fixture.chat] };
+      else if (method === "POST" && path === "/api/chats") body = { chat: fixture.chat };
       else if (method === "GET" && path === "/api/coding-status") body = { chats: {} };
       else if (method === "GET" && path === "/api/models") body = {
         models: [{ id: "test-model", provider: "test", family: "Test", version: "1", efforts: ["medium"], effort: "medium", note: "" }],
@@ -177,3 +178,23 @@ export const group = (page: Page, prompt = PROMPT) => page.locator("section.conf
 });
 export const composer = (page: Page) => page.getByRole("textbox", { name: "Message", exact: true });
 export const openChat = (page: Page) => page.goto(`/c/${chat.id}`);
+
+/** Sends a first message from the new-chat page or the open chat, then delivers `question`
+ *  as its reply over the event stream, the way a reply arrives in a page that is open. */
+export async function askLive(page: Page, fixture: ConfirmationFixture, from: "new" | "open", question: WireMessage) {
+  fixture.messages = [];
+  fixture.response = async (route, posted) => {
+    if (fixture.posts.length > 1) return fixture.admit(route, posted);
+    fixture.messages = [
+      message({ id: String(posted.body.request_id), role: "user", text: String(posted.body.text), widget: undefined }),
+      { ...question, text: "", status: "pending", widget: undefined },
+    ];
+    await route.fulfill({ json: { messages: fixture.messages } });
+  };
+  await page.goto(from === "new" ? "/" : `/c/${chat.id}`);
+  await composer(page).fill("Ask me something.");
+  await composer(page).press("Enter");
+  await expect.poll(() => fixture.posts.length).toBe(1);
+  fixture.messages = [fixture.messages[0], question];
+  await emit(page, { type: "message", message: question });
+}
