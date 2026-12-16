@@ -149,6 +149,34 @@ widget/message IDs, and structured answer as explicitly labeled conversation
 data, not a tool approval. Source metadata distinguishes button/text/voice
 without changing the answer shape.
 
+## Answer presentation and history
+
+Widget-answer turns retain their original text, complete structured answer, and
+model-facing context. The existing durable `confirmation_response` metadata is
+also the explicit **widget-answer marker**; it is created during admission and
+reconstructed from the stored receipt on reload. No new answer wire shape,
+storage migration, role, prompt format, or model-history rewrite is introduced.
+
+The shared browser/WKWebView thread suppresses the user row (including its Copy
+action) only when a valid, unique, same-chat resolved widget receipt identifies
+that user/request ID and any supplied marker agrees with its widget, source,
+and values. The answer remains in the message array used for pairing replies,
+reconciliation, retry protection, and model history. Older stored answers without
+a marker can use the same durable receipt link. Plain JSON-looking user messages
+and clarification transcripts are not classified by their text and remain
+visible. Orphaned, pending, malformed, mismatched, or conflicting metadata fails
+visible instead of displaying an unanswered form beside an invisible answer.
+
+Frozen generic controls use recorded receipt values, not transient local form
+state. A readable field-by-field summary shows option labels, explicit `None`
+for empty multi-choice, and full entered text (including line breaks). Voice
+receipts label this summary **Understood from voice**. Values remain escaped
+plain text, never HTML/Markdown, and wrap on narrow screens. Selected buttons
+remain visibly marked; Yes/No widgets also retain their stored selection.
+Uncertain receipts show **Answer awaiting confirmation**, not a false successful
+submission; rejected/stale attempts show **Attempted answers**. Reloading,
+scrolling, or reopening the chat reconstructs presentation from stored history.
+
 ## Lifecycle and safety
 
 Reuse the existing confirmation response endpoint, durable single-active-question
@@ -195,3 +223,22 @@ the command's 120-second limit near completion; after confirming no test/server
 process remained, it passed with a longer command timeout. A supplementary
 strict TypeScript check of the widget browser tests exposed four preexisting
 fixture type assertions; these were corrected without changing runtime code.
+
+
+After the receipt-backed presentation follow-up, formatting/checking and all
+**202 Rust tests**, **75 frontend unit tests**, production build, strict
+TypeScript checks (including modified browser tests), and **199 Chromium browser
+checks** passed, with one existing skip. New regressions verify hidden answer
+rows/Copy actions, click/text/voice summaries, complete escaped multiline text,
+empty selections, scroll/reload/reopen, legacy markers, fail-visible malformed
+metadata, native-bridge rendering, ordered SSE receipt publication, durable
+store reopening, and exact unchanged model-facing user bytes.
+
+Development checks caught a checkpoint-free scripted test trying to reopen a
+model Session, an unused test import, and a duplicate End voice mode interaction
+in a targeted browser run that timed out. The tests were corrected; after
+checking that no Playwright/Vite/test-server process remained, the final full
+suite above passed. Reopened-store tests compare durable messages/receipts and
+replay/no-admission evidence; exact model bytes are checked on the original
+live scripted Session, not claimed from a nonexistent checkpoint. No new live
+iOS/WebKit, device, microphone/TTS, or paid-provider verification is claimed.

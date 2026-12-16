@@ -75,7 +75,11 @@ export class ConfirmationFixture {
     if (answer === "yes" || answer === "no" || (clicked && answer !== null && typeof answer === "object" && !Array.isArray(answer))) {
       this.messages = this.messages.map((row) => {
         const current = row.widget as Widget | undefined;
-        if (current?.id !== (clicked ? decodeURIComponent(posted.path.split("/")[5]) : target)) return row;
+        if (!current || current.id !== (clicked ? decodeURIComponent(posted.path.split("/")[5]) : target)) return row;
+        // Mirror admitted server rows, not just their widget receipt. Ordinary messages stay unmarked.
+        user.confirmation_response = {
+          widget_id: current.id, value: answer as NonNullable<Message["confirmation_response"]>["value"], source: clicked ? "button" : "text",
+        };
         return { ...row, widget: { ...current, state: "resolved", revision: current!.revision + 2, response: {
           request_id: requestId, value: answer, source: clicked ? "button" : "text",
           user_message_id: requestId, reply_message_id: `reply:${requestId}`,

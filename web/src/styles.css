@@ -2101,5 +2101,13 @@ a.session-link:focus-visible {
 .widget-field input:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .widget-buttons { display: flex; flex-wrap: wrap; gap: 10px; }
 .widget-buttons button { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; }
-.widget-buttons button[aria-pressed="true"] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.confirmation button[aria-pressed="true"] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); opacity: 1; }
 .widget-form > button { justify-self: start; }
+
+/* Stored answers stay readable even when native disabled inputs truncate/dim text. */
+.widget-answer { min-width: 0; border-top: 1px solid var(--border); padding-top: 12px; }
+.widget-answer-title { margin: 0 0 8px; font-weight: 600; }
+.widget-answer dl { margin: 0; display: grid; gap: 8px; }
+.widget-answer dt { color: var(--muted); font-size: 14px; }
+.widget-answer dd { margin: 2px 0 0; color: var(--text); }
+.widget-answer dt, .widget-answer dd { white-space: pre-wrap; overflow-wrap: anywhere; }

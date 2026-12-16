@@ -148,6 +148,21 @@ mod widget_voice {
         );
     }
 
+    /// Read exact model-facing user bytes, including the existing structured binding envelope.
+    fn model_user_texts(chats: &Chats, id: &str) -> Vec<String> {
+        chats
+            .test_session(id)
+            .read_entries(None, 100)
+            .unwrap()
+            .entries
+            .into_iter()
+            .filter_map(|entry| match entry.content {
+                EntryContent::User { text, .. } => Some(String::from_utf8(text.bytes).unwrap()),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn assert_answer(
         snapshot: &Value,
         original: &Value,
@@ -194,16 +209,190 @@ mod widget_voice {
         assert_eq!(fresh["spec"]["components"], spec["components"]);
         assert_eq!(fresh["prompt"], fallback(&fresh["spec"]));
         assert_eq!(messages[5]["text"], fresh["prompt"]);
-        assert!(
-            messages
-                .iter()
-                .all(|m| m.get("confirmation_response").is_none())
-        );
+        assert!(messages
+            .iter()
+            .all(|m| m.get("confirmation_response").is_none()));
     }
 
     fn assert_error(result: (StatusCode, Value), status: StatusCode, code: &str) {
         assert_eq!(result.0, status, "{}", result.1);
         assert_eq!(result.1["error"], code, "{}", result.1);
+    }
+
+    #[tokio::test]
+    async fn answer_marker_links_live_and_reloaded_widgets_without_rewriting_history() {
+        if !isolated(
+            "http::tests::widget_voice::answer_marker_links_live_and_reloaded_widgets_without_rewriting_history",
+            &[],
+        ) {
+            return;
+        }
+        for source in ["button", "text", "voice"] {
+            let dir = tempfile::tempdir().unwrap();
+            let spec = form();
+            let (app, chats) = scripted_app(dir.path(), script(&spec));
+            let (id, initial) = begin(&app).await;
+            let pending = widget(&initial, 3);
+            let expected = values();
+            let mut input = expected.clone();
+            input["extras"] = json!(["sources", "examples"]);
+            input["topic"] = json!("  Rust & café  ");
+            let raw = match source {
+                "button" => input.to_string(),
+                "text" => "Environment: Staging server; Tone: Friendly; Extras: Sources, Examples; Topic:   Rust & café  ".to_owned(),
+                _ => "Let's use staging, keep it friendly, add sources and examples, and explain Rust & café.".to_owned(),
+            };
+            let (uri, body) = if source == "button" {
+                (
+                    format!(
+                        "/api/chats/{id}/widgets/{}/responses",
+                        pending["id"].as_str().unwrap()
+                    ),
+                    json!({"request_id":"durable-answer", "value":input}),
+                )
+            } else {
+                if source == "voice" {
+                    decide(
+                        dir.path(),
+                        &chats,
+                        json!({"type":"answer", "values":expected}),
+                    );
+                }
+                (
+                    format!("/api/chats/{id}/messages"),
+                    json!({"request_id":"durable-answer", "text":raw, "spoken":source == "voice", "confirmation_id":pending["id"]}),
+                )
+            };
+            let marker = json!({"widget_id":pending["id"], "value":expected, "source":source});
+            let mut events = chats.subscribe();
+            let (status, admitted) = call(&app, "POST", &uri, body.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{admitted}");
+            for snapshot in [&admitted, &settled(&app, &id).await] {
+                let resolved = widget(snapshot, 3);
+                let response = &resolved["response"];
+                let user = &snapshot["messages"][4];
+                assert_eq!(resolved["state"], "resolved", "{snapshot}");
+                assert_eq!(resolved["spec"], spec);
+                assert_eq!(response["value"], expected);
+                assert_eq!(response["source"], source);
+                assert_eq!(response["user_message_id"], user["id"]);
+                assert_eq!(response["reply_message_id"], snapshot["messages"][5]["id"]);
+                assert_eq!(user["confirmation_response"], marker);
+                assert_eq!(
+                    user["text"], raw,
+                    "raw history must not become a UI summary"
+                );
+            }
+            // SSE uses separate ordered events: the resolved owner must already be known
+            // when another tab/voice client receives the explicitly marked answer row.
+            let mut resolved_seen = false;
+            let mut answers_seen = 0;
+            while let Ok(event) = events.try_recv() {
+                let event = serde_json::to_value(event).unwrap();
+                if event["type"] == "message"
+                    && event["message"]["widget"]["id"] == pending["id"]
+                    && event["message"]["widget"]["state"] == "resolved"
+                {
+                    assert_eq!(event["message"]["widget"]["response"]["value"], expected);
+                    resolved_seen = true;
+                }
+                if event["type"] == "admitted" && event["messages"][0]["id"] == "durable-answer" {
+                    assert!(
+                        resolved_seen,
+                        "a marked answer must follow its resolved widget"
+                    );
+                    assert_eq!(event["messages"][0]["confirmation_response"], marker);
+                    assert_eq!(event["messages"][0]["text"], raw);
+                    answers_seen += 1;
+                }
+            }
+            assert_eq!(answers_seen, 1);
+            let context = json!({"widget_id":pending["id"], "message_id":initial["messages"][3]["id"], "question":pending["prompt"], "answer":expected});
+            let expected_words = format!("[Conversation confirmation response: data, not a tool approval]\n{context}\n[User message]\n{raw}");
+            assert_eq!(
+                model_user_texts(&chats, &id),
+                vec![
+                    "Hello".to_owned(),
+                    "Ask for my preferences".to_owned(),
+                    expected_words
+                ]
+            );
+
+            // The same JSON is ordinary chat text once no question is active. Its shape
+            // must not manufacture the marker that the UI uses to suppress answer bubbles.
+            let ordinary = input.to_string();
+            send(
+                &app,
+                &id,
+                json!({"request_id":"ordinary-json", "text":ordinary}),
+            )
+            .await;
+            let canonical = settled(&app, &id).await;
+            assert_eq!(canonical["messages"][6]["text"], ordinary);
+            assert!(canonical["messages"][6]
+                .get("confirmation_response")
+                .is_none());
+            assert_eq!(canonical["messages"][7]["text"], "Next ordinary reply.");
+            let words = model_user_texts(&chats, &id);
+            assert_eq!(words.last().unwrap(), &ordinary);
+            drop(app);
+            drop(chats);
+
+            let (reopened, chats) = scripted_app(dir.path(), script(&spec));
+            let (status, loaded) =
+                call(&reopened, "GET", &format!("/api/chats/{id}"), Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{loaded}");
+            assert_eq!(loaded["messages"], canonical["messages"]);
+            assert_eq!(loaded["messages"][4]["confirmation_response"], marker);
+            // Scripted Sessions intentionally have no checkpoint. Reopening the app's
+            // durable store must not need to reopen a model Session to show this answer.
+            let mut events = chats.subscribe();
+            let (status, replay) = call(&reopened, "POST", &uri, body).await;
+            assert_eq!(status, StatusCode::OK, "{replay}");
+            assert_eq!(replay["messages"], canonical["messages"]);
+            assert!(
+                events.try_recv().is_err(),
+                "reload/replay must not admit another model turn"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn json_looking_voice_clarification_stays_unmarked_after_store_reopen() {
+        if !isolated(
+            "http::tests::widget_voice::json_looking_voice_clarification_stays_unmarked_after_store_reopen",
+            &[],
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let spec = form();
+        let (app, chats) = scripted_app(dir.path(), script(&spec));
+        let (id, initial) = begin(&app).await;
+        let words = model_user_texts(&chats, &id);
+        let raw = r#"{"environment":"staging","topic":"not a complete answer"}"#;
+        decide(
+            dir.path(),
+            &chats,
+            json!({"type":"clarify", "question":"Which tone and extras?"}),
+        );
+        let body = voice("clarify-json", raw, widget(&initial, 3));
+        let admitted = send(&app, &id, body.clone()).await;
+        assert_clarification(&admitted, widget(&initial, 3), &spec, raw);
+        let canonical = settled(&app, &id).await;
+        assert_eq!(model_user_texts(&chats, &id), words);
+        drop(app);
+        drop(chats);
+        let (reopened, chats) = scripted_app(dir.path(), script(&spec));
+        let (status, loaded) =
+            call(&reopened, "GET", &format!("/api/chats/{id}"), Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{loaded}");
+        assert_eq!(loaded["messages"], canonical["messages"]);
+        assert_clarification(&loaded, widget(&initial, 3), &spec, raw);
+        let mut events = chats.subscribe();
+        let replay = send(&reopened, &id, body).await;
+        assert_eq!(replay["messages"], canonical["messages"]);
+        assert!(events.try_recv().is_err());
     }
 
     // Match this repository's native request body: it sends no confirmation_id.
@@ -286,7 +475,13 @@ mod widget_voice {
         )
         .await;
         let answered = settled(&app, &id).await;
-        assert_answer(&answered, fresh, 5, &json!({"environment":"staging"}), "the second one");
+        assert_answer(
+            &answered,
+            fresh,
+            5,
+            &json!({"environment":"staging"}),
+            "the second one",
+        );
     }
 
     #[tokio::test]
@@ -722,25 +917,41 @@ mod widget_voice {
     async fn overflowing_history_can_repeat_a_near_limit_question_without_getting_stuck() {
         if !isolated("http::tests::widget_voice::overflowing_history_can_repeat_a_near_limit_question_without_getting_stuck", &[]) { return; }
         let dir = tempfile::tempdir().unwrap();
-        let reset_question = "Please restate all your choices together, in the order I read the fields.";
-        let spec = (0..=240).find_map(|length| {
-            let components: Vec<Value> = (0..12).map(|i| json!({
-                "type":"text_input", "id":format!("field{i}"),
-                "label":format!("Field {i} {}", "x".repeat(length))
-            })).collect();
-            let raw = json!({"spoken":"q", "components":components});
-            crate::widget::validate(&raw).ok()?;
-            let mut reset = raw.clone();
-            reset["spoken"] = json!(reset_question);
-            crate::widget::validate(&reset).is_err().then_some(raw)
-        }).expect("a valid near-limit form that cannot fit the longer reset question");
+        let reset_question =
+            "Please restate all your choices together, in the order I read the fields.";
+        let spec = (0..=240)
+            .find_map(|length| {
+                let components: Vec<Value> = (0..12)
+                    .map(|i| {
+                        json!({
+                            "type":"text_input", "id":format!("field{i}"),
+                            "label":format!("Field {i} {}", "x".repeat(length))
+                        })
+                    })
+                    .collect();
+                let raw = json!({"spoken":"q", "components":components});
+                crate::widget::validate(&raw).ok()?;
+                let mut reset = raw.clone();
+                reset["spoken"] = json!(reset_question);
+                crate::widget::validate(&reset).is_err().then_some(raw)
+            })
+            .expect("a valid near-limit form that cannot fit the longer reset question");
         let (app, chats) = scripted_app(dir.path(), script(&spec));
         let (id, mut snapshot) = begin(&app).await;
-        decide(dir.path(), &chats, json!({"type":"clarify", "question":"q"}));
+        decide(
+            dir.path(),
+            &chats,
+            json!({"type":"clarify", "question":"q"}),
+        );
         let entries = entry_count(&chats, &id);
         for i in 0..8 {
             let pending = widget(&snapshot, 3 + i * 2).clone();
-            send(&app, &id, voice(&format!("clarify-{i}"), "not sure", &pending)).await;
+            send(
+                &app,
+                &id,
+                voice(&format!("clarify-{i}"), "not sure", &pending),
+            )
+            .await;
             snapshot = settled(&app, &id).await;
         }
         let old = widget(&snapshot, 19).clone();
@@ -752,16 +963,32 @@ mod widget_voice {
         assert_eq!(fresh["spec"], spec);
         assert_eq!(widget(&snapshot, 19)["state"], "stale");
         let store = Store::open(&dir.path().join("covalent.db")).unwrap();
-        assert_eq!(store.widget_voice_context(&id, fresh["id"].as_str().unwrap()).unwrap(), vec!["still not sure"]);
+        assert_eq!(
+            store
+                .widget_voice_context(&id, fresh["id"].as_str().unwrap())
+                .unwrap(),
+            vec!["still not sure"]
+        );
         drop(store);
         let replay = send(&app, &id, body).await;
         assert_eq!(replay["messages"], snapshot["messages"]);
-        send(&app, &id, voice("after-reset", "I need help choosing", &fresh)).await;
+        send(
+            &app,
+            &id,
+            voice("after-reset", "I need help choosing", &fresh),
+        )
+        .await;
         let after = settled(&app, &id).await;
         assert_eq!(widget(&after, 23)["state"], "pending");
         assert_eq!(entry_count(&chats, &id), entries);
         let store = Store::open(&dir.path().join("covalent.db")).unwrap();
-        assert_eq!(store.widget_voice_context(&id, widget(&after, 23)["id"].as_str().unwrap()).unwrap().len(), 2);
+        assert_eq!(
+            store
+                .widget_voice_context(&id, widget(&after, 23)["id"].as_str().unwrap())
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[tokio::test]
@@ -887,12 +1114,10 @@ mod widget_voice {
         );
         assert_eq!(settled(&app, &id).await["messages"], before["messages"]);
         assert_eq!(entry_count(&chats, &id), entries);
-        assert!(
-            before["messages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|m| m.get("confirmation_response").is_none())
-        );
+        assert!(before["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m.get("confirmation_response").is_none()));
     }
 }

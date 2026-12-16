@@ -1,7 +1,7 @@
-import type { Page } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 import {
   chat, composer, connection, deferred, emit, expect, message, openChat, test, widget,
-  type ConfirmationFixture, type Widget,
+  type ConfirmationFixture, type Widget, type WireMessage,
 } from "./confirmation-fixtures";
 import { mockVoice, startVoice, voiceStatus } from "./voice-fixtures";
 import { legacyWidgetFallback, widgetFallback, type WidgetSpec } from "../../src/widget";
@@ -46,6 +46,32 @@ async function fillAnswers(page: Page) {
   await panel(page).getByRole("textbox", { name: /^Preferred time(?: \(required\))?$/ }).fill(answers.time);
 }
 
+const summary = (form: Locator, label = "Submitted answers") => form.getByRole("region", { name: label, exact: true });
+
+async function expectSavedAnswers(form: Locator, label = "Submitted answers", topics = ["Setup", "Testing"], time = answers.time) {
+  const saved = summary(form, label);
+  await expect(form.getByText(label, { exact: true })).toBeVisible();
+  await expect(saved).toBeVisible();
+  await expect(form.getByText(/^For a text reply, use /)).toHaveCount(0);
+  await expect(saved.locator("dt")).toHaveText(["Pace", "Format", "Topics", "Preferred time"]);
+  await expect(saved.locator("dd")).toHaveCount(4);
+  await expect(saved.locator("dd").nth(0)).toHaveText("Careful");
+  await expect(saved.locator("dd").nth(1)).toHaveText("Example");
+  for (const topic of topics) await expect(saved.locator("dd").nth(2)).toContainText(topic);
+  await expect(saved.locator("dd").nth(3)).toHaveText(time);
+  await expect(form.getByRole("button", { name: "Careful", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(form.getByRole("button", { name: "Quick", exact: true })).toHaveAttribute("aria-pressed", "false");
+  await expect(form.getByRole("radio", { name: "Example", exact: true })).toBeChecked();
+  await expect(form.getByRole("radio", { name: "Outline", exact: true })).not.toBeChecked();
+  for (const topic of ["Setup", "Testing"]) {
+    const checkbox = form.getByRole("checkbox", { name: topic, exact: true });
+    if (topics.includes(topic)) await expect(checkbox).toBeChecked();
+    else await expect(checkbox).not.toBeChecked();
+  }
+  await expect(form.getByRole("textbox", { name: /^Preferred time/ })).toHaveValue(time.replace(/\n/g, ""));
+  for (const control of await form.locator(".widget-form button, .widget-form input").all()) await expect(control).toBeDisabled();
+}
+
 test.beforeEach(async ({ fixture }) => { fixture.messages = [genericMessage()]; });
 
 test("mixed required fields submit one object without consuming the draft or attachment", async ({ page, fixture }, testInfo) => {
@@ -81,6 +107,9 @@ test("mixed required fields submit one object without consuming the draft or att
   if (testInfo.project.use.hasTouch) await submit.tap();
   else await submit.click();
   await expect(form.getByRole("status")).toHaveText("Answer submitted.");
+  await expectSavedAnswers(form);
+  await expect(page.locator(".row.user")).toHaveCount(0);
+  await expect(page.locator(".user-actions").getByRole("button", { name: "Copy", exact: true })).toHaveCount(0);
   expect(fixture.posts).toEqual([{
     path: `/api/chats/${chat.id}/widgets/${ID}/responses`,
     body: { request_id: expect.any(String), value: answers },
@@ -131,6 +160,13 @@ test("None explicitly answers a required untouched multi-choice with an empty ar
   await expect(none).toBeDisabled();
   expect(fixture.posts).toHaveLength(1);
   expect(fixture.posts[0].body.value).toEqual({ ...answers, topics: [] });
+  await expectSavedAnswers(form, "Submitted answers", ["None"]);
+  await page.reload();
+  await expectSavedAnswers(form, "Submitted answers", ["None"]);
+  await expect(none).toHaveAttribute("aria-pressed", "true");
+  for (const checkbox of await form.getByRole("checkbox").all()) await expect(checkbox).not.toBeChecked();
+  await expect(page.locator(".row.user")).toHaveCount(0);
+  expect(fixture.posts).toHaveLength(1);
 });
 
 test("one buttons field submits directly and rapid duplicate activation dispatches once", async ({ page, fixture }) => {
@@ -281,6 +317,8 @@ for (const state of ["stale", "unresolved"] as const) {
     await expect(panel(page).getByRole("status")).toHaveText(status);
     await page.reload();
     await expect(panel(page).getByRole("status")).toHaveText(status);
+    if (state === "unresolved") await expectSavedAnswers(panel(page), "Answer awaiting confirmation");
+    else await expect(panel(page).locator("dl")).toHaveCount(0);
     for (const control of await panel(page).locator(".widget-form button, .widget-form input").all()) await expect(control).toBeDisabled();
     expect(fixture.posts).toEqual([]);
   });
@@ -330,7 +368,8 @@ for (const scenario of [
       const requestId = String(posted.body.request_id);
       fixture.messages = [message({ text: FALLBACK, widget: { ...question, state: "resolved", revision: 3, response: {
         request_id: requestId, value: scenario.value, source: "text", user_message_id: requestId, reply_message_id: `reply:${requestId}`,
-      } } }), message({ id: requestId, role: "user", text: scenario.text, widget: undefined }), message({ id: `reply:${requestId}`, text: "Got it.", widget: undefined })];
+      } } }), message({ id: requestId, role: "user", text: scenario.text, widget: undefined,
+        confirmation_response: { widget_id: ID, value: scenario.value, source: "text" } }), message({ id: `reply:${requestId}`, text: "Got it.", widget: undefined })];
       await route.fulfill({ json: { messages: fixture.messages } });
     };
     await openChat(page);
@@ -344,6 +383,13 @@ for (const scenario of [
     } });
     expect(fixture.posts[0].body).not.toHaveProperty("value");
     await expect(composer(page)).toHaveValue("");
+    await expect(panel(page).getByText("Submitted answers", { exact: true })).toBeVisible();
+    await expect(summary(panel(page)).locator("dd")).toHaveCount(Object.keys(scenario.value).length);
+    await expect(page.locator(".row.user")).toHaveCount(0);
+    await page.reload();
+    await expect(summary(panel(page))).toBeVisible();
+    await expect(page.locator(".row.user")).toHaveCount(0);
+    expect(fixture.posts).toHaveLength(1);
 
     fixture.response = null;
     const next = "Explain the next step.";
@@ -371,7 +417,8 @@ const acceptSpoken = (fixture: ConfirmationFixture, question: Widget, value: Rec
     return current?.id === question.id ? { ...row, widget: { ...question, state: "resolved", revision: question.revision + 2, response: {
       request_id: requestId, value, source: "voice", user_message_id: requestId, reply_message_id: `reply:${requestId}`,
     } } } : row;
-  }), message({ id: requestId, role: "user", text: String(posted.body.text), created_at_ms: now - 1, widget: undefined }),
+  }), message({ id: requestId, role: "user", text: String(posted.body.text), created_at_ms: now - 1, widget: undefined,
+    confirmation_response: { widget_id: question.id, value, source: "voice" } }),
   message({ id: `reply:${requestId}`, text: "Got it.", created_at_ms: now, widget: undefined })];
   await route.fulfill({ json: { messages: fixture.messages } });
 };
@@ -398,6 +445,8 @@ test("natural spoken mixed-field answers bind raw text, then the next ordinary u
   expect(fixture.posts).toHaveLength(1);
   expectSpokenPost(fixture, 0, NATURAL, ID);
   expect(voice.transcriptions).toBe(1);
+  await expectSavedAnswers(panel(page), "Understood from voice");
+  await expect(page.locator(".row.user")).toHaveCount(0);
 
   fixture.response = null;
   const next = "Now explain how to get started.";
@@ -408,6 +457,12 @@ test("natural spoken mixed-field answers bind raw text, then the next ordinary u
     request_id: expect.any(String), text: next, spoken: true, attachments: [],
   } });
   await expect(panel(page).getByRole("status")).toHaveText("Answer submitted.");
+  await expect(page.locator(".row.user .bubble")).toHaveText(next);
+  await page.getByRole("button", { name: "End voice mode", exact: true }).click();
+  await page.reload();
+  await expectSavedAnswers(panel(page), "Understood from voice");
+  await expect(page.locator(".row.user .bubble")).toHaveText(next);
+  expect(fixture.posts).toHaveLength(2);
 });
 
 test("the same natural language typed into the composer is still an ordinary unbound message", async ({ page, fixture }) => {
@@ -577,6 +632,7 @@ test("a completed clarification stales the old form and the next raw utterance b
   await expect(panel(page).last().getByText(fresh.spec!.spoken, { exact: true })).toBeVisible();
   await expect(voiceStatus(page)).toHaveText("Listening");
   expectSpokenPost(fixture, 0, ambiguous, ID);
+  await expect(page.locator(".row.user .bubble")).toHaveText(ambiguous);
   expect((fixture.messages.at(-1)!.widget as Widget).spec).toEqual({ ...original.spec!, spoken: fresh.spec!.spoken });
   await expect.poll(() => panel(page).last().getByRole("form").innerText()).toBe(originalFormText);
   const clarificationSpeech = `/api/chats/${chat.id}/messages/reply:${fixture.posts[0].body.request_id}/speech`;
@@ -602,6 +658,8 @@ test("a completed clarification stales the old form and the next raw utterance b
   await page.reload();
   await expect(panel(page).first().getByRole("status")).toHaveText("This question is no longer active.");
   await expect(panel(page).last().getByRole("status")).toHaveText("Answer submitted.");
+  await expectSavedAnswers(panel(page).last(), "Understood from voice");
+  await expect(page.locator(".row.user .bubble")).toHaveText(ambiguous);
   expect(fixture.posts).toHaveLength(2);
 });
 
@@ -645,3 +703,112 @@ for (const state of ["pending", "resolved"] as const) {
     }
   });
 }
+
+
+test("clicked JSON answers disappear entirely while frozen choices survive scrolling, reload, and reopening", async ({ page, fixture }, testInfo) => {
+  await openChat(page);
+  await fillAnswers(page);
+  await panel(page).getByRole("button", { name: "Submit answers", exact: true }).click();
+  await expectSavedAnswers(panel(page));
+  const raw = JSON.stringify(answers);
+  expect(fixture.messages.find((row) => row.role === "user")?.text).toBe(raw);
+  await expect(page.locator(".row.user")).toHaveCount(0);
+  await expect(page.locator(".thread").getByText(raw, { exact: true })).toHaveCount(0);
+  await expect(page.locator(".user-actions")).toHaveCount(0);
+
+  // Later conversation pushes the frozen form off screen without losing its receipt.
+  const later = message({ id: "later-reply", widget: undefined, text: Array.from({ length: 70 }, (_, i) => `Later explanation line ${i}.`).join("\n\n") });
+  fixture.messages.push(later);
+  await emit(page, { type: "message", message: later });
+  await page.locator(".thread").evaluate((element) => { element.scrollTop = element.scrollHeight; });
+  await panel(page).getByText("Submitted answers", { exact: true }).scrollIntoViewIfNeeded();
+  await expectSavedAnswers(panel(page));
+  await expect(page.locator(".row.user")).toHaveCount(0);
+  await page.reload();
+  await panel(page).scrollIntoViewIfNeeded();
+  await expectSavedAnswers(panel(page));
+  await expect(page.locator(".row.user")).toHaveCount(0);
+  await expect(page.locator(".user-actions")).toHaveCount(0);
+
+  const navigation = testInfo.project.use.isMobile ? page.locator(".topbar") : page.locator("#chat-sidebar");
+  await navigation.getByRole("button", { name: "New chat", exact: true }).click();
+  await expect(page).toHaveURL(/\/$/);
+  await page.goBack();
+  await expect(page).toHaveURL(`/c/${chat.id}`);
+  await panel(page).scrollIntoViewIfNeeded();
+  await expectSavedAnswers(panel(page));
+  await expect(page.locator(".row.user")).toHaveCount(0);
+  expect(fixture.posts).toHaveLength(1);
+});
+
+test("stored multiline and hostile-looking answers remain complete inert text in the frozen summary", async ({ page, fixture }) => {
+  const fullText = `First line\nSecond line with **literal Markdown** and <img src=x onerror=alert(1)>\nhttps://example.com/answer\n${"long readable answer ".repeat(45)}END`;
+  const value = { ...answers, topics: [], time: fullText };
+  const receipt = { request_id: "stored-text", value, source: "text" as const, user_message_id: "stored-text", reply_message_id: "stored-reply" };
+  fixture.messages = [genericMessage({ state: "resolved", revision: 3, response: receipt }), message({
+    id: "stored-text", role: "user", widget: undefined, text: JSON.stringify(value),
+    confirmation_response: { widget_id: ID, value, source: "text" },
+  })];
+  for (const reopen of [false, true]) {
+    if (reopen) await page.reload();
+    else await openChat(page);
+    await expectSavedAnswers(panel(page), "Submitted answers", ["None"], fullText);
+    const entered = summary(panel(page)).locator("dd").nth(3);
+    expect(await entered.textContent()).toBe(fullText);
+    await expect(entered).toHaveCSS("white-space", "pre-wrap");
+    await expect(summary(panel(page)).locator("img, a, strong, iframe, script")).toHaveCount(0);
+    await expect(page.locator(".row.user")).toHaveCount(0);
+  }
+  expect(fixture.posts).toEqual([]);
+});
+
+test("answer-like JSON and unsupported or conflicting receipt metadata fail visible", async ({ page, fixture }) => {
+  const visible: string[] = [];
+  fixture.messages = [];
+  const add = (name: string, alter: (owner: WireMessage, user: WireMessage) => WireMessage[]) => {
+    const value = { ...answers, time: name };
+    const requestId = `answer-${visible.length}`;
+    const id = `visible-widget-${visible.length}`;
+    const owner = message({ id: `question-${visible.length}`, widget: generic({ id, state: "resolved", revision: 3, response: {
+      request_id: requestId, value, source: "button", user_message_id: requestId, reply_message_id: `reply:${requestId}`,
+    } }) });
+    const user = message({ id: requestId, role: "user", widget: undefined, text: JSON.stringify(value),
+      confirmation_response: { widget_id: id, value, source: "button" } });
+    visible.push(user.text);
+    fixture.messages.push(...alter(owner, user));
+  };
+  add("marker without a widget", (_owner, user) => [user]);
+  add("pending question", (owner, user) => [{ ...owner, widget: { ...owner.widget as Widget, state: "pending", response: null } }, user]);
+  add("unresolved answer", (owner, user) => [{ ...owner, widget: { ...owner.widget as Widget, state: "unresolved" } }, user]);
+  add("unknown widget version", (owner, user) => [{ ...owner, widget: { ...owner.widget as Widget, version: 2 } }, user]);
+  add("invalid stored answer", (owner, user) => [{ ...owner, widget: { ...owner.widget as Widget, response: { ...(owner.widget as Widget).response!, value: { ...answers, pace: "not-an-option" } } } }, user]);
+  add("request link disagrees", (owner, user) => [ { ...owner, widget: { ...owner.widget as Widget, response: { ...(owner.widget as Widget).response!, request_id: "another-request" } } }, user]);
+  add("marker points elsewhere", (owner, user) => [owner, { ...user, confirmation_response: { ...user.confirmation_response!, widget_id: "unrelated-widget" } }]);
+  add("marker source disagrees", (owner, user) => [owner, { ...user, confirmation_response: { ...user.confirmation_response!, source: "voice" } }]);
+  add("marker value disagrees", (owner, user) => [owner, { ...user, confirmation_response: { ...user.confirmation_response!, value: answers } }]);
+  add("conflicted question", (owner, user) => [{ ...owner, widgetConflict: true }, user]);
+  add("cross-chat receipt", (owner, user) => [{ ...owner, chat_id: "another-chat" }, user]);
+  add("incomplete user answer", (owner, user) => [owner, { ...user, status: "pending" }]);
+  add("answer with a file", (owner, user) => [owner, { ...user, attachments: [{ path: "notes.txt", size: 5 }] }]);
+  add("ordinary JSON without a receipt", (_owner, user) => [{ ...user, confirmation_response: undefined }]);
+  add("two incompatible receipts", (owner, user) => [owner, { ...owner, id: "conflicting-question", widget: generic({ id: "other-receipt", state: "resolved", revision: 3, response: {
+    ...(owner.widget as Widget).response!, value: { ...answers, pace: "quick" },
+  } }) }, user]);
+  await openChat(page);
+  await expect(page.locator(".row.user .bubble")).toHaveText(visible);
+  await expect(page.locator(".user-actions").getByRole("button", { name: "Copy", exact: true })).toHaveCount(visible.length);
+  await page.reload();
+  await expect(page.locator(".row.user .bubble")).toHaveText(visible);
+  expect(fixture.posts).toEqual([]);
+});
+
+test("legacy unmarked answers hide with a resolved receipt but identical ordinary JSON stays visible", async ({ page, fixture }) => {
+  fixture.messages = [resolved("legacy-user"), message({ id: "legacy-user", role: "user", text: JSON.stringify(answers), widget: undefined }),
+    message({ id: "ordinary-json", role: "user", text: JSON.stringify(answers), widget: undefined })];
+  await openChat(page);
+  await expect(page.locator(".row.user")).toHaveCount(1);
+  await expect(page.locator(".row.user .bubble")).toHaveText(JSON.stringify(answers));
+  await page.reload();
+  await expect(page.locator(".row.user")).toHaveCount(1);
+  expect(fixture.posts).toEqual([]);
+});
