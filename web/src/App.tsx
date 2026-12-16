@@ -14,7 +14,7 @@ import {
 import { play, type Playback } from "./audio";
 import { CODING_READ_PREFIX, codingDots, codingReads, codingStatusRefresh } from "./codingStatus";
 import { Composer } from "./Composer";
-import { trimConversationText, confirmationValue, isConfirmationAnswer, messageConfirmation, pendingConfirmation, reconcile, upsert, type ConfirmationAttempt, type ConfirmationValue } from "./confirmation";
+import { trimConversationText, boundAnswerValue, equalWidgetData, validAnswerValue, isConfirmationAnswer, messageConfirmation, pendingConfirmation, reconcile, upsert, type ConfirmationAttempt, type ConfirmationValue } from "./confirmation";
 import type { Reply, VoiceContext } from "./voiceLoop";
 
 // Voice mode brings a speech detector and ONNX Runtime; they load when it is first opened.
@@ -392,10 +392,14 @@ export function App() {
   ): Promise<Reply | null> => {
     // VoiceLoop owns concurrent utterances and barge-in; do not serialize its sends.
     if (!spoken && sendLock.current) return null;
-    const binary = confirmationValue(text, files.length + paths.length) !== null;
     const target = binding ?? { chatId: current.current, id: null };
     const prior = typedAttempt.current;
-    const replay = binary && prior && prior.chatId === current.current && prior.text === text && prior.spoken === spoken && prior.binding === target.id;
+    const replay = !files.length && !paths.length && !!prior && prior.chatId === current.current && prior.text === text && prior.spoken === spoken && prior.binding === target.id;
+    // A bound generic answer is classified against its captured spec, including during voice transcription.
+    const binary = replay || boundAnswerValue(messagesRef.current, target.id, text, files.length + paths.length) !== null ||
+      boundAnswerValue(messagesRef.current, pendingConfirmation(messagesRef.current), text, files.length + paths.length) !== null ||
+      // If a generic question vanished during an utterance, never silently send that utterance unbound.
+      (!!target.id && !files.length && !paths.length && !messagesRef.current.some((m) => messageConfirmation(m)?.id === target.id));
     if (binary && !replay && (target.chatId !== current.current || target.id !== pendingConfirmation(messagesRef.current))) {
       setNotice({ text: "The question changed. Review it before sending this answer.", tone: "error" });
       return null;
@@ -565,12 +569,14 @@ export function App() {
   const empty = !chatId && messages.length === 0;
   const archived = openChat?.archived_at_ms != null;
   const confirmationDisabled = archived ? "This chat is archived."
-    : voiceMode ? "Say Yes or No, or leave voice mode to tap."
+    : voiceMode ? (messages.some((m) => messageConfirmation(m)?.type === "widget" && messageConfirmation(m)?.state === "pending")
+      ? "Speak your answer using the field IDs read aloud, or leave voice mode to use the form." : "Say Yes or No, or leave voice mode to tap.")
     : dictating ? "Finish dictation to use these buttons."
     : readyChat !== chatId || !connected.current ? "Reconnect and synchronize the conversation to answer."
     : messages.some((m) => m.role === "assistant" && m.status === "pending") || sending ? "Wait for the current reply before answering." : undefined;
   const boundDraft = draftBinding.current;
-  const draftChanged = !!confirmationValue(draft, attached.length) && !!boundDraft &&
+  const draftChanged = !!boundDraft && (boundAnswerValue(messages, boundDraft.id, draft, attached.length) !== null ||
+    boundAnswerValue(messages, pendingConfirmation(messages), draft, attached.length) !== null) &&
     (boundDraft.chatId !== chatId || boundDraft.id !== pendingConfirmation(messages));
 
   const updateAttempt = (key: string, attempt: ConfirmationAttempt) => {
@@ -590,11 +596,11 @@ export function App() {
   };
   const answerConfirmation = async (message: Message, value: ConfirmationValue) => {
     const widget = messageConfirmation(message);
-    if (!widget || widget.state !== "pending" || message.widgetConflict || confirmationDisabled || sendLock.current ||
+    if (!widget || !validAnswerValue(widget, value) || widget.state !== "pending" || message.widgetConflict || confirmationDisabled || sendLock.current ||
         pendingConfirmation(messagesRef.current) !== widget.id || current.current !== message.chat_id) return;
     const key = `${message.chat_id}:${widget.id}`;
     const previous = attempts.current[key];
-    if (previous && (previous.state !== "retry" || previous.value !== value)) return;
+    if (previous && (previous.state !== "retry" || !equalWidgetData(previous.value, value))) return;
     const requestId = previous?.requestId ?? crypto.randomUUID();
     updateAttempt(key, { requestId, value, state: "sending" });
     sendLock.current = true;

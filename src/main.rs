@@ -16,6 +16,7 @@ mod speech;
 mod store;
 mod title;
 mod tools;
+mod widget;
 
 use std::path::PathBuf;
 

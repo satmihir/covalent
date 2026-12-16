@@ -365,6 +365,7 @@ impl Store {
                 conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
             }
         }
+        migrate_widget_storage(&conn)?;
         // Every recorded coding observation proves session history, even without a full reply.
         conn.execute(
             "UPDATE chats SET had_coding_session = 1 WHERE had_coding_session = 0 AND id IN (
@@ -563,9 +564,7 @@ impl Store {
         if request_id.trim().is_empty()
             || request_id.len() > 128
             || fingerprint.is_empty()
-            || confirmation::normalize(text) != Some(value)
             || spoken != (source == AnswerSource::Voice)
-            || (source == AnswerSource::Button && text != value.text())
         {
             return Err(rusqlite::Error::InvalidQuery);
         }
@@ -575,15 +574,20 @@ impl Store {
             [chat_id, id],
             confirmation_row,
         )?;
+        validate_submission(&widget, &value, source, text)?;
+        let (legacy_value, answer_json) = match &value {
+            AnswerValue::Fields(fields) => (None, Some(fields.to_string())),
+            _ => (Some(value.as_str()), None),
+        };
         let n = tx.execute(
             "UPDATE conversation_confirmations SET state = 'submitting', revision = revision + 1,
-                request_id = ?3, value = ?4, source = ?5, submitted_text = ?6, spoken = ?7, request_fingerprint = ?8
+                request_id = ?3, value = ?4, source = ?5, submitted_text = ?6, spoken = ?7, request_fingerprint = ?8, answer_json = ?9
              WHERE chat_id = ?1 AND id = ?2 AND state = 'pending'
                 AND NOT EXISTS (SELECT 1 FROM messages WHERE id = ?3)
                 AND EXISTS (SELECT 1 FROM chats WHERE id = ?1 AND archived_at_ms IS NULL)
                 AND NOT EXISTS (SELECT 1 FROM messages WHERE chat_id = ?1 AND role = 'assistant' AND status = 'pending')
                 AND message_id = (SELECT id FROM messages WHERE chat_id = ?1 AND role IN ('user','assistant') ORDER BY rowid DESC LIMIT 1)",
-            params![chat_id, id, request_id, value.as_str(), source.as_str(), text, spoken, fingerprint],
+            params![chat_id, id, request_id, legacy_value, source.as_str(), text, spoken, fingerprint, answer_json],
         )?;
         if n != 1 {
             return Err(rusqlite::Error::QueryReturnedNoRows);
@@ -783,18 +787,31 @@ impl Store {
         let tx = self.conn.transaction()?;
         insert_message(&tx, user)?;
         insert_message(&tx, reply)?;
-        let claimed: Option<(String, String, String, String, String, String)> = tx.query_row(
-            "SELECT id, chat_id, state, value, source, submitted_text FROM conversation_confirmations WHERE request_id = ?1",
-            [&user.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-        ).optional()?;
-        if let Some((id, chat_id, state, value, source, text)) = claimed {
+        let claimed = tx
+            .query_row(
+                &format!("{CONFIRMATION_SELECT} WHERE c.request_id = ?1"),
+                [&user.id],
+                |row| {
+                    Ok((
+                        confirmation_row(row)?,
+                        row.get::<_, String>("chat_id")?,
+                        row.get::<_, String>("submitted_text")?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((widget, chat_id, text)) = claimed {
+            let response = widget
+                .response
+                .as_ref()
+                .ok_or(rusqlite::Error::InvalidQuery)?;
             let expected = Answer {
-                widget_id: id.clone(),
-                value: parse_answer(&value)?,
-                source: parse_source(&source)?,
+                widget_id: widget.id.clone(),
+                value: response.value.clone(),
+                source: response.source,
             };
             if chat_id != user.chat_id
-                || state != "submitting"
+                || widget.state != "submitting"
                 || text != user.text
                 || user.role != "user"
                 || reply.role != "assistant"
@@ -807,7 +824,7 @@ impl Store {
                 return Err(rusqlite::Error::InvalidQuery);
             }
             let n = tx.execute("UPDATE conversation_confirmations SET state = 'resolved', revision = revision + 1, user_message_id = ?2, reply_message_id = ?3 WHERE id = ?1 AND state = 'submitting'",
-                params![id, user.id, reply.id])?;
+                params![widget.id, user.id, reply.id])?;
             if n != 1 {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
             }
@@ -851,7 +868,6 @@ impl Store {
                 || reply.role != "assistant"
                 || reply.status != "complete"
                 || widget.message_id != reply.id
-                || widget.kind != "confirmation"
                 || widget.version != 1
                 || widget.revision != 1
                 || widget.response.is_some()
@@ -864,8 +880,8 @@ impl Store {
                         widget.reason.as_deref(),
                         Some("superseded" | "archived" | "context_changed")
                     ))
-                || !confirmation::answer(&serde_json::json!({"prompt":widget.prompt})).ok
-                || reply.text != confirmation::fallback(&widget.prompt)
+                || validate_question(widget).is_err()
+                || reply.text != widget.fallback()
             {
                 return Err(rusqlite::Error::InvalidQuery);
             }
@@ -873,9 +889,15 @@ impl Store {
             if owner.chat_id != reply.chat_id || owner.role != "assistant" {
                 return Err(rusqlite::Error::InvalidQuery);
             }
-            tx.execute("INSERT INTO conversation_confirmations (id, chat_id, message_id, source_call_id, version, prompt, state, revision, reason)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![widget.id, reply.chat_id, id, widget.source_call_id, widget.version, widget.prompt, widget.state, widget.revision, widget.reason])?;
+            let spec = widget
+                .spec
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            tx.execute("INSERT INTO conversation_confirmations (id, chat_id, message_id, source_call_id, version, prompt, state, revision, reason, spec)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![widget.id, reply.chat_id, id, widget.source_call_id, widget.version, widget.prompt, widget.state, widget.revision, widget.reason, spec])?;
         }
         if refused {
             tx.execute(
@@ -886,6 +908,107 @@ impl Store {
         let reply = find_message(&tx, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         tx.commit()?;
         Ok(reply)
+    }
+}
+
+/// Old databases constrain every claimed value to yes/no and prompts to 2048 bytes.
+/// Rebuild only this leaf table, atomically preserving receipts, foreign keys, and indexes.
+fn migrate_widget_storage(conn: &Connection) -> rusqlite::Result<()> {
+    let has_spec: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('conversation_confirmations') WHERE name = 'spec')",
+        [], |row| row.get(0),
+    )?;
+    if has_spec {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch("CREATE TABLE conversation_confirmations_widgets (
+        id TEXT PRIMARY KEY NOT NULL,
+        chat_id TEXT NOT NULL REFERENCES chats(id),
+        message_id TEXT NOT NULL UNIQUE REFERENCES messages(id),
+        source_call_id TEXT NOT NULL,
+        version INTEGER NOT NULL CHECK (version = 1),
+        prompt TEXT NOT NULL CHECK (length(CAST(prompt AS BLOB)) BETWEEN 1 AND 16384),
+        state TEXT NOT NULL CHECK (state IN ('pending','submitting','resolved','stale','unresolved')),
+        revision INTEGER NOT NULL CHECK (revision > 0),
+        reason TEXT CHECK (reason IN ('superseded','archived','context_changed','admission_rejected','admission_unknown')),
+        request_id TEXT UNIQUE,
+        value TEXT CHECK (value IN ('yes','no')),
+        source TEXT CHECK (source IN ('button','text','voice')),
+        submitted_text TEXT,
+        spoken INTEGER CHECK (spoken IN (0,1)),
+        request_fingerprint TEXT,
+        user_message_id TEXT UNIQUE REFERENCES messages(id),
+        reply_message_id TEXT UNIQUE REFERENCES messages(id),
+        spec TEXT,
+        answer_json TEXT,
+        CHECK ((request_id IS NULL AND value IS NULL AND answer_json IS NULL AND source IS NULL AND submitted_text IS NULL AND spoken IS NULL AND request_fingerprint IS NULL AND user_message_id IS NULL AND reply_message_id IS NULL)
+            OR (request_id IS NOT NULL AND source IS NOT NULL AND submitted_text IS NOT NULL AND spoken IS NOT NULL AND request_fingerprint IS NOT NULL
+                AND ((spec IS NULL AND value IS NOT NULL AND answer_json IS NULL) OR (spec IS NOT NULL AND value IS NULL AND answer_json IS NOT NULL)))),
+        CHECK (state != 'pending' OR request_id IS NULL),
+        CHECK (state NOT IN ('submitting','resolved','unresolved') OR request_id IS NOT NULL),
+        CHECK ((state = 'resolved' AND user_message_id IS NOT NULL AND reply_message_id IS NOT NULL)
+            OR (state != 'resolved' AND user_message_id IS NULL AND reply_message_id IS NULL))
+    );
+    INSERT INTO conversation_confirmations_widgets
+        (id,chat_id,message_id,source_call_id,version,prompt,state,revision,reason,request_id,value,source,submitted_text,spoken,request_fingerprint,user_message_id,reply_message_id)
+        SELECT id,chat_id,message_id,source_call_id,version,prompt,state,revision,reason,request_id,value,source,submitted_text,spoken,request_fingerprint,user_message_id,reply_message_id FROM conversation_confirmations;
+    DROP TABLE conversation_confirmations;
+    ALTER TABLE conversation_confirmations_widgets RENAME TO conversation_confirmations;
+    CREATE UNIQUE INDEX confirmation_active_chat ON conversation_confirmations(chat_id) WHERE state IN ('pending','submitting');")?;
+    tx.commit()
+}
+
+fn validate_question(widget: &Widget) -> rusqlite::Result<()> {
+    let valid = match &widget.spec {
+        Some(spec) if widget.kind == "widget" => {
+            let json = serde_json::to_value(spec).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            crate::widget::validate(&json).is_ok_and(|canonical| canonical == *spec)
+                && crate::widget::answer(&json).ok
+                && widget.prompt == crate::widget::fallback(spec)
+        }
+        None if widget.kind == "confirmation" => {
+            widget.prompt.trim() == widget.prompt
+                && confirmation::answer(&serde_json::json!({"prompt":widget.prompt})).ok
+        }
+        _ => false,
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(rusqlite::Error::InvalidQuery)
+    }
+}
+
+fn validate_submission(
+    widget: &Widget,
+    value: &AnswerValue,
+    source: AnswerSource,
+    text: &str,
+) -> rusqlite::Result<()> {
+    let canonical = widget
+        .validate_value(value)
+        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+    if canonical != *value {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let valid = match source {
+        AnswerSource::Button => match value {
+            AnswerValue::Fields(_) => {
+                serde_json::from_str(text)
+                    .ok()
+                    .and_then(|fields| widget.validate_value(&AnswerValue::Fields(fields)).ok())
+                    .as_ref()
+                    == Some(value)
+            }
+            _ => text == value.text(),
+        },
+        AnswerSource::Text | AnswerSource::Voice => widget.normalize(text).as_ref() == Some(value),
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(rusqlite::Error::InvalidQuery)
     }
 }
 
@@ -925,7 +1048,34 @@ fn confirmation_row(row: &Row) -> rusqlite::Result<Widget> {
     let fingerprint: Option<String> = row.get("request_fingerprint")?;
     let user_message_id: Option<String> = row.get("user_message_id")?;
     let reply_message_id: Option<String> = row.get("reply_message_id")?;
-    let output = confirmation::answer(&serde_json::json!({"prompt":prompt}));
+    let spec = row
+        .get::<_, Option<String>>("spec")?
+        .map(|raw| {
+            let json: serde_json::Value =
+                serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            crate::widget::validate(&json).map_err(|_| rusqlite::Error::InvalidQuery)
+        })
+        .transpose()?;
+    let answer_json: Option<String> = row.get("answer_json")?;
+    let mut widget = Widget {
+        kind: if spec.is_some() {
+            "widget"
+        } else {
+            "confirmation"
+        }
+        .into(),
+        version,
+        id: id.clone(),
+        revision,
+        prompt: prompt.clone(),
+        spec,
+        state: state.clone(),
+        response: None,
+        reason: reason.clone(),
+        message_id: row.get("message_id")?,
+        source_call_id: source_call_id.clone(),
+    };
+    validate_question(&widget)?;
     if version != 1
         || revision == 0
         || id.is_empty()
@@ -933,10 +1083,7 @@ fn confirmation_row(row: &Row) -> rusqlite::Result<Widget> {
         || row.get::<_, String>("owner_role")? != "assistant"
         || row.get::<_, String>("owner_status")? != "complete"
         || row.get::<_, String>("owner_chat")? != row.get::<_, String>("chat_id")?
-        || !output.ok
-        || prompt.trim() != prompt
-        || output.data["fallback_text"] != confirmation::fallback(&prompt)
-        || row.get::<_, String>("owner_text")? != confirmation::fallback(&prompt)
+        || row.get::<_, String>("owner_text")? != widget.fallback()
         || !matches!(
             state.as_str(),
             "pending" | "submitting" | "resolved" | "stale" | "unresolved"
@@ -958,15 +1105,24 @@ fn confirmation_row(row: &Row) -> rusqlite::Result<Widget> {
         return Err(rusqlite::Error::InvalidQuery);
     }
     let response = if let Some(request_id) = request {
-        let value = parse_answer(value.as_deref().ok_or(rusqlite::Error::InvalidQuery)?)?;
+        let value = match (&widget.spec, value.as_deref(), answer_json.as_deref()) {
+            (None, Some(value), None) => parse_answer(value)?,
+            (Some(_), None, Some(fields)) => {
+                let fields =
+                    serde_json::from_str(fields).map_err(|_| rusqlite::Error::InvalidQuery)?;
+                AnswerValue::Fields(fields)
+            }
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        };
         let source = parse_source(source.as_deref().ok_or(rusqlite::Error::InvalidQuery)?)?;
         if request_id.trim().is_empty()
             || request_id.len() > 128
             || state == "pending"
-            || text.as_deref().and_then(confirmation::normalize) != Some(value)
+            || text
+                .as_deref()
+                .is_none_or(|text| validate_submission(&widget, &value, source, text).is_err())
             || spoken != Some(source == AnswerSource::Voice)
             || fingerprint.as_deref().is_none_or(str::is_empty)
-            || (source == AnswerSource::Button && text.as_deref() != Some(value.text()))
             || (state == "resolved"
                 && (user_message_id.as_deref() != Some(&request_id) || reply_message_id.is_none()))
             || (state != "resolved" && (user_message_id.is_some() || reply_message_id.is_some()))
@@ -983,6 +1139,7 @@ fn confirmation_row(row: &Row) -> rusqlite::Result<Widget> {
     } else {
         if !matches!(state.as_str(), "pending" | "stale")
             || value.is_some()
+            || answer_json.is_some()
             || source.is_some()
             || text.is_some()
             || spoken.is_some()
@@ -994,18 +1151,8 @@ fn confirmation_row(row: &Row) -> rusqlite::Result<Widget> {
         }
         None
     };
-    Ok(Widget {
-        kind: "confirmation".into(),
-        version,
-        id,
-        revision,
-        prompt,
-        state,
-        response,
-        reason,
-        message_id: row.get("message_id")?,
-        source_call_id,
-    })
+    widget.response = response;
+    Ok(widget)
 }
 
 fn decorate_message(conn: &Connection, message: &mut Message) {
@@ -1159,6 +1306,7 @@ mod tests {
             id: format!("widget-{id}"),
             revision: 1,
             prompt: "Question?".into(),
+            spec: None,
             state: "pending".into(),
             response: None,
             reason: None,
@@ -1179,6 +1327,398 @@ mod tests {
             false,
             "fingerprint",
         )
+    }
+
+    fn generic_question(store: &mut Store, id: &str) -> Message {
+        let spec = crate::widget::validate(&serde_json::json!({
+            "spoken":"Choose a format.", "components":[{
+                "type":"single_choice", "id":"length", "label":"Length",
+                "options":[{"value":"short","label":"Short"},{"value":"long","label":"Long"}]
+            }]
+        }))
+        .unwrap();
+        let mut message = reply(id, "pending");
+        store.insert_message(&message).unwrap();
+        message.status = "complete".into();
+        message.text = crate::widget::fallback(&spec);
+        message.widget = Some(Widget {
+            kind: "widget".into(),
+            version: 1,
+            id: format!("widget-{id}"),
+            revision: 1,
+            prompt: message.text.clone(),
+            spec: Some(spec),
+            state: "pending".into(),
+            response: None,
+            reason: None,
+            message_id: id.into(),
+            source_call_id: format!("call-{id}"),
+        });
+        store.finish_message(&message, false).unwrap()
+    }
+
+    fn generic_claim(store: &mut Store, source: AnswerSource) -> rusqlite::Result<Message> {
+        let value = AnswerValue::Fields(serde_json::json!({"length":"short"}));
+        let text = if source == AnswerSource::Button {
+            value.text()
+        } else {
+            "SHORT!".into()
+        };
+        store.claim_confirmation(
+            "c",
+            "widget-question",
+            "answer",
+            value,
+            source,
+            &text,
+            source == AnswerSource::Voice,
+            "generic-fingerprint",
+        )
+    }
+
+    #[test]
+    fn generic_buttons_text_and_voice_resolve_to_identical_durable_field_objects() {
+        for source in [
+            AnswerSource::Button,
+            AnswerSource::Text,
+            AnswerSource::Voice,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("covalent.db");
+            let mut store = Store::open(&path).unwrap();
+            store.create_chat("c", "m", "", None, 1).unwrap();
+            let original = generic_question(&mut store, "question");
+            drop(store);
+            let mut store = Store::open(&path).unwrap();
+            assert_eq!(store.active_confirmation("c").unwrap(), original.widget);
+            let claimed = generic_claim(&mut store, source).unwrap();
+            let response = claimed.widget.unwrap().response.unwrap();
+            assert_eq!(
+                response.value,
+                AnswerValue::Fields(serde_json::json!({"length":"short"}))
+            );
+            let (legacy, structured): (Option<String>, Option<String>) = store
+                .conn
+                .query_row(
+                    "SELECT value, answer_json FROM conversation_confirmations",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert!(legacy.is_none());
+            assert_eq!(structured.as_deref(), Some("{\"length\":\"short\"}"));
+            let mut user = reply("answer", "complete");
+            user.role = "user".into();
+            user.text = if source == AnswerSource::Button {
+                response.value.text()
+            } else {
+                "SHORT!".into()
+            };
+            user.confirmation_response = Some(Answer {
+                widget_id: "widget-question".into(),
+                value: response.value.clone(),
+                source,
+            });
+            store
+                .insert_turn(&user, &reply("continuation", "pending"), None, &[])
+                .unwrap();
+            drop(store);
+            let mut store = Store::open(&path).unwrap();
+            let receipt = store.confirmation_receipt("answer").unwrap().unwrap();
+            assert_eq!(receipt.widget.state, "resolved");
+            assert_eq!(receipt.widget.revision, 3);
+            assert_eq!(receipt.fingerprint, "generic-fingerprint");
+            assert_eq!(
+                receipt.widget.response.as_ref().unwrap().value,
+                response.value
+            );
+            assert_eq!(
+                store
+                    .message("answer")
+                    .unwrap()
+                    .unwrap()
+                    .confirmation_response,
+                user.confirmation_response
+            );
+            assert!(generic_claim(&mut store, source).is_err());
+        }
+    }
+
+    #[test]
+    fn generic_forms_preserve_long_fallbacks_and_canonical_complete_answers() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        store.create_chat("c", "m", "", None, 1).unwrap();
+        let spec = crate::widget::validate(&serde_json::json!({
+            "spoken":"Context ".repeat(200),
+            "components":[{"type":"text","text":"Detail ".repeat(90)},
+                {"type":"group","label":"Preferences","components":[
+                    {"type":"multi_choice","id":"colors","label":"Colors","options":[
+                        {"value":"red","label":"Red"},{"value":"blue","label":"Blue"}]},
+                    {"type":"text_input","id":"notes","label":"Notes"}]}]
+        }))
+        .unwrap();
+        let mut message = reply("question", "pending");
+        store.insert_message(&message).unwrap();
+        message.status = "complete".into();
+        message.text = crate::widget::fallback(&spec);
+        assert!(message.text.len() > 2048);
+        message.widget = Some(Widget {
+            kind: "widget".into(),
+            version: 1,
+            id: "widget-question".into(),
+            revision: 1,
+            prompt: message.text.clone(),
+            spec: Some(spec),
+            state: "pending".into(),
+            response: None,
+            reason: None,
+            message_id: "question".into(),
+            source_call_id: "call-question".into(),
+        });
+        let message = store.finish_message(&message, false).unwrap();
+        let widget = message.widget.unwrap();
+        let canonical = widget
+            .validate_value(&AnswerValue::Fields(serde_json::json!({
+                "notes":"  Detailed  ","colors":["blue","red"]
+            })))
+            .unwrap();
+        assert_eq!(
+            canonical,
+            AnswerValue::Fields(serde_json::json!({"notes":"Detailed","colors":["red","blue"]}))
+        );
+        assert_eq!(
+            widget.normalize("Colors: blue, red; Notes: Detailed"),
+            Some(canonical.clone())
+        );
+        for text in [
+            "not JSON",
+            "[]",
+            "{}",
+            r#"{"notes":"Detailed","colors":["red"]}"#,
+            r#"{"notes":"Detailed","colors":["red","blue"],"unknown":"x"}"#,
+        ] {
+            assert!(store
+                .claim_confirmation(
+                    "c",
+                    "widget-question",
+                    "answer",
+                    canonical.clone(),
+                    AnswerSource::Button,
+                    text,
+                    false,
+                    "fingerprint"
+                )
+                .is_err());
+        }
+        // Preserve the raw UI payload, but compare semantically after canonicalizing.
+        let raw_text = r#"{ "notes": "  Detailed  ", "colors": ["blue", "red"] }"#;
+        let claimed = store
+            .claim_confirmation(
+                "c",
+                "widget-question",
+                "answer",
+                canonical.clone(),
+                AnswerSource::Button,
+                raw_text,
+                false,
+                "fingerprint",
+            )
+            .unwrap();
+        assert_eq!(claimed.widget.unwrap().response.unwrap().value, canonical);
+        let saved_text: String = store
+            .conn
+            .query_row(
+                "SELECT submitted_text FROM conversation_confirmations",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved_text, raw_text);
+        let mut user = reply("answer", "complete");
+        user.role = "user".into();
+        user.text = raw_text.into();
+        user.confirmation_response = Some(Answer {
+            widget_id: "widget-question".into(),
+            value: canonical.clone(),
+            source: AnswerSource::Button,
+        });
+        store
+            .insert_turn(&user, &reply("continuation", "pending"), None, &[])
+            .unwrap();
+        let receipt = store.confirmation_receipt("answer").unwrap().unwrap();
+        assert_eq!(receipt.widget.state, "resolved");
+        assert_eq!(receipt.widget.response.unwrap().value, canonical);
+        assert_eq!(
+            store
+                .confirmation_receipt("answer")
+                .unwrap()
+                .unwrap()
+                .widget
+                .prompt,
+            message.text
+        );
+    }
+
+    #[test]
+    fn generic_claims_validate_whole_values_and_exact_speech_before_claiming() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        store.create_chat("c", "m", "", None, 1).unwrap();
+        generic_question(&mut store, "question");
+        for fields in [
+            serde_json::json!({}),
+            serde_json::json!({"length":"unknown"}),
+            serde_json::json!({"length":"short","extra":"x"}),
+            serde_json::json!({"length":["short"]}),
+            serde_json::json!([]),
+        ] {
+            let value = AnswerValue::Fields(fields);
+            assert!(store
+                .claim_confirmation(
+                    "c",
+                    "widget-question",
+                    "answer",
+                    value.clone(),
+                    AnswerSource::Button,
+                    &value.text(),
+                    false,
+                    "fingerprint"
+                )
+                .is_err());
+        }
+        let value = AnswerValue::Fields(serde_json::json!({"length":"short"}));
+        for text in ["Yes", "short please", "short or long", "Long", "short!!"] {
+            assert!(store
+                .claim_confirmation(
+                    "c",
+                    "widget-question",
+                    "answer",
+                    value.clone(),
+                    AnswerSource::Voice,
+                    text,
+                    true,
+                    "fingerprint"
+                )
+                .is_err());
+        }
+        assert!(store
+            .claim_confirmation(
+                "c",
+                "widget-question",
+                "answer",
+                AnswerValue::Yes,
+                AnswerSource::Button,
+                "Yes",
+                false,
+                "fingerprint"
+            )
+            .is_err());
+        assert_eq!(
+            store.active_confirmation("c").unwrap().unwrap().state,
+            "pending"
+        );
+        generic_claim(&mut store, AnswerSource::Button).unwrap();
+    }
+
+    #[test]
+    fn generic_corrupt_specs_questions_and_receipts_fail_closed_without_losing_text() {
+        for sql in [
+            "UPDATE conversation_confirmations SET spec = '{'",
+            "UPDATE conversation_confirmations SET spec = '{\"spoken\":\"Question\",\"components\":[],\"url\":\"x\"}'",
+            "UPDATE conversation_confirmations SET prompt = 'Changed question'",
+            "UPDATE messages SET text = 'Changed question' WHERE id = 'question'",
+            "UPDATE conversation_confirmations SET answer_json = '[]'",
+            "UPDATE conversation_confirmations SET answer_json = '{}'",
+            "UPDATE conversation_confirmations SET answer_json = '{\"length\":\"unknown\"}'",
+            "UPDATE conversation_confirmations SET answer_json = '{\"length\":\"short\",\"unknown\":\"x\"}'",
+            "UPDATE conversation_confirmations SET source = 'unknown'",
+            "UPDATE conversation_confirmations SET submitted_text = 'long'",
+        ] {
+            let mut store = Store::open(Path::new(":memory:")).unwrap();
+            store.create_chat("c", "m", "", None, 1).unwrap();
+            let original = generic_question(&mut store, "question");
+            generic_claim(&mut store, AnswerSource::Voice).unwrap();
+            store.conn.pragma_update(None, "ignore_check_constraints", true).unwrap();
+            store.conn.execute(sql, []).unwrap();
+            assert!(store.confirmation_receipt("answer").is_err(), "{sql}");
+            assert!(store.active_confirmation("c").is_err(), "{sql}");
+            let displayed = store.message("question").unwrap().unwrap();
+            assert!(displayed.widget.is_none(), "{sql}");
+            if !sql.starts_with("UPDATE messages") { assert_eq!(displayed.text, original.text); }
+        }
+    }
+
+    #[test]
+    fn generic_interrupted_and_archived_questions_never_reopen() {
+        for claimed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("covalent.db");
+            let mut store = Store::open(&path).unwrap();
+            store.create_chat("c", "m", "", None, 1).unwrap();
+            generic_question(&mut store, "question");
+            if claimed {
+                generic_claim(&mut store, AnswerSource::Button).unwrap();
+            } else {
+                store
+                    .conn
+                    .execute("UPDATE chats SET archived_at_ms = 2 WHERE id = 'c'", [])
+                    .unwrap();
+            }
+            drop(store);
+            let mut store = Store::open(&path).unwrap();
+            let widget = store.confirmation("c", "widget-question").unwrap().unwrap();
+            assert_eq!(widget.state, if claimed { "unresolved" } else { "stale" });
+            assert_eq!(
+                widget.reason.as_deref(),
+                Some(if claimed {
+                    "admission_unknown"
+                } else {
+                    "archived"
+                })
+            );
+            assert!(generic_claim(&mut store, AnswerSource::Button).is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_confirmation_database_migrates_without_changing_receipts_or_wire_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("covalent.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE chats (id TEXT PRIMARY KEY, title TEXT, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);
+            CREATE TABLE messages (id TEXT PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(id), role TEXT NOT NULL, text TEXT NOT NULL, status TEXT NOT NULL, reason TEXT, created_at_ms INTEGER NOT NULL);
+            CREATE TABLE conversation_confirmations (
+                id TEXT PRIMARY KEY NOT NULL, chat_id TEXT NOT NULL REFERENCES chats(id), message_id TEXT NOT NULL UNIQUE REFERENCES messages(id), source_call_id TEXT NOT NULL,
+                version INTEGER NOT NULL CHECK (version = 1), prompt TEXT NOT NULL CHECK (length(CAST(prompt AS BLOB)) BETWEEN 1 AND 2048),
+                state TEXT NOT NULL CHECK (state IN ('pending','submitting','resolved','stale','unresolved')), revision INTEGER NOT NULL CHECK (revision > 0),
+                reason TEXT, request_id TEXT UNIQUE, value TEXT CHECK (value IN ('yes','no')), source TEXT, submitted_text TEXT, spoken INTEGER, request_fingerprint TEXT,
+                user_message_id TEXT UNIQUE REFERENCES messages(id), reply_message_id TEXT UNIQUE REFERENCES messages(id));
+            INSERT INTO chats VALUES ('c',NULL,1,1);
+            INSERT INTO messages VALUES ('question','c','assistant','Question?' || char(10) || char(10) || 'Reply Yes or No.','complete',NULL,1);
+            INSERT INTO messages VALUES ('answer','c','user','Yes','complete',NULL,2);
+            INSERT INTO messages VALUES ('continuation','c','assistant','Done','complete',NULL,3);
+            INSERT INTO conversation_confirmations VALUES ('widget-question','c','question','call-question',1,'Question?','resolved',3,NULL,'answer','yes','button','Yes',0,'fingerprint','answer','continuation');").unwrap();
+        drop(conn);
+        for _ in 0..2 {
+            let store = Store::open(&path).unwrap();
+            let receipt = store.confirmation_receipt("answer").unwrap().unwrap();
+            assert_eq!(
+                receipt.widget.response.as_ref().unwrap().value,
+                AnswerValue::Yes
+            );
+            assert_eq!(receipt.widget.state, "resolved");
+            assert_eq!(receipt.fingerprint, "fingerprint");
+            let wire = serde_json::to_value(&receipt.widget).unwrap();
+            assert_eq!(wire["type"], "confirmation");
+            assert_eq!(wire["response"]["value"], "yes");
+            assert!(wire.get("spec").is_none());
+            assert!(store
+                .conn
+                .execute(
+                    "UPDATE conversation_confirmations SET value = 'unknown'",
+                    []
+                )
+                .is_err());
+        }
     }
 
     #[test]

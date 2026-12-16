@@ -10,7 +10,7 @@ pub const CODING: &str = r#"
 
 If the user wants something built, fixed or tested in a repository, guide them to a coding session on their computer. They don't need to say "start a session". Discuss ideas and answer how-to questions without launching work. For a follow-up on existing work, use that session, not a new branch.
 
-Follow-ups. For an existing coding session the user already approved, execute the user's requested session_send, session_ask, session_status or session_read directly. Do not ask for permission, call show_confirmation or give a new read-back for these follow-ups. Reuse the session and its approved repository, branch, backend, model and effort; clarify only if the target or request is ambiguous. Prepare, Confirm and Start below apply only to new sessions, including a new branch, repository, backend, model or effort, not to follow-ups on the approved session.
+Follow-ups. For an existing coding session the user already approved, execute the user's requested session_send, session_ask, session_status or session_read directly. Do not ask for permission, call show_confirmation or give a new read-back for these follow-ups. Do not substitute show_widget for a follow-up confirmation or read-back. Reuse the session and its approved repository, branch, backend, model and effort; clarify only if the target or request is ambiguous. Prepare, Confirm and Start below apply only to new sessions, including a new branch, repository, backend, model or effort, not to follow-ups on the approved session.
 
 Prepare. Ask which repository if unclear. Use repo_find for a partial name; clarify ambiguous matches. Propose a short branch name if needed. Plan to commit on that branch without pushing or opening a pull request unless asked. Ask for missing choices together, not one at a time.
 
@@ -48,6 +48,19 @@ fn tool(
 /// Declarations are saved when a chat opens. `claude_code_configured` reflects opt-in only;
 /// the running backend checks the executable, capabilities and auth at start, not here.
 pub fn declarations(models: &str, claude_code_configured: bool) -> Vec<HostTool> {
+    declarations_for_backend(crate::coding::BACKEND, models, claude_code_configured)
+}
+
+/// Application host tools belong only to the embedded re:agent runtime. A provider's
+/// model family (including Claude via re:agent) is not the execution backend.
+fn declarations_for_backend(
+    backend: &str,
+    models: &str,
+    claude_code_configured: bool,
+) -> Vec<HostTool> {
+    if backend != crate::coding::BACKEND {
+        return vec![];
+    }
     let availability = if claude_code_configured {
         "Claude Code was configured when this chat opened; launch still checks CLI capabilities and observes subscription sign-in in a separate preflight, not during dispatch."
     } else {
@@ -55,6 +68,12 @@ pub fn declarations(models: &str, claude_code_configured: bool) -> Vec<HostTool>
     };
     let session = json!({"type":"string","description":"Prefer the stable session_id from session_start, session_list or session_status. Use a name only if unambiguous."});
     vec![
+        HostTool {
+            name: "show_widget".into(),
+            description: "Ask an ordinary conversation question using a small fixed UI form. Supply required plain-text spoken describing the question and options, and components (text, buttons, single_choice, multi_choice, text_input, group). No styling, markup, scripts, permissions or actions. Do not use for requested follow-ups on an existing, already-approved coding session. Every field is required. Use at most one question widget per turn. On validation failure correct the spec and retry. After success finish with exactly the returned fallback_text and wait for the next user message; the answer arrives as structured conversation data, not as this tool's result.".into(),
+            input_schema: crate::widget::schema(),
+            read_only: true,
+        },
         tool("show_confirmation", true, "Ask one ordinary Yes/No question with all context the user must agree to. For a coding start, include the complete read-back. Do not use for requested follow-ups on an existing, already-approved coding session. This does not request or grant tool permissions. After success, finish with exactly the returned fallback_text and wait for the user's next message.",
             json!({"prompt":{"type":"string"}}), &["prompt"]),
         tool("repo_find", true, "Find GitHub repositories by part of their name: Covalent's clones first, then the user's own repositories (private ones too), then public ones. Says which are cloned.",
@@ -120,6 +139,9 @@ fn reagent_options(call: &HostToolCall) -> Result<(&str, &str), String> {
 /// Answer runs one coding tool call, and returns the Run it started in a coding Session, if
 /// it started one.
 pub fn answer(coding: &Coding, call: &HostToolCall) -> (HostToolOutcome, Option<Begun>) {
+    if call.name == "show_widget" {
+        return (crate::widget::answer(&call.arguments), None);
+    }
     if call.name == "show_confirmation" {
         return (crate::confirmation::answer(&call.arguments), None);
     }
@@ -213,6 +235,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn widget_exposure_is_by_runtime_backend_not_provider_or_cli_opt_in() {
+        for configured in [false, true] {
+            let tools = declarations_for_backend("re:agent", "Claude or OpenAI", configured);
+            let widget = tools.iter().find(|t| t.name == "show_widget").unwrap();
+            assert!(widget.read_only);
+            assert_eq!(widget.input_schema["additionalProperties"], false);
+            assert_eq!(
+                widget.input_schema["required"],
+                json!(["spoken", "components"])
+            );
+            for backend in ["claude-code", "unknown", "", "reagent"] {
+                assert!(declarations_for_backend(backend, "", configured).is_empty());
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let coding = Coding::new(dir.path().to_owned());
+        let (outcome, begun) = answer(
+            &coding,
+            &HostToolCall {
+                name: "show_widget".into(),
+                arguments: json!({"spoken":"Continue?", "components":[], "html":"<script>"}),
+                cancelled: Default::default(),
+            },
+        );
+        assert!(!outcome.ok);
+        assert!(!outcome.message.is_empty());
+        assert!(begun.is_none());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
     fn approved_session_followups_bypass_confirmation_in_all_instruction_surfaces() {
         let followups = CODING
             .split("Follow-ups. ")
@@ -232,6 +285,10 @@ mod tests {
         let confirmation = crate::confirmation::PROMPT;
         assert!(confirmation.contains("already-approved coding session do not need"));
         assert!(confirmation.contains("show_confirmation or a new read-back"));
+        let widget_prompt = crate::widget::PROMPT;
+        assert!(widget_prompt.contains("already-approved coding session do not need"));
+        assert!(widget_prompt.contains("show_widget or a new read-back"));
+        assert!(followups.contains("Do not substitute show_widget"));
         let tools = declarations("example-model", false);
         for (name, read_only) in [
             ("session_send", false),
@@ -241,6 +298,7 @@ mod tests {
         ] {
             assert!(followups.contains(name));
             assert!(confirmation.contains(name));
+            assert!(widget_prompt.contains(name));
             let tool = tools.iter().find(|tool| tool.name == name).unwrap();
             assert!(tool
                 .description
@@ -260,12 +318,14 @@ mod tests {
                 }
             );
         }
-        assert!(tools
-            .iter()
-            .find(|tool| tool.name == "show_confirmation")
-            .unwrap()
-            .description
-            .contains("Do not use for requested follow-ups"));
+        for name in ["show_confirmation", "show_widget"] {
+            assert!(tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap()
+                .description
+                .contains("Do not use for requested follow-ups"));
+        }
     }
 
     #[test]
@@ -288,6 +348,9 @@ mod tests {
             .contains("New session starts and user-requested stops still need confirmation"));
         assert!(crate::confirmation::PROMPT
             .contains("never use it for workspace, trust, or permission requests"));
+        assert!(crate::widget::PROMPT
+            .contains("New session starts and user-requested stops still need confirmation"));
+        assert!(crate::widget::PROMPT.contains("it for workspace, trust, or permission requests"));
         let tools = declarations("example-model", false);
         assert!(tools
             .iter()
