@@ -156,7 +156,9 @@ impl Widget {
     }
     pub fn fallback(&self) -> String {
         match &self.spec {
-            Some(spec) => crate::widget::fallback(spec),
+            // Generic prompts already contain the validated full fallback. Preserve
+            // the wording recorded with old receipts across voice-guidance changes.
+            Some(_) => self.prompt.clone(),
             None => fallback(&self.prompt),
         }
     }

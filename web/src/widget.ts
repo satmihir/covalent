@@ -65,7 +65,10 @@ export function widgetSpec(value: unknown): WidgetSpec | null {
   }
   if (!components(value.components, 0) || fields === 0) return null;
   const spec = value as WidgetSpec;
-  return bytes(JSON.stringify({ type: "widget", version: 1, fallback_text: widgetFallback(spec) })) <= 4096 ? spec : null;
+  // This decoder also reads durable version-1 widgets. New wording must not invalidate
+  // a stored spec whose original canonical outcome fit the same byte budget.
+  return [widgetFallback, legacyWidgetFallback].some((fallback) =>
+    bytes(JSON.stringify({ type: "widget", version: 1, fallback_text: fallback(spec) })) <= 4096) ? spec : null;
 }
 
 export function widgetFields(spec: WidgetSpec): WidgetField[] {
@@ -105,17 +108,25 @@ function fieldAnswer(field: WidgetField, text: string): string | string[] | null
     const value = exact(text);
     // Never discard an exact label's meaningful punctuation, or rescue an ambiguous label.
     if (value !== undefined) return value;
-    return terminal && /[.!?]$/.test(text) ? exact(text.slice(0, -1)) ?? null : null;
+    const unpunctuated = terminal && /[.!?]$/.test(text) ? text.slice(0, -1) : text;
+    const withoutPunctuation = exact(unpunctuated);
+    if (withoutPunctuation !== undefined) return withoutPunctuation;
+    // Position is in the displayed option order; never strip filler or guess a fuzzy label.
+    const ordinal = /^(?:the )?(first|second|third|fourth|fifth|sixth|seventh|eighth|last|[1-8]|1st|2nd|3rd|[4-8]th)(?: one| option| choice)?$/i.exec(unpunctuated)?.[1].toLowerCase();
+    const position = ordinal === "last" ? field.options.length - 1 : ordinal && /^[1-8]/.test(ordinal) ? Number(ordinal[0]) - 1 :
+      ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth"].indexOf(ordinal ?? "");
+    return field.options[position]?.value ?? null;
   };
   if (field.type !== "multi_choice") return choice(text, true);
   if (/^none[.!?]?$/i.test(text)) return [];
+  // Preserve version-1 comma-list priority even when a complete label aliases that list.
   const parts = text.split(",");
   const answers = parts.map((part, index) => choice(part, index === parts.length - 1));
   return answers.every((answer) => answer !== null) && new Set(answers).size === answers.length
     ? field.options.filter((option) => answers.includes(option.value)).map((option) => option.value) : null;
 }
 
-/** Exact, complete speech/text grammar; ambiguity remains an ordinary conversation message. */
+/** Deterministic complete grammar. Unmatched typed text stays chat; raw voice is interpreted by the server. */
 export function normalizeWidget(spec: WidgetSpec, text: string): WidgetValue | null {
   if (/[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]/u.test(text)) return null;
   const fields = widgetFields(spec);
@@ -125,18 +136,26 @@ export function normalizeWidget(spec: WidgetSpec, text: string): WidgetValue | n
     if (value === null) return null;
     answer[fields[0].id] = value;
   } else {
-    const parts = text.split(";");
+    const named = text.includes(":");
+    const parts = named || text.includes(";") ? text.split(";") :
+      fields.every((field) => field.type === "single_choice" || field.type === "buttons") ? text.split(",") : [text];
     if (parts.length !== fields.length) return null;
-    for (const part of parts) {
-      const colon = part.indexOf(":");
-      if (colon < 0) return null;
-      const name = folded(part.slice(0, colon));
-      const byId = fields.find((field) => field.id === name);
-      const matches = byId ? [byId] : fields.filter((field) => folded(field.label) === name);
-      if (matches.length !== 1 || Object.hasOwn(answer, matches[0].id)) return null;
-      const value = fieldAnswer(matches[0], part.slice(colon + 1));
+    for (const [index, part] of parts.entries()) {
+      let field = fields[index];
+      let input = part;
+      if (named) {
+        const colon = part.indexOf(":");
+        if (colon < 0) return null;
+        const name = folded(part.slice(0, colon));
+        const byId = fields.find((field) => field.id === name);
+        const matches = byId ? [byId] : fields.filter((field) => folded(field.label) === name);
+        if (matches.length !== 1 || Object.hasOwn(answer, matches[0].id)) return null;
+        field = matches[0];
+        input = part.slice(colon + 1);
+      }
+      const value = fieldAnswer(field, input);
       if (value === null) return null;
-      answer[matches[0].id] = value;
+      answer[field.id] = value;
     }
   }
   return widgetValue(spec, answer) ? answer : null;
@@ -151,6 +170,29 @@ export function equalWidgetData(a: unknown, b: unknown): boolean {
 
 /** Canonical accessible speech fallback, also used to mirror the server's result-byte limit. */
 export function widgetFallback(spec: WidgetSpec): string {
+  let output = `${spec.spoken}\n\n`;
+  let position = 0;
+  const ordinals = ["First", "Second", "Third", "Fourth", "Fifth", "Sixth", "Seventh", "Eighth", "Ninth", "Tenth", "Eleventh", "Twelfth"];
+  function append(components: WidgetComponent[]) {
+    for (const component of components) {
+      if (component.type === "text") output += `${component.text}\n`;
+      else if (component.type === "group") { output += `${component.label}:\n`; append(component.components); }
+      else {
+        output += `${ordinals[position++] ?? "Next"}, ${component.label}: `;
+        if (component.type === "text_input") output += "Enter or say your answer.";
+        else output += component.options.map((option, index) => `${index + 1}. ${option.label} (${option.value})`).join("; ") +
+          (component.type === "multi_choice" ? ". Select any; separate spoken choices with commas, or say none." : ". Choose one label, value, or position.");
+        output += "\n";
+      }
+    }
+  }
+  append(spec.components);
+  return output + `You can answer naturally, or give answers in this field order: ${widgetFields(spec).map((field) => field.label).join(", ")}. All fields are required.`;
+}
+
+
+/** Original version-1 outcome text, retained only for stored-widget decoding compatibility. */
+export function legacyWidgetFallback(spec: WidgetSpec): string {
   let output = `${spec.spoken}\n\n`;
   function append(components: WidgetComponent[]) {
     for (const component of components) {

@@ -235,7 +235,7 @@ test("a spoken send gets its own reply with a trailing notice or on replay", () 
 });
 
 
-test("spoken confirmation keeps its utterance-start context while transcription is in flight", async () => {
+test("raw natural speech keeps its utterance-start context while transcription is in flight", async () => {
   const transcript = deferred<string>();
   let context = { chatId: "chat", id: "original-question" };
   const sent: unknown[] = [];
@@ -251,7 +251,47 @@ test("spoken confirmation keeps its utterance-start context while transcription 
   });
   const heard = loop.heard(audio);
   context = { chatId: "chat", id: "new-question" };
-  transcript.resolve("Yes!");
+  transcript.resolve("I guess the second one");
   await heard;
-  assert.deepEqual(sent, [{ text: "Yes!", binding: { chatId: "chat", id: "original-question" } }]);
+  assert.deepEqual(sent, [{ text: "I guess the second one", binding: { chatId: "chat", id: "original-question" } }]);
+});
+
+
+test("a completed clarification is spoken once and the next utterance captures its new target", async () => {
+  let context = { chatId: "chat", id: "original-widget" };
+  const sent: unknown[] = [];
+  const spoken: Reply[] = [];
+  const transcripts = ["I guess either one", "the second one"];
+  const loop = new VoiceLoop({
+    context: () => context,
+    transcribe: async () => transcripts.shift()!,
+    send: async (text, binding) => {
+      sent.push({ text, binding });
+      const request = `request-${sent.length}`;
+      const replyId = sent.length === 1 ? "clarification" : "continuation";
+      const reply = pairedReply([
+        { id: request, role: "user", chat_id: "chat" },
+        { id: replyId, role: "assistant", chat_id: "chat" },
+        { id: "notice", role: "notice", chat_id: "chat" },
+      ], "chat", request)!;
+      if (sent.length === 1) context = { chatId: "chat", id: "clarified-widget" };
+      return { chatId: reply.chat_id, replyId: reply.id };
+    },
+    speak: (reply, onAudio) => { spoken.push(reply); onAudio(); return { stop: () => {}, done: Promise.resolve() }; },
+    pending: () => false,
+    cancel: () => assert.fail("completed clarification must not be cancelled"),
+    onStatus: () => {},
+    onError: (error) => { throw error; },
+  });
+  await loop.heard(audio);
+  await settle();
+  assert.equal(loop.status, "listening");
+  await loop.heard(audio);
+  await settle();
+  assert.deepEqual(sent, [
+    { text: "I guess either one", binding: { chatId: "chat", id: "original-widget" } },
+    { text: "the second one", binding: { chatId: "chat", id: "clarified-widget" } },
+  ]);
+  assert.deepEqual(spoken, [{ chatId: "chat", replyId: "clarification" }, { chatId: "chat", replyId: "continuation" }]);
+  assert.equal(loop.status, "listening");
 });

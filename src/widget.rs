@@ -163,6 +163,17 @@ fn spoken_none(text: &str) -> bool {
 
 /// Enforce semantic and serialized-byte limits in addition to the strict serde shape.
 pub fn validate(arguments: &Json) -> Result<Spec, String> {
+    validate_impl(arguments, false)
+}
+
+/// Reopen an existing version-1 receipt without requiring its fallback to use the
+/// current wording. New show_widget calls must still use `validate` so their
+/// newly generated tool result always fits the current 4096-byte limit.
+pub fn validate_stored(arguments: &Json) -> Result<Spec, String> {
+    validate_impl(arguments, true)
+}
+
+fn validate_impl(arguments: &Json, allow_legacy: bool) -> Result<Spec, String> {
     if arguments.to_string().len() > MAX_BYTES {
         return Err("show_widget arguments exceed the 4096-byte complete observation limit; shorten the question".into());
     }
@@ -242,7 +253,13 @@ pub fn validate(arguments: &Json) -> Result<Spec, String> {
     if ids.is_empty() {
         return Err("a widget must contain at least one input field".into());
     }
-    if outcome_data(&spec).to_string().len() > MAX_BYTES {
+    if outcome_data(&spec).to_string().len() > MAX_BYTES
+        && !(allow_legacy
+            && json!({"type":"widget", "version":1, "fallback_text":legacy_fallback(&spec)})
+                .to_string()
+                .len()
+                <= MAX_BYTES)
+    {
         return Err("widget fallback exceeds the 4096-byte complete tool-result limit; shorten spoken text, labels, or options".into());
     }
     Ok(spec)
@@ -296,6 +313,70 @@ fn fields(spec: &Spec) -> Vec<Field<'_>> {
 
 /// Always append the canonical question content; never trust spoken to name the options.
 pub fn fallback(spec: &Spec) -> String {
+    fn append(components: &[Component], output: &mut String, position: &mut usize) {
+        for component in components {
+            match component {
+                Component::Text { text } => {
+                    output.push_str(text);
+                    output.push('\n');
+                }
+                Component::Group { label, components } => {
+                    output.push_str(label);
+                    output.push_str(":\n");
+                    append(components, output, position);
+                }
+                _ => {
+                    let field = field(component).expect("input component");
+                    const ORDINALS: [&str; MAX_FIELDS] = [
+                        "First", "Second", "Third", "Fourth", "Fifth", "Sixth", "Seventh",
+                        "Eighth", "Ninth", "Tenth", "Eleventh", "Twelfth",
+                    ];
+                    output.push_str(ORDINALS.get(*position).copied().unwrap_or("Next"));
+                    *position += 1;
+                    output.push_str(", ");
+                    output.push_str(field.label);
+                    output.push_str(": ");
+                    if let Some(options) = field.options {
+                        for (index, option) in options.iter().enumerate() {
+                            if index > 0 {
+                                output.push_str("; ");
+                            }
+                            output.push_str(&format!("{}. ", index + 1));
+                            output.push_str(&option.label);
+                            output.push_str(" (");
+                            output.push_str(&option.value);
+                            output.push(')');
+                        }
+                        output.push_str(if field.multi {
+                            ". Select any; separate spoken choices with commas, or say none."
+                        } else {
+                            ". Choose one label, value, or position."
+                        });
+                    } else {
+                        output.push_str("Enter or say your answer.");
+                    }
+                    output.push('\n');
+                }
+            }
+        }
+    }
+    let mut output = format!("{}\n\n", spec.spoken);
+    let mut position = 0;
+    append(&spec.components, &mut output, &mut position);
+    output.push_str("You can answer naturally, or give answers in this field order: ");
+    output.push_str(
+        &fields(spec)
+            .iter()
+            .map(|field| field.label)
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    output.push_str(". All fields are required.");
+    output
+}
+/// The original version-1 fallback is part of persisted receipts. Preserve its
+/// exact bytes, including field IDs and the original single/multiple-field tail.
+pub fn legacy_fallback(spec: &Spec) -> String {
     fn append(components: &[Component], output: &mut String) {
         for component in components {
             match component {
@@ -346,6 +427,12 @@ pub fn fallback(spec: &Spec) -> String {
     }
     output
 }
+
+/// Exact version-1 receipt recognition, not fuzzy matching or whitespace cleanup.
+pub fn matches_fallback(spec: &Spec, text: &str) -> bool {
+    text == fallback(spec) || text == legacy_fallback(spec)
+}
+
 fn outcome_data(spec: &Spec) -> Json {
     json!({"type":"widget", "version":1, "fallback_text":fallback(spec)})
 }
@@ -452,11 +539,45 @@ fn choice_value<'a>(options: &'a [ChoiceOption], text: &str, terminal: bool) -> 
     }
     let text = text.trim();
     match exact(options, text) {
-        Ok(Some(value)) => Some(value),
-        Err(()) => None,
-        Ok(None) if terminal => exact(options, text.strip_suffix(['.', '!', '?'])?).ok()?,
-        Ok(None) => None,
+        Ok(Some(value)) => return Some(value),
+        Err(()) => return None,
+        Ok(None) => {}
     }
+    // Exact labels/IDs (including punctuation) take precedence over positions.
+    let bare = terminal
+        .then(|| text.strip_suffix(['.', '!', '?']))
+        .flatten();
+    if let Some(bare) = bare {
+        match exact(options, bare) {
+            Ok(Some(value)) => return Some(value),
+            Err(()) => return None,
+            Ok(None) => {}
+        }
+    }
+    fn position(text: &str, count: usize) -> Option<usize> {
+        let text = text.to_ascii_lowercase();
+        let text = text.strip_prefix("the ").unwrap_or(&text);
+        let text = text
+            .strip_suffix(" one")
+            .or_else(|| text.strip_suffix(" option"))
+            .or_else(|| text.strip_suffix(" choice"))
+            .unwrap_or(text);
+        match text {
+            "first" | "1" | "1st" => Some(0),
+            "second" | "2" | "2nd" => Some(1),
+            "third" | "3" | "3rd" => Some(2),
+            "fourth" | "4" | "4th" => Some(3),
+            "fifth" | "5" | "5th" => Some(4),
+            "sixth" | "6" | "6th" => Some(5),
+            "seventh" | "7" | "7th" => Some(6),
+            "eighth" | "8" | "8th" => Some(7),
+            "last" => count.checked_sub(1),
+            _ => None,
+        }
+    }
+    let index = position(text, options.len())
+        .or_else(|| bare.and_then(|bare| position(bare, options.len())))?;
+    options.get(index).map(|option| option.value.as_str())
 }
 fn normalize_field(field: Field<'_>, text: &str) -> Option<Json> {
     if field.options.is_none() {
@@ -471,6 +592,9 @@ fn normalize_field(field: Field<'_>, text: &str) -> Option<Json> {
             if spoken_none(text) {
                 return Some(Json::Array(Vec::new()));
             }
+            // Preserve the historical comma-list meaning, even if a different
+            // option's full label happens to contain the same comma-separated text.
+            // Otherwise previously persisted answer receipts would change meaning.
             // Strip terminal punctuation only from the final item, not each list item.
             let pieces: Vec<_> = text.split(',').collect();
             let last = pieces.len() - 1;
@@ -502,7 +626,9 @@ pub fn normalize(spec: &Spec, text: &str) -> Option<Json> {
     let mut values = Map::new();
     if fields.len() == 1 {
         values.insert(fields[0].id.to_owned(), normalize_field(fields[0], text)?);
-    } else {
+    } else if text.contains(':') {
+        // Explicit IDs/labels are an optional escape hatch, not a requirement.
+        // Never reinterpret a malformed explicit answer as positional free text.
         for segment in text.split(';') {
             let (label, answer) = segment.split_once(':')?;
             let name = folded(label);
@@ -520,6 +646,26 @@ pub fn normalize(spec: &Spec, text: &str) -> Option<Json> {
                 return None;
             }
             values.insert(field.id.to_owned(), normalize_field(field, answer)?);
+        }
+    } else {
+        // This is the same depth-first traversal used by the spoken fallback.
+        // Commas separate only single-choice fields: otherwise a hedge such as
+        // "staging, I guess" could silently become an invented free-text answer.
+        let segments: Vec<_> = if text.contains(';') {
+            text.split(';').collect()
+        } else if fields
+            .iter()
+            .all(|field| field.options.is_some() && !field.multi)
+        {
+            text.split(',').collect()
+        } else {
+            return None;
+        };
+        if segments.len() != fields.len() {
+            return None;
+        }
+        for (field, answer) in fields.iter().zip(segments) {
+            values.insert(field.id.to_owned(), normalize_field(*field, answer)?);
         }
     }
     validate_values(spec, &Json::Object(values)).ok()
@@ -740,6 +886,62 @@ mod tests {
     }
 
     #[test]
+    fn legacy_fallback_preserves_committed_single_and_grouped_form_receipts() {
+        let single = spec(vec![choice("buttons")]);
+        assert_eq!(legacy_fallback(&single), "Please answer the question.\n\nColor (color): Red (red); Blue (blue). Choose one label or value.\nReply with your answer. All fields are required.");
+        let form = spec(vec![
+            json!({"type":"text", "text":"Context"}),
+            json!({"type":"group", "label":"Questions", "components":[choice("multi_choice"), input("notes", "Notes")]}),
+        ]);
+        assert_eq!(legacy_fallback(&form), "Please answer the question.\n\nContext\nQuestions:\nColor (color): Red (red); Blue (blue). Select any; separate spoken choices with commas, or say none.\nNotes (notes): Enter or say your answer.\nAnswer every field as field_id: answer; field_id: answer. Use the field IDs shown in parentheses. All fields are required.");
+        for spec in [&single, &form] {
+            let current = fallback(spec);
+            let legacy = legacy_fallback(spec);
+            assert_ne!(current, legacy);
+            assert!(matches_fallback(spec, &current));
+            assert!(matches_fallback(spec, &legacy));
+            for changed in [
+                format!("{legacy}\n"),
+                legacy.replace("Red (red)", "Green (green)"),
+                legacy.replace("Please answer", "Please do not answer"),
+                current.replace("All fields are required.", "Some fields are optional."),
+            ] {
+                assert!(!matches_fallback(spec, &changed), "{changed}");
+            }
+        }
+    }
+
+    #[test]
+    fn stored_legacy_specs_survive_when_new_wording_exceeds_current_result_limit() {
+        let args = json!({"spoken":"p".repeat(1800), "components":(0..12)
+            .map(|index| input(&format!("f{index}"), &"L".repeat(100)))
+            .collect::<Vec<_>>()});
+        assert!(args.to_string().len() <= MAX_BYTES);
+        let spec = validate_stored(&args).expect("the exact original receipt was bounded");
+        let old_result =
+            json!({"type":"widget", "version":1, "fallback_text":legacy_fallback(&spec)});
+        assert!(old_result.to_string().len() <= MAX_BYTES);
+        assert!(outcome_data(&spec).to_string().len() > MAX_BYTES);
+        assert!(matches_fallback(
+            &spec,
+            old_result["fallback_text"].as_str().unwrap()
+        ));
+        // Reopening is compatible, but new observations may never exceed 4096 bytes.
+        assert!(validate(&args).is_err());
+        assert!(!answer(&args).ok);
+        assert_eq!(
+            validate_stored(&serde_json::to_value(&spec).unwrap()).unwrap(),
+            spec
+        );
+        let mut malformed = args.clone();
+        malformed["action"] = json!("execute");
+        assert!(validate_stored(&malformed).is_err());
+        let mut malformed = args;
+        malformed["components"][1]["id"] = malformed["components"][0]["id"].clone();
+        assert!(validate_stored(&malformed).is_err());
+    }
+
+    #[test]
     fn complete_fallback_always_appends_content_and_instructions() {
         let s = spec(vec![
             json!({"type":"text", "text":"Important context"}),
@@ -750,13 +952,12 @@ mod tests {
             "Please answer the question.",
             "Important context",
             "Details",
-            "Color (color):",
-            "Red (red)",
-            "Blue (blue)",
+            "First, Color:",
+            "1. Red (red)",
+            "2. Blue (blue)",
             "Select any; separate spoken choices with commas, or say none.",
-            "Notes (notes):",
-            "field_id: answer; field_id: answer",
-            "Use the field IDs shown in parentheses.",
+            "Second, Notes:",
+            "You can answer naturally, or give answers in this field order: Color, Notes.",
             "All fields are required",
         ] {
             assert!(fallback.contains(required), "missing {required}");
@@ -985,6 +1186,226 @@ mod tests {
     }
 
     #[test]
+    fn ordinal_choice_references_are_bounded_exact_and_not_fuzzy() {
+        let options: Vec<_> = (1..=8)
+            .map(|index| json!({"value":format!("v{index}"), "label":format!("Option {index}")}))
+            .collect();
+        let s = spec(vec![
+            json!({"type":"single_choice", "id":"pick", "label":"Pick", "options":options}),
+        ]);
+        for (position, ordinal) in [
+            "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth",
+        ]
+        .iter()
+        .enumerate()
+        {
+            for answer in [
+                ordinal.to_string(),
+                format!("the {ordinal} one"),
+                format!("{}", position + 1),
+                format!("the {ordinal} option!"),
+            ] {
+                assert_eq!(
+                    normalize(&s, &answer),
+                    Some(json!({"pick":format!("v{}", position + 1)})),
+                    "{answer}"
+                );
+            }
+        }
+        for answer in ["last", "the last one", "LAST.", "8th"] {
+            assert_eq!(
+                normalize(&s, answer),
+                Some(json!({"pick":"v8"})),
+                "{answer}"
+            );
+        }
+        for answer in [
+            "0",
+            "9",
+            "ninth",
+            "first or second",
+            "second, I guess",
+            "the last one please",
+            "first!!",
+            "first !",
+            "the second one and third",
+        ] {
+            assert_eq!(normalize(&s, answer), None, "{answer}");
+        }
+        let short = spec(vec![choice("buttons")]);
+        assert_eq!(normalize(&short, "third"), None);
+        assert_eq!(normalize(&short, "8"), None);
+        assert_eq!(normalize(&short, "staging, I guess"), None);
+        let text = spec(vec![input("notes", "Notes")]);
+        assert_eq!(
+            normalize(&text, "the second one"),
+            Some(json!({"notes":"the second one"}))
+        );
+    }
+
+    #[test]
+    fn exact_choice_labels_and_ids_win_over_ordinals() {
+        let s = spec(vec![
+            json!({"type":"buttons", "id":"pick", "label":"Pick", "options":[
+                {"value":"alpha", "label":"Second!"},
+                {"value":"last", "label":"First"},
+                {"value":"gamma", "label":"Gamma"}
+            ]}),
+        ]);
+        for (answer, expected) in [
+            ("first", "last"),
+            ("first.", "last"),
+            ("second!", "alpha"),
+            ("last", "last"),
+            ("the last one", "gamma"),
+            ("the first one", "alpha"),
+        ] {
+            assert_eq!(
+                normalize(&s, answer),
+                Some(json!({"pick":expected})),
+                "{answer}"
+            );
+        }
+        let mut c = choice("multi_choice");
+        c["options"][0]["label"] = json!("Red, or blue");
+        let s = spec(vec![c]);
+        // A comma-bearing label is not a new deterministic shortcut: preserve
+        // old comma-list receipt semantics and let the interpreter clarify it.
+        assert_eq!(normalize(&s, "Red, or blue"), None);
+        assert_eq!(normalize(&s, "red"), Some(json!({"color":["red"]})));
+    }
+
+    #[test]
+    fn multi_choice_ordinals_are_complete_unique_and_canonical() {
+        let s = spec(vec![choice("multi_choice")]);
+        for answer in ["second, first", "the last one, the first one.", "2, 1"] {
+            assert_eq!(
+                normalize(&s, answer),
+                Some(json!({"color":["red","blue"]})),
+                "{answer}"
+            );
+        }
+        for answer in [
+            "first, first",
+            "first, red",
+            "first, third",
+            "second, I guess",
+            "first or last",
+            "first!, last",
+        ] {
+            assert_eq!(normalize(&s, answer), None, "{answer}");
+        }
+    }
+
+    #[test]
+    fn positional_field_answers_follow_spoken_traversal_without_partial_binding() {
+        let mut second = choice("buttons");
+        second["id"] = json!("tone");
+        second["label"] = json!("Tone");
+        let s = spec(vec![
+            json!({"type":"text", "text":"Read this context."}),
+            json!({"type":"group", "label":"Preferences", "components":[
+                choice("single_choice"),
+                {"type":"group", "label":"More", "components":[second, input("topic", "Topic")]}
+            ]}),
+        ]);
+        let expected = json!({"color":"blue", "tone":"red", "topic":"Rust"});
+        for answer in ["second; first; Rust", "blue; red; Rust"] {
+            assert_eq!(normalize(&s, answer), Some(expected.clone()), "{answer}");
+        }
+        for answer in [
+            "second; first",
+            "second, first, Rust",
+            "second; first; Rust; extra",
+            "second; ; Rust",
+            "second; first;",
+            "second; first, Rust",
+            "second; tone: first; Rust",
+            "second or first; first; Rust",
+        ] {
+            assert_eq!(normalize(&s, answer), None, "{answer}");
+        }
+        assert_eq!(
+            normalize(&s, "tone: first; topic: Rust; color: second"),
+            Some(expected)
+        );
+        let fallback = fallback(&s);
+        assert!(fallback.contains("First, Color:"));
+        assert!(fallback.contains("Second, Tone:"));
+        assert!(fallback.contains("Third, Topic:"));
+        assert!(fallback.ends_with("You can answer naturally, or give answers in this field order: Color, Tone, Topic. All fields are required."));
+        assert!(!fallback.contains("field_id"));
+        assert!(!fallback.contains("(color)"));
+    }
+
+    #[test]
+    fn positional_multichoice_fields_require_semicolons_not_ambiguous_commas() {
+        let s = spec(vec![choice("multi_choice"), input("topic", "Topic")]);
+        assert_eq!(
+            normalize(&s, "second, first; Rust"),
+            Some(json!({"color":["red","blue"], "topic":"Rust"}))
+        );
+        assert_eq!(
+            normalize(&s, "none; Rust, ownership"),
+            Some(json!({"color":[], "topic":"Rust, ownership"}))
+        );
+        for answer in [
+            "first, Rust",
+            "first, second, Rust",
+            "none, Rust",
+            "first; Rust; extra",
+        ] {
+            assert_eq!(normalize(&s, answer), None, "{answer}");
+        }
+        let s = spec(vec![choice("single_choice"), input("topic", "Topic")]);
+        assert_eq!(normalize(&s, "second, Rust, ownership"), None);
+        assert_eq!(
+            normalize(&s, "second; Rust, ownership"),
+            Some(json!({"color":"blue", "topic":"Rust, ownership"}))
+        );
+    }
+
+    #[test]
+    fn comma_order_requires_every_field_to_be_single_choice_not_free_text() {
+        let environment = json!({"type":"single_choice", "id":"environment", "label":"Environment", "options":[
+            {"value":"production", "label":"Production"},
+            {"value":"staging", "label":"Staging"}
+        ]});
+        let with_notes = spec(vec![environment.clone(), input("notes", "Notes")]);
+        for answer in [
+            "staging, I guess",
+            "second, I guess",
+            "staging, Rust",
+            "second, first",
+        ] {
+            assert_eq!(normalize(&with_notes, answer), None, "{answer}");
+        }
+        assert_eq!(
+            normalize(&with_notes, "staging; I guess"),
+            Some(json!({"environment":"staging", "notes":"I guess"}))
+        );
+        let all_choices = spec(vec![environment, choice("buttons")]);
+        for answer in [
+            "staging, red",
+            "second, first",
+            "the last one, the first one",
+        ] {
+            assert_eq!(
+                normalize(&all_choices, answer),
+                Some(json!({"environment":"staging", "color":"red"})),
+                "{answer}"
+            );
+        }
+        assert_eq!(normalize(&all_choices, "staging, I guess"), None);
+        let all_text = spec(vec![input("first", "First"), input("second", "Second")]);
+        assert_eq!(normalize(&all_text, "one, two"), None);
+        assert_eq!(
+            normalize(&all_text, "one; two"),
+            Some(json!({"first":"one", "second":"two"}))
+        );
+    }
+
+    #[test]
     fn normalization_prioritizes_values_then_exact_labels_before_punctuation() {
         for kind in ["buttons", "single_choice", "multi_choice"] {
             let mut c = choice(kind);
@@ -1033,8 +1454,8 @@ mod tests {
             normalize(&s, "a: Ada; b: Lovelace"),
             Some(json!({"a":"Ada", "b":"Lovelace"}))
         );
-        assert!(fallback(&s).contains("Name: first; last (a):"));
-        assert!(fallback(&s).contains("a (b):"));
+        assert!(fallback(&s).contains("First, Name: first; last:"));
+        assert!(fallback(&s).contains("Second, a:"));
         let s = spec(vec![input("a", "b"), input("b", "a")]);
         assert_eq!(
             normalize(&s, "a: one; b: two"),

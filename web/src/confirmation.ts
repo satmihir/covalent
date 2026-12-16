@@ -84,6 +84,15 @@ export function boundAnswerValue(messages: Message[], id: string | null, text: s
   return widget?.type === "widget" ? normalizeWidget(widget.spec, text) : confirmationValue(text);
 }
 
+/** Natural spoken widget answers stay bound even when only the server can interpret them.
+ * This only classifies routing, never guesses a structured answer or checks freshness. */
+export function shouldBindAnswer(messages: Message[], id: string | null, text: string, attachments = 0, spoken = false): boolean {
+  if (attachments) return false;
+  const widget = messages.map(messageConfirmation).find((widget) => widget?.id === id);
+  return (spoken && widget?.type === "widget" && !!trimConversationText(text)) ||
+    boundAnswerValue(messages, id, text) !== null;
+}
+
 export function validAnswerValue(widget: ConversationWidget, value: unknown): value is ConfirmationValue {
   return widget.type === "widget" ? widgetValue(widget.spec, value) : value === "yes" || value === "no";
 }
