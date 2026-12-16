@@ -374,7 +374,10 @@ export function App() {
   /** OpenedChat returns the open chat's ID, creating the chat when a new one is showing. */
   const openedChat = async (): Promise<string> => {
     if (current.current) return current.current;
+    const epoch = connectionEpoch.current;
     const chat = await api.create(newChoice?.model ?? null, newChoice?.effort ?? null);
+    // A chat made while events are arriving starts empty and in step: there is no snapshot to wait for.
+    if (connected.current && epoch === connectionEpoch.current) setReadyChat(chat.id);
     setOpenChat(chat);
     setChats((list) => [chat, ...list]);
     current.current = chat.id;

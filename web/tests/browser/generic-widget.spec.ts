@@ -1,6 +1,6 @@
 import type { Locator, Page } from "@playwright/test";
 import {
-  chat, composer, connection, deferred, emit, expect, message, openChat, test, widget,
+  askLive, chat, composer, connection, deferred, emit, expect, message, openChat, test, widget,
   type ConfirmationFixture, type Widget, type WireMessage,
 } from "./confirmation-fixtures";
 import { mockVoice, startVoice, voiceStatus } from "./voice-fixtures";
@@ -303,6 +303,25 @@ test("disconnect disables every form field until reconnect's authoritative GET f
   await expect(panel(page).getByRole("button", { name: "Careful", exact: true })).toBeEnabled();
   expect(fixture.posts).toEqual([]);
 });
+
+for (const from of ["new", "open"] as const) {
+  test(`a form arriving in ${from === "new" ? "a new" : "an open"} chat can be answered without a reload`, async ({ page, fixture }) => {
+    await askLive(page, fixture, from, message({ text: FALLBACK, widget: singleButtons() }));
+    await panel(page).getByRole("button", { name: "Careful", exact: true }).click();
+    await expect(panel(page).getByRole("status")).toHaveText("Answer submitted.");
+    expect(fixture.posts[1]).toMatchObject({ path: `/api/chats/${chat.id}/widgets/${ID}/responses`, body: { value: { pace: "careful" } } });
+    // A newly arrived answer must freeze from its receipt, not regress to an unanswered/hidden pair.
+    await expect(panel(page).getByRole("button", { name: "Careful", exact: true })).toHaveAttribute("aria-pressed", "true");
+    await expect(summary(panel(page)).locator("dd")).toHaveText(["Careful"]);
+    await expect(page.locator(".row.user .bubble")).toHaveText("Ask me something.");
+    await page.reload();
+    await expect(panel(page).getByRole("status")).toHaveText("Answer submitted.");
+    await expect(summary(panel(page)).locator("dd")).toHaveText(["Careful"]);
+    await expect(panel(page).getByRole("button", { name: "Careful", exact: true })).toHaveAttribute("aria-pressed", "true");
+    await expect(page.locator(".row.user .bubble")).toHaveText("Ask me something.");
+    expect(fixture.posts).toHaveLength(2);
+  });
+}
 
 for (const state of ["stale", "unresolved"] as const) {
   test(`${state} generic forms remain noninteractive after reload`, async ({ page, fixture }) => {

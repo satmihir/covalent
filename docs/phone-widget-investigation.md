@@ -6,7 +6,7 @@ The reported installed-phone failure is **not reproduced or assigned a definitiv
 root cause**. No production behavior is changed by this investigation. A concrete,
 reproducible explanation for **visible but disabled controls** is the existing
 voice-mode gate: all widget controls are intentionally disabled while voice mode
-is active (`web/src/App.tsx:572–577`). Ending native voice restores them. That
+is active (`web/src/App.tsx:575–580`). Ending native voice restores them. That
 explains that symptom only; it does not establish why a widget would be missing
 or a spoken answer would fail on the user's phone.
 
@@ -31,9 +31,9 @@ WebKit, live speech, or a particular deployed server.
   native widget event is required (`web/src/App.tsx:303–325`). Reconnect and
   foreground transitions take fresh snapshots (`web/src/App.tsx:266–272,
   303–310`). A disconnected/unsynchronized page disables answers, rather than
-  dropping a widget type (`web/src/App.tsx:576–577`).
-- Both hosts use `Thread` → `Confirmation` → `WidgetForm`, without a native-host
-  condition (`web/src/Thread.tsx:468–477`; `web/src/Confirmation.tsx:28–29`). A
+  dropping a widget type (`web/src/App.tsx:579–580`).
+- Both hosts use `Thread` → `ConfirmationPanel` → `WidgetForm`, without a native-host
+  condition (`web/src/Thread.tsx:469–478`; `web/src/ConfirmationPanel.tsx:28–29`). A
   generic widget is ordinary completed assistant-message metadata, not a raw
   host-tool result delivered to a second native renderer.
 
@@ -44,7 +44,7 @@ WebKit, live speech, or a particular deployed server.
   values fall back to text **on both hosts** (`web/src/confirmation.ts:30–54`;
   `web/src/widget.ts:36–71`). These checks are intentional, not relaxed here.
 - Archived chats, voice mode, dictation, incomplete synchronization, pending
-  assistant replies, and sends disable answers (`web/src/App.tsx:572–577`). A
+  assistant replies, and sends disable answers (`web/src/App.tsx:575–580`). A
   conflicting revision or nonlatest question also disables its controls
   (`web/src/Thread.tsx:471–472`). Native voice replaces the composer with a
   native bar, not the thread. Stop voice in that bar to use the form.
@@ -85,7 +85,7 @@ values and the adjacent assistant reply expected by native `pairedReply`.
 
 There is a separate, unaddressed safety-parity gap: native voice does not capture
 the question at utterance start, unlike the browser's captured-target checks
-(`web/src/App.tsx:398–442`). A question change in flight can bind a native
+(`web/src/App.tsx:401–445`). A question change in flight can bind a native
 transcript to the active question at admission instead. This is not evidence for
 missing widgets, and a native lifecycle/target-binding change should be tested
 with the Swift package and device/background behavior rather than presented as
@@ -135,3 +135,20 @@ verify the running binary revision and actual `COVALENT_WEB_DIR` contents and
 rebuild/deploy the matching frontend if they differ. These are observations
 needed to distinguish a deployment mismatch, schema fallback, transport
 failure, and actual WKWebView-specific behavior—not claimed root causes.
+
+## Subsequent integration from main
+
+The follow-up branch also incorporates main's `ConfirmationPanel.tsx` rename
+(to avoid colliding with `confirmation.ts` on case-insensitive macOS filesystems)
+and its connection-epoch-guarded new-chat readiness fix. The combined browser
+regressions answer newly arriving Yes/No and generic widgets without reloading,
+then verify hidden answer rows and persisted frozen selections after reload.
+These are source/build and new-chat behavior fixes, not a claim that the
+installed-phone symptom or live device behavior was reproduced.
+
+Post-merge verification: formatting/checking, **202 Rust tests**, **75 frontend
+unit tests**, strict TypeScript checks, production build, and **207 Chromium
+browser checks** passed, with one existing skip. The first full browser run had
+one blank-page failure: its trace recorded `ERR_NETWORK_CHANGED` while loading
+two JavaScript dependencies, before the app ran. The unchanged full browser
+suite passed on rerun. Live device/mic/TTS limitations above remain unchanged.

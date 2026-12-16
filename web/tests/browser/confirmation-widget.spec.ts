@@ -1,5 +1,5 @@
 import {
-  answered, chat, composer, connection, deferred, emit, expect, group, message,
+  answered, askLive, chat, composer, connection, deferred, emit, expect, group, message,
   openChat, test, widget, WIDGET,
 } from "./confirmation-fixtures";
 
@@ -233,6 +233,23 @@ test("disconnect disables controls until reconnect's authoritative GET finishes"
   await expect(yes).toBeEnabled();
   expect(fixture.posts).toEqual([]);
 });
+
+for (const from of ["new", "open"] as const) {
+  test(`a question arriving in ${from === "new" ? "a new" : "an open"} chat can be answered without a reload`, async ({ page, fixture }) => {
+    await askLive(page, fixture, from, message());
+    await group(page).getByRole("button", { name: "Yes", exact: true }).click();
+    await expect(group(page).getByRole("status")).toHaveText("Answered Yes");
+    expect(fixture.posts[1].path).toBe(`/api/chats/${chat.id}/widgets/${WIDGET}/responses`);
+    // Keep main's live/new-chat readiness fix and this branch's receipt-backed presentation together.
+    await expect(group(page).getByRole("button", { name: "Yes", exact: true })).toHaveAttribute("aria-pressed", "true");
+    await expect(page.locator(".row.user .bubble")).toHaveText("Ask me something.");
+    await page.reload();
+    await expect(group(page).getByRole("status")).toHaveText("Answered Yes");
+    await expect(group(page).getByRole("button", { name: "Yes", exact: true })).toHaveAttribute("aria-pressed", "true");
+    await expect(page.locator(".row.user .bubble")).toHaveText("Ask me something.");
+    expect(fixture.posts).toHaveLength(2);
+  });
+}
 
 for (const blocked of ["archived", "busy"] as const) {
   test(`${blocked} chats cannot dispatch a pending widget`, async ({ page, fixture }) => {
