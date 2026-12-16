@@ -206,6 +206,89 @@ mod widget_voice {
         assert_eq!(result.1["error"], code, "{}", result.1);
     }
 
+    // Match this repository's native request body: it sends no confirmation_id.
+    // Legacy binding is supported, so this omission is not a steady-state failure.
+    #[tokio::test]
+    async fn native_voice_wire_body_answers_generic_widgets_without_a_target_id() {
+        if !isolated(
+            "http::tests::widget_voice::native_voice_wire_body_answers_generic_widgets_without_a_target_id",
+            &[],
+        ) {
+            return;
+        }
+        for raw in ["the second one", "staging, I guess"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (app, chats) = scripted_app(dir.path(), script(&choice()));
+            let (id, initial) = begin(&app).await;
+            let pending = widget(&initial, 3);
+            let expected = json!({"environment":"staging"});
+            decide(
+                dir.path(),
+                &chats,
+                json!({"type":"answer", "values":expected}),
+            );
+            send(
+                &app,
+                &id,
+                json!({"request_id":"native-answer", "text":raw, "spoken":true}),
+            )
+            .await;
+            let result = settled(&app, &id).await;
+            assert_answer(&result, pending, 3, &expected, raw);
+            assert_model_answer(&chats, &id, pending, &expected, raw);
+            // Native pairedReply selects the adjacent assistant row by request ID.
+            assert_eq!(result["messages"][4]["id"], "native-answer");
+            assert_eq!(result["messages"][5]["role"], "assistant");
+            send(
+                &app,
+                &id,
+                json!({"request_id":"native-next", "text":"Continue normally", "spoken":true}),
+            )
+            .await;
+            let next = settled(&app, &id).await;
+            assert_eq!(next["messages"][7]["text"], "Next ordinary reply.");
+            assert!(next["messages"][6].get("confirmation_response").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn native_voice_wire_body_receives_clarification_then_answers_the_fresh_widget() {
+        if !isolated(
+            "http::tests::widget_voice::native_voice_wire_body_receives_clarification_then_answers_the_fresh_widget",
+            &[],
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let spec = choice();
+        let (app, chats) = scripted_app(dir.path(), script(&spec));
+        let (id, initial) = begin(&app).await;
+        let entries = entry_count(&chats, &id);
+        decide(
+            dir.path(),
+            &chats,
+            json!({"type":"answer", "values":{"environment":"not-an-option"}}),
+        );
+        send(
+            &app,
+            &id,
+            json!({"request_id":"native-unclear", "text":"maybe that one", "spoken":true}),
+        )
+        .await;
+        let clarification = settled(&app, &id).await;
+        assert_clarification(&clarification, widget(&initial, 3), &spec, "maybe that one");
+        assert_eq!(entry_count(&chats, &id), entries);
+        let fresh = widget(&clarification, 5);
+        send(
+            &app,
+            &id,
+            json!({"request_id":"native-clear", "text":"the second one", "spoken":true}),
+        )
+        .await;
+        let answered = settled(&app, &id).await;
+        assert_answer(&answered, fresh, 5, &json!({"environment":"staging"}), "the second one");
+    }
+
     #[tokio::test]
     async fn ordinal_voice_answers_bypass_the_interpreter() {
         if !isolated(
