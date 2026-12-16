@@ -61,7 +61,7 @@ draft, and subsequent return to an animated active dot. Screenshots are saved as
 
 ## Conversation confirmation widgets
 
-`confirmation-desktop-light` and `confirmation-phone-dark` run 29 cases each against
+`confirmation-desktop-light` and `confirmation-phone-dark` run 31 cases each against
 Vite on port 5178, using fully intercepted API requests and a controllable
 EventSource mock that invokes `onopen` and supports disconnect/reconnect. Run just
 these projects with:
@@ -76,7 +76,8 @@ answers, explicit null binding, stale draft review (including U+0085), U+FEFF
 preservation as ordinary text, ambiguous and attached text,
 rapid duplicate dispatch, preserved drafts/files and their subsequent ordinary
 send, malformed/unknown widget fallback, inert prompt text, stale GET/SSE ordering,
-terminal-state reloads, conflicting revisions, disconnect/resync, archived/busy and
+terminal-state reloads, conflicting revisions, disconnect/resync, a question that
+arrives as a reply in a new chat and in an open one, archived/busy and
 native-voice blocking, native keyboard behavior and 44px targets, unsupported
 endpoints, uncertain button and typed answers retried only explicitly with the same
 request, and prevention of fresh-message Retry for failed confirmation continuations.
