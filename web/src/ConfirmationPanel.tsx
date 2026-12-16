@@ -28,7 +28,7 @@ export function ConfirmationPanel({ widget, disabledReason, attempt, onAnswer, o
       <p className="confirmation-prompt" id={`${id}-prompt`}>{widget.type === "widget" ? widget.spec.spoken : widget.prompt}</p>
       {widget.type === "widget" ? <WidgetForm key={widget.id} widget={widget} disabled={disabled} promptId={`${id}-prompt`} statusId={`${id}-status`} status={status} onAnswer={onAnswer} /> : <div role="group" aria-labelledby={`${id}-prompt`} aria-describedby={`${id}-status${attempt?.error ? ` ${id}-error` : ""}`}>
         {(["yes", "no"] as const).map((value) => (
-          <button type="button" key={value} disabled={disabled} onClick={(event) => {
+          <button type="button" key={value} aria-pressed={widget.response?.value === value} disabled={disabled} onClick={(event) => {
             // A local keyboard action retains a focus destination when its button disables.
             if (event.detail === 0) status.current?.focus({ preventScroll: true });
             onAnswer(value);

@@ -1,6 +1,6 @@
 import {
   answered, askLive, chat, composer, connection, deferred, emit, expect, group, message,
-  openChat, PROMPT, test, widget, WIDGET,
+  openChat, test, widget, WIDGET,
 } from "./confirmation-fixtures";
 
 for (const value of ["yes", "no"] as const) {
@@ -25,7 +25,10 @@ for (const value of ["yes", "no"] as const) {
     expect(fixture.uploads).toEqual([]);
     await expect(composer(page)).toHaveValue("Keep this unrelated draft.");
     await expect(page.getByRole("button", { name: "Remove notes.txt" })).toBeVisible();
-    await expect(page.locator(".row.user").getByText(label, { exact: true })).toHaveCount(1);
+    await expect(page.locator(".row.user")).toHaveCount(0);
+    await expect(page.locator(".user-actions").getByRole("button", { name: "Copy", exact: true })).toHaveCount(0);
+    await expect(question.getByRole("button", { name: label, exact: true })).toHaveAttribute("aria-pressed", "true");
+    await expect(question.getByRole("button", { name: value === "yes" ? "No" : "Yes", exact: true })).toHaveAttribute("aria-pressed", "false");
     await page.screenshot({ path: testInfo.outputPath("confirmation-answered.png"), fullPage: true });
 
     // The next normal action still sends the preserved draft and uploads its file.
@@ -37,6 +40,12 @@ for (const value of ["yes", "no"] as const) {
     expect(fixture.posts[1].body).toMatchObject({ text: "Keep this unrelated draft.", attachments: ["notes.txt"] });
     expect(fixture.posts[1].body).not.toHaveProperty("confirmation_id");
     await expect(question.getByRole("status")).toHaveText(`Answered ${label}`);
+    await page.reload();
+    await expect(question.getByRole("status")).toHaveText(`Answered ${label}`);
+    await expect(question.getByRole("button", { name: label, exact: true })).toHaveAttribute("aria-pressed", "true");
+    await expect(page.locator(".row.user")).toHaveCount(1);
+    await expect(page.locator(".row.user .bubble")).toHaveText("Keep this unrelated draft.");
+    expect(fixture.posts).toHaveLength(2);
   });
 }
 
@@ -70,6 +79,11 @@ for (const [text, label] of [["YES!", "Yes"], ["No.", "No"]]) {
     expect(fixture.posts[0].path).toBe(`/api/chats/${chat.id}/messages`);
     expect(fixture.posts[0].body).toMatchObject({ text, spoken: false, attachments: [], confirmation_id: WIDGET });
     await expect(composer(page)).toHaveValue("");
+    await expect(page.locator(".row.user")).toHaveCount(0);
+    await page.reload();
+    await expect(group(page).getByRole("status")).toHaveText(`Answered ${label}`);
+    await expect(page.locator(".row.user")).toHaveCount(0);
+    expect(fixture.posts).toHaveLength(1);
   });
 }
 
@@ -226,6 +240,14 @@ for (const from of ["new", "open"] as const) {
     await group(page).getByRole("button", { name: "Yes", exact: true }).click();
     await expect(group(page).getByRole("status")).toHaveText("Answered Yes");
     expect(fixture.posts[1].path).toBe(`/api/chats/${chat.id}/widgets/${WIDGET}/responses`);
+    // Keep main's live/new-chat readiness fix and this branch's receipt-backed presentation together.
+    await expect(group(page).getByRole("button", { name: "Yes", exact: true })).toHaveAttribute("aria-pressed", "true");
+    await expect(page.locator(".row.user .bubble")).toHaveText("Ask me something.");
+    await page.reload();
+    await expect(group(page).getByRole("status")).toHaveText("Answered Yes");
+    await expect(group(page).getByRole("button", { name: "Yes", exact: true })).toHaveAttribute("aria-pressed", "true");
+    await expect(page.locator(".row.user .bubble")).toHaveText("Ask me something.");
+    expect(fixture.posts).toHaveLength(2);
   });
 }
 
@@ -354,7 +376,7 @@ test("a lost typed-answer response retains its target and request ID on replay",
   await expect(composer(page)).toHaveValue("");
   expect(fixture.posts).toHaveLength(2);
   expect(fixture.posts[1]).toEqual(fixture.posts[0]);
-  await expect(page.locator(".row.user").getByText("Yes", { exact: true })).toHaveCount(1);
+  await expect(page.locator(".row.user")).toHaveCount(0);
 });
 
 test("a failed confirmation continuation has no fresh-message Retry action", async ({ page, fixture }) => {
@@ -362,7 +384,7 @@ test("a failed confirmation continuation has no fresh-message Retry action", asy
   await group(page).getByRole("button", { name: "Yes", exact: true }).click();
   await expect(group(page).getByRole("status")).toHaveText("Answered Yes");
   const continuation = fixture.messages.at(-1)!;
-  const failed = { ...continuation, status: "failed", reason: "The continuation failed.", text: "" };
+  const failed = { ...continuation, status: "failed" as const, reason: "The continuation failed.", text: "" };
   fixture.messages = [...fixture.messages.slice(0, -1), failed];
   await emit(page, { type: "message", message: failed });
   await expect(page.getByText("The continuation failed.", { exact: true })).toBeVisible();

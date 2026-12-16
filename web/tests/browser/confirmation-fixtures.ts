@@ -44,10 +44,10 @@ export function deferred() {
 type BrowserEvents = { emit: (event: unknown) => void; open: () => void; disconnect: () => void };
 type TestWindow = Window & { confirmationEvents: BrowserEvents };
 export const emit = (page: Page, event: unknown) => page.evaluate((value) => {
-  (window as TestWindow).confirmationEvents.emit(value);
+  (window as unknown as TestWindow).confirmationEvents.emit(value);
 }, event);
 export const connection = (page: Page, state: "open" | "disconnect") => page.evaluate((value) => {
-  (window as TestWindow).confirmationEvents[value]();
+  (window as unknown as TestWindow).confirmationEvents[value]();
 }, state);
 
 type Posted = { path: string; body: Record<string, unknown> };
@@ -75,8 +75,12 @@ export class ConfirmationFixture {
     if (answer === "yes" || answer === "no" || (clicked && answer !== null && typeof answer === "object" && !Array.isArray(answer))) {
       this.messages = this.messages.map((row) => {
         const current = row.widget as Widget | undefined;
-        if (current?.id !== (clicked ? decodeURIComponent(posted.path.split("/")[5]) : target)) return row;
-        return { ...row, widget: { ...current, state: "resolved", revision: current.revision + 2, response: {
+        if (!current || current.id !== (clicked ? decodeURIComponent(posted.path.split("/")[5]) : target)) return row;
+        // Mirror admitted server rows, not just their widget receipt. Ordinary messages stay unmarked.
+        user.confirmation_response = {
+          widget_id: current.id, value: answer as NonNullable<Message["confirmation_response"]>["value"], source: clicked ? "button" : "text",
+        };
+        return { ...row, widget: { ...current, state: "resolved", revision: current!.revision + 2, response: {
           request_id: requestId, value: answer, source: clicked ? "button" : "text",
           user_message_id: requestId, reply_message_id: `reply:${requestId}`,
         } } };
@@ -118,7 +122,7 @@ export const test = base.extend<{ fixture: ConfirmationFixture }>({
       }
       const sources: FixtureSource[] = [];
       Object.defineProperty(window, "EventSource", { value: FixtureSource, configurable: true });
-      (window as TestWindow).confirmationEvents = {
+      (window as unknown as TestWindow).confirmationEvents = {
         emit(event) { for (const source of sources) if (source.readyState === 1) source.onmessage?.(new MessageEvent("message", { data: JSON.stringify(event) })); },
         open() { for (const source of sources) if (source.readyState !== 2) source.open(); },
         disconnect() { for (const source of sources) if (source.readyState !== 2) { source.readyState = 0; source.onerror?.(new Event("error")); } },

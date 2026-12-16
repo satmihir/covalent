@@ -18,7 +18,7 @@ import {
 import { nativeApp } from "./nativeApp";
 import { liveSessions } from "./sessionView";
 import { ConfirmationPanel } from "./ConfirmationPanel";
-import { messageConfirmation, pendingConfirmation, isConfirmationAnswer, type ConfirmationAttempt, type ConfirmationValue } from "./confirmation";
+import { widgetAnswerPresentation, messageConfirmation, pendingConfirmation, isConfirmationAnswer, type ConfirmationAttempt, type ConfirmationValue } from "./confirmation";
 
 type Props = {
   chatId: string | null;
@@ -416,6 +416,7 @@ function ReadAloud({ active, onClick }: { active: boolean; onClick: () => void }
 export function Thread({ chatId, messages, previews, fileUrl, onOpenFile, onRetry, onSpeak, speaking, onCodingReplyViewed, confirmationDisabled, confirmationAttempts, onConfirmation, onCheckConfirmation }: Props) {
   const scroller = useRef<HTMLDivElement>(null);
   const stuck = useRef(true);
+  const hideAnswer = widgetAnswerPresentation(messages);
 
   useLayoutEffect(() => {
     stuck.current = true;
@@ -438,7 +439,7 @@ export function Thread({ chatId, messages, previews, fileUrl, onOpenFile, onRetr
     >
       <div className="thread-inner">
         {messages.map((m) =>
-          m.role === "notice" ? (
+          hideAnswer(m) ? null : m.role === "notice" ? (
             <SessionNotice key={m.id} message={m} onViewed={onCodingReplyViewed} />
           ) : m.role === "user" ? (
             <div key={m.id} className="row user">

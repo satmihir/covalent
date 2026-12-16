@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Message } from "./api.ts";
-import { boundAnswerValue, confirmation, isConfirmationAnswer, mergeMessage, pendingConfirmation, type GenericWidget } from "./confirmation.ts";
-import { equalWidgetData, normalizeWidget, widgetFallback, widgetSpec, widgetValue, type WidgetComponent, type WidgetSpec } from "./widget.ts";
+import { boundAnswerValue, shouldBindAnswer, confirmation, isConfirmationAnswer, mergeMessage, pendingConfirmation, type GenericWidget } from "./confirmation.ts";
+import { equalWidgetData, normalizeWidget, widgetFallback, legacyWidgetFallback, widgetSpec, widgetValue, type WidgetComponent, type WidgetSpec } from "./widget.ts";
 
 const choices = [{ value: "short", label: "Short" }, { value: "long", label: "Long" }];
 const field: WidgetComponent = { type: "single_choice", id: "length", label: "Length", options: choices };
@@ -130,10 +130,10 @@ test("multi-field IDs take precedence and keep duplicate or separator-bearing la
   const mixed = spec([{ type: "text_input", id: "first", label: "Name" }, { ...field, id: "second", label: "Format" }]);
   assert.deepEqual(normalizeWidget(mixed, "first:Ada;Format:Long"), { first: "Ada", second: "long" });
   const fallback = widgetFallback(form);
-  assert.ok(fallback.includes("Second (first): Enter or say your answer."));
-  assert.ok(fallback.includes("Name: given; family (second): Enter or say your answer."));
+  assert.ok(fallback.includes("First, Second: Enter or say your answer."));
+  assert.ok(fallback.includes("Second, Name: given; family: Enter or say your answer."));
   assert.ok(fallback.includes("or say none."));
-  assert.ok(fallback.endsWith("Answer every field as field_id: answer; field_id: answer. Use the field IDs shown in parentheses. All fields are required."));
+  assert.ok(fallback.endsWith("You can answer naturally, or give answers in this field order: Second, Name: given; family, Name: given; family. All fields are required."));
 });
 
 test("the full serialized object answer has a 16384-byte cap, including JSON escaping", () => {
@@ -153,4 +153,140 @@ test("the full serialized object answer has a 16384-byte cap, including JSON esc
   assert.equal(normalizeWidget(form, Object.entries(answer).map(([id, text]) => `${id}:${text}`).join(";")), null);
   const escaped = Object.fromEntries(fields.map((_, index) => [`field${index}`, "\"".repeat(1024)]));
   assert.equal(widgetValue(form, escaped), false, "JSON escaping counts toward the total even when every raw field is within its limit");
+});
+
+
+test("option positions follow displayed order and never outrank exact values or labels", () => {
+  for (const text of ["first", "The first one!", "1", "the 1st option", "FIRST choice?"]) {
+    assert.deepEqual(normalizeWidget(spec(), text), { length: "short" }, text);
+  }
+  for (const text of ["second", "the second one", "last", "the last one.", "2nd choice"]) {
+    assert.deepEqual(normalizeWidget(spec(), text), { length: "long" }, text);
+  }
+  for (const text of ["third", "ninth", "0", "the second one please", "I guess the second one", "first!!", "first .", "the  first", "one"]) {
+    assert.equal(normalizeWidget(spec(), text), null, text);
+  }
+  const aliases = spec([{ ...field, options: [{ value: "last", label: "Second" }, { value: "other", label: "First!" }] }]);
+  assert.deepEqual(normalizeWidget(aliases, "last"), { length: "last" });
+  assert.deepEqual(normalizeWidget(aliases, "second."), { length: "last" });
+  assert.deepEqual(normalizeWidget(aliases, "first!"), { length: "other" });
+  const multi = spec([{ ...field, type: "multi_choice" }]);
+  assert.deepEqual(normalizeWidget(multi, "last, the first one!"), { length: ["short", "long"] });
+  for (const text of ["first, first", "last, second", "first!, last", "first, third"]) assert.equal(normalizeWidget(multi, text), null);
+  const commaLabel = spec([{ ...field, type: "multi_choice", options: [{ value: "both", label: "Tea, coffee" }, choices[0]] }]);
+  assert.equal(normalizeWidget(commaLabel, "Tea, coffee!"), null, "comma-bearing labels with unmatched pieces require server interpretation");
+  assert.deepEqual(normalizeWidget(commaLabel, "both"), { length: ["both"] });
+});
+
+test("ordered complete answers follow depth-first field order without requiring field IDs", () => {
+  const form = spec([{ type: "text", text: "Details" }, { type: "group", label: "Plan", components: [
+    { type: "text_input", id: "name", label: "Name" }, field,
+  ] }]);
+  for (const text of ["Ada; the last one!", "Ada; second", "Name:Ada;length:long"]) {
+    assert.deepEqual(normalizeWidget(form, text), { name: "Ada", length: "long" }, text);
+  }
+  for (const text of ["Ada", "Ada, second", "Ada;long;extra", "Ada,long,extra", "Ada;;long", "Name:Ada,long", "Name:Ada;last"]) {
+    assert.equal(normalizeWidget(form, text), null, text);
+  }
+  const mixed = spec([field, { ...field, type: "multi_choice", id: "extras", label: "Extras" }, { type: "text_input", id: "note", label: "Note" }]);
+  assert.deepEqual(normalizeWidget(mixed, "second; last, first; Tuesday, after lunch"), { length: "long", extras: ["short", "long"], note: "Tuesday, after lunch" });
+  assert.deepEqual(normalizeWidget(mixed, "first; none; No extras"), { length: "short", extras: [], note: "No extras" });
+  assert.equal(normalizeWidget(mixed, "first, none, No extras"), null, "multi-choice commas cannot also delimit fields");
+  assert.equal(normalizeWidget(spec([{ type: "text_input", id: "a", label: "A" }, { type: "text_input", id: "b", label: "B" }]), "a:Ada;a:Lin"), null, "malformed named answers cannot fall back to ordered text");
+});
+
+test("canonical fallback enumerates option positions and field order without demanding IDs", () => {
+  assert.equal(widgetFallback(spec()), "Choose a format.\n\nFirst, Length: 1. Short (short); 2. Long (long). Choose one label, value, or position.\nYou can answer naturally, or give answers in this field order: Length. All fields are required.");
+  assert.equal(widgetFallback(spec([{ type: "group", label: "Details", components: [field, { type: "text_input", id: "name", label: "Name" }] }])), "Choose a format.\n\nDetails:\nFirst, Length: 1. Short (short); 2. Long (long). Choose one label, value, or position.\nSecond, Name: Enter or say your answer.\nYou can answer naturally, or give answers in this field order: Length, Name. All fields are required.");
+});
+
+test("every nonempty attachment-free spoken widget answer is bound without client interpretation", () => {
+  for (const text of ["I guess the second one", "I'm not sure", "short or long", "Actually, make it the longer version", "\ufeff", "do something unrelated"]) {
+    assert.equal(boundAnswerValue([message()], "question", text), null, text);
+    assert.equal(shouldBindAnswer([message()], "question", text, 0, true), true, text);
+    assert.equal(shouldBindAnswer([message()], "question", text, 0, false), false, "typed nonmatches stay ordinary chat");
+    assert.equal(shouldBindAnswer([message()], "question", text, 1, true), false, "attachments stay ordinary chat");
+  }
+  assert.equal(shouldBindAnswer([message()], "question", " \n\t\u0085 ", 0, true), false);
+  assert.equal(shouldBindAnswer([message()], null, "I guess the second one", 0, true), false, "no captured generic target means no inferred binding");
+  assert.equal(shouldBindAnswer([message()], "question", "second"), true);
+  const stale = message(widget({ revision: 2, state: "stale", reason: "superseded" }));
+  assert.equal(shouldBindAnswer([stale], "question", "I guess the second one", 0, true), true, "routing classification preserves captured stale target so the freshness guard can reject it");
+  const { spec: _, ...binary } = widget();
+  assert.equal(shouldBindAnswer([{ ...message(), widget: { ...binary, type: "confirmation" } }], "question", "I guess yes", 0, true), false, "legacy yes/no remains deterministic");
+});
+
+test("a completed clarification selects only the fresh pending widget and never resolves the old one", () => {
+  const stale = message(widget({ revision: 2, state: "stale", reason: "superseded" }));
+  const clarification = { ...message(widget({ id: "clarification", spec: { ...spec(), spoken: "Which length did you mean?" } })), id: "clarification-message", created_at_ms: 3 };
+  const rawUser = { ...message(), id: "raw-transcript", role: "user" as const, widget: undefined, text: "short or long", created_at_ms: 2 };
+  const rows = [stale, rawUser, clarification];
+  assert.equal(pendingConfirmation(rows), "clarification");
+  assert.equal(shouldBindAnswer(rows, "question", rawUser.text, 0, true), true);
+  assert.equal(shouldBindAnswer(rows, "clarification", "I guess the first one", 0, true), true);
+  assert.equal(confirmation(stale.widget)?.response, null);
+  assert.equal(isConfirmationAnswer(rawUser, rows), false, "clarification is not an accepted structured answer");
+});
+
+
+test("comma-ordered answers require every field to be a single choice, never free text", () => {
+  const environment: WidgetComponent = { type: "single_choice", id: "environment", label: "Environment", options: [{ value: "staging", label: "Staging" }, { value: "production", label: "Production" }] };
+  const mixed = spec([environment, { type: "text_input", id: "notes", label: "Notes" }]);
+  for (const text of ["staging, I guess", "staging, production", "second, first"]) {
+    assert.equal(normalizeWidget(mixed, text), null, text);
+    const rows = [message(widget({ spec: mixed }))];
+    assert.equal(shouldBindAnswer(rows, "question", text, 0, true), true, "raw speech still reaches server interpretation");
+    assert.equal(shouldBindAnswer(rows, "question", text), false, "nonmatching typed text remains chat");
+  }
+  assert.deepEqual(normalizeWidget(mixed, "staging; I guess"), { environment: "staging", notes: "I guess" });
+  const choiceOnly = spec([environment, { ...field, type: "buttons" }]);
+  assert.deepEqual(normalizeWidget(choiceOnly, "staging, last!"), { environment: "staging", length: "long" });
+  assert.deepEqual(normalizeWidget(choiceOnly, "second; first"), { environment: "production", length: "short" });
+});
+
+test("stored version-1 specs survive current fallback growth without losing pending or resolved widgets", () => {
+  const oldSpec: WidgetSpec = { spoken: "p".repeat(1800), components: Array.from({ length: 12 }, (_, index) => ({ type: "text_input", id: `f${index}`, label: "L".repeat(100) })) };
+  const outcomeBytes = (text: string) => new TextEncoder().encode(JSON.stringify({ type: "widget", version: 1, fallback_text: text })).length;
+  const legacy = legacyWidgetFallback(oldSpec);
+  assert.ok(new TextEncoder().encode(JSON.stringify(oldSpec)).length <= 4096);
+  assert.ok(outcomeBytes(legacy) <= 4096);
+  assert.ok(outcomeBytes(widgetFallback(oldSpec)) > 4096, "regression fixture must exceed only the new fallback budget");
+  assert.deepEqual(widgetSpec(oldSpec), oldSpec);
+  const oldPending = widget({ spec: oldSpec, prompt: legacy });
+  assert.deepEqual(confirmation(oldPending), oldPending);
+  assert.equal(pendingConfirmation([message(oldPending)]), "question");
+  const values = Object.fromEntries(Array.from({ length: 12 }, (_, index) => [`f${index}`, `Answer ${index}`]));
+  const resolved = widget({ spec: oldSpec, prompt: legacy, revision: 2, state: "resolved", response: { ...receipt, value: values } });
+  assert.deepEqual(confirmation(resolved), resolved);
+  assert.deepEqual(mergeMessage(message(resolved), message(oldPending)).widget, resolved);
+  assert.equal(pendingConfirmation([message(resolved)]), null);
+  const oversizedBoth: WidgetSpec = { ...oldSpec, spoken: "p".repeat(2048), components: oldSpec.components.map((component) => ({ ...component, label: "L".repeat(123) })) };
+  assert.ok(outcomeBytes(legacyWidgetFallback(oversizedBoth)) > 4096);
+  assert.ok(outcomeBytes(widgetFallback(oversizedBoth)) > 4096);
+  assert.equal(widgetSpec(oversizedBoth), null);
+  assert.equal(widgetSpec({ ...oldSpec, action: "execute" }), null, "compatibility does not bypass structural validation");
+});
+
+test("legacy fallback exactly preserves original single and grouped version-1 wording", () => {
+  assert.equal(legacyWidgetFallback(spec()), "Choose a format.\n\nLength (length): Short (short); Long (long). Choose one label or value.\nReply with your answer. All fields are required.");
+  const grouped = spec([{ type: "text", text: "Context" }, { type: "group", label: "Questions", components: [{ ...field, type: "multi_choice" }, { type: "text_input", id: "notes", label: "Notes" }] }]);
+  assert.equal(legacyWidgetFallback(grouped), "Choose a format.\n\nContext\nQuestions:\nLength (length): Short (short); Long (long). Select any; separate spoken choices with commas, or say none.\nNotes (notes): Enter or say your answer.\nAnswer every field as field_id: answer; field_id: answer. Use the field IDs shown in parentheses. All fields are required.");
+});
+
+
+test("multi-choice comma lists keep their historical meaning instead of matching a combined label", () => {
+  const colors = spec([{ type: "multi_choice", id: "colors", label: "Colors", options: [
+    { value: "red", label: "Red" }, { value: "blue", label: "Blue" }, { value: "both", label: "Red, Blue" },
+  ] }]);
+  for (const text of ["red, blue", "Red, Blue!", "BLUE, RED.", "first, second"]) {
+    assert.deepEqual(normalizeWidget(colors, text), { colors: ["red", "blue"] }, text);
+  }
+  assert.deepEqual(normalizeWidget(colors, "both"), { colors: ["both"] });
+  assert.deepEqual(normalizeWidget(colors, "the last one"), { colors: ["both"] });
+  assert.deepEqual(normalizeWidget(colors, "Red"), { colors: ["red"] });
+  const storedReceipt = widget({ spec: colors, prompt: legacyWidgetFallback(colors), state: "resolved", revision: 2,
+    response: { ...receipt, value: { colors: ["red", "blue"] } },
+  });
+  assert.deepEqual(confirmation(storedReceipt), storedReceipt);
+  assert.deepEqual(mergeMessage(message(storedReceipt), message(widget({ spec: colors }))).widget, storedReceipt);
 });

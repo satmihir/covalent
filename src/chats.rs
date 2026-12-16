@@ -288,6 +288,8 @@ pub struct Chats {
     after_notice_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     before_reply_finish: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    widget_voice_script: Mutex<Option<PathBuf>>,
     /// previews holds each pending reply's chat ID and text so far, keyed by message ID.
     previews: Mutex<HashMap<String, (String, Preview)>>,
     events: broadcast::Sender<Event>,
@@ -321,6 +323,8 @@ impl Chats {
             after_notice_snapshot: Mutex::new(None),
             #[cfg(test)]
             before_reply_finish: Mutex::new(None),
+            #[cfg(test)]
+            widget_voice_script: Mutex::new(None),
             previews: Mutex::new(HashMap::new()),
             // Previews arrive many times a second; a reader that still falls behind reloads.
             events: broadcast::channel(1024).0,
@@ -630,6 +634,79 @@ impl Chats {
         )
     }
 
+    /// A clarification is an ordinary, completed spoken reply with a fresh pending
+    /// copy of the same form. No answer is claimed and no action-capable Run is sent.
+    /// The admission gate held by send_inner and the store transaction protect replay.
+    fn clarify_widget(
+        &self,
+        chat_id: &str,
+        old: &confirmation::Widget,
+        request_id: &str,
+        transcript: &str,
+        question: &str,
+        fingerprint: &str,
+        history: &[String],
+    ) -> Result<Vec<Message>, Failure> {
+        let mut spec = old.spec.clone().expect("generic widget");
+        spec.spoken = question.to_owned();
+        // Clarification text has the same strict spec/size bounds as the original
+        // question. If replacing spoken cannot fit, repeat the original full form.
+        let (spec, fallback) = match crate::widget::validate(&serde_json::to_value(&spec).unwrap())
+        {
+            Ok(spec) => {
+                let fallback = crate::widget::fallback(&spec);
+                (spec, fallback)
+            }
+            Err(_) => (old.spec.clone().unwrap(), old.prompt.clone()),
+        };
+        let now = now_ms();
+        let user = Message {
+            id: request_id.into(),
+            chat_id: chat_id.into(),
+            role: "user".into(),
+            text: transcript.into(),
+            status: "complete".into(),
+            reason: None,
+            created_at_ms: now,
+            sources: vec![],
+            images: vec![],
+            activity: vec![],
+            attachments: vec![],
+            has_coding_reply: false,
+            widget: None,
+            confirmation_response: None,
+        };
+        let mut reply = Message {
+            id: reagent::types::new_id(),
+            role: "assistant".into(),
+            text: fallback.clone(),
+            ..user.clone()
+        };
+        reply.widget = Some(confirmation::Widget {
+            id: reagent::types::new_id(),
+            message_id: reply.id.clone(),
+            revision: 1,
+            prompt: fallback,
+            spec: Some(spec),
+            state: "pending".into(),
+            response: None,
+            reason: None,
+            ..old.clone()
+        });
+        let mut store = self.store.lock().unwrap();
+        store.insert_widget_clarification(old, &user, &reply, fingerprint, history)?;
+        let messages = store.messages(&user.chat_id)?;
+        if let Some(message) = store.message(&old.message_id)? {
+            let _ = self.events.send(Event::Message { message });
+        }
+        let _ = self.events.send(Event::Admitted {
+            chat_id: user.chat_id.clone(),
+            messages: vec![user, reply.clone()],
+        });
+        let _ = self.events.send(Event::Message { message: reply });
+        Ok(messages)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn send_inner(
         self: &Arc<Self>,
@@ -665,9 +742,10 @@ impl Chats {
                     .clone(),
             )
         };
-        // Slow admission can queue sends for this chat, but these gates are released without
-        // waiting for model or voice streaming. They guard no data, so recover from poison
-        // and recheck durable state below.
+        // Admission includes bounded, tool-free voice interpretation when necessary.
+        // Serialize it with clicks/other utterances, but never wait for the main agent's
+        // reply or speech stream under these gates. They guard no data: recover from
+        // poison and recheck durable state below.
         let _chat_send = chat_gate.lock().unwrap_or_else(PoisonError::into_inner);
         let _same_request = request_gate.lock().unwrap_or_else(PoisonError::into_inner);
         let (chat, messages) = self.get(chat_id)?;
@@ -678,6 +756,21 @@ impl Chats {
             "button": button,
         })
         .to_string();
+        if let Some((recorded_chat, recorded_fingerprint)) = self
+            .store
+            .lock()
+            .unwrap()
+            .widget_clarification_receipt(request_id)?
+        {
+            if recorded_chat != chat_id || recorded_fingerprint != fingerprint {
+                return Err(Failure::new(
+                    409,
+                    "request_conflict",
+                    "This request ID already has a different voice answer.",
+                ));
+            }
+            return Ok(messages);
+        }
         if let Some(receipt) = self
             .store
             .lock()
@@ -715,6 +808,13 @@ impl Chats {
             ));
         }
         let active = self.store.lock().unwrap().active_confirmation(chat_id)?;
+        if spoken && matches!(target, Target::None) && active.is_some() {
+            return Err(Failure::new(
+                409,
+                "confirmation_context_changed",
+                "A new question appeared. Review it before answering.",
+            ));
+        }
         let observed = match &target {
             Target::Id(id) => Some(
                 self.store
@@ -725,7 +825,7 @@ impl Chats {
             ),
             _ => active.clone(),
         };
-        let value = if let Some(button) = &button {
+        let mut value = if let Some(button) = &button {
             Some(
                 observed
                     .as_ref()
@@ -740,7 +840,19 @@ impl Chats {
         } else {
             None
         };
-        if !matches!(target, Target::Absent) && (value.is_none() || !attachments.is_empty()) {
+        // A natural spoken answer remains bound to the question captured at utterance
+        // start. It must never silently become an ordinary, unbound chat message.
+        let needs_interpretation = value.is_none()
+            && spoken
+            && button.is_none()
+            && attachments.is_empty()
+            && !matches!(target, Target::None)
+            && observed
+                .as_ref()
+                .is_some_and(|w| w.kind == "widget" && w.spec.is_some());
+        if !matches!(target, Target::Absent)
+            && ((value.is_none() && !needs_interpretation) || !attachments.is_empty())
+        {
             return Err(Failure::new(
                 400,
                 "invalid_argument",
@@ -764,7 +876,7 @@ impl Chats {
                     "A new question appeared. Review it before answering.",
                 ))
             }
-            Target::Absent if value.is_some() => active.clone(),
+            Target::Absent if value.is_some() || needs_interpretation => active.clone(),
             _ => None,
         };
         if let Some(widget) = &answering {
@@ -817,6 +929,75 @@ impl Chats {
                 "This conversation needs recovery before accepting an answer.",
             ));
         }
+        let mut interpreted_history = None;
+        if needs_interpretation {
+            let widget = answering.as_ref().expect("bound generic voice question");
+            if text.len() > 8192
+                || text
+                    .chars()
+                    .any(|c| c.is_control() && c != '\n' && c != '\t')
+            {
+                return Err(Failure::new(400, "invalid_argument", "Please repeat a shorter answer (at most 8192 UTF-8 bytes, without control characters)."));
+            }
+            let mut history = self
+                .store
+                .lock()
+                .unwrap()
+                .widget_voice_context(chat_id, &widget.id)?;
+            history.push(text.to_owned());
+            let decision =
+                if history.len() > 8 || history.iter().map(String::len).sum::<usize>() > 16384 {
+                    history = vec![text.to_owned()];
+                    crate::widget_voice::Decision::Clarify {
+                    question:
+                        "Please restate all your choices together, in the order I read the fields."
+                            .into(),
+                }
+                } else {
+                    let options = SessionOptions {
+                        // Use the live Session, including old chats whose stored picker
+                        // columns are absent; never silently interpret with new defaults.
+                        model: Some(snapshot.model.clone()),
+                        reasoning_effort: (!snapshot.reasoning_effort.is_empty())
+                            .then(|| snapshot.reasoning_effort.clone()),
+                        scripted: self.launch.scripted.clone(),
+                        ..SessionOptions::default()
+                    };
+                    #[cfg(test)]
+                    let options = SessionOptions {
+                        scripted: self
+                            .widget_voice_script
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .or(options.scripted),
+                        ..options
+                    };
+                    crate::widget_voice::interpret(options, widget, text, &history)
+                };
+            match decision {
+                crate::widget_voice::Decision::Answer { values } => {
+                    // Defense in depth: model output must pass precisely the click validator.
+                    match widget.validate_value(&AnswerValue::Fields(values)) {
+                        Ok(answer) => { value = Some(answer); interpreted_history = Some(history); }
+                        Err(_) => return self.clarify_widget(chat_id, widget, request_id, text,
+                            "Could you clarify your choices? Please answer each question in the order I read it.",
+                            &fingerprint, &history),
+                    }
+                }
+                crate::widget_voice::Decision::Clarify { question } => {
+                    return self.clarify_widget(
+                        chat_id,
+                        widget,
+                        request_id,
+                        text,
+                        &question,
+                        &fingerprint,
+                        &history,
+                    );
+                }
+            }
+        }
         let mut cursor = start(&snapshot);
         // A Session's instructions are fixed when it opens, so the personalization reaches a
         // chat ahead of the user's words, once per change; history keeps it, and the cached
@@ -864,16 +1045,28 @@ impl Chats {
         {
             let mut store = self.store.lock().unwrap();
             let changed = if let Some(widget) = &answering {
-                Some(store.claim_confirmation(
-                    chat_id,
-                    &widget.id,
-                    request_id,
-                    value.clone().unwrap(),
-                    answer_source,
-                    text,
-                    spoken,
-                    &fingerprint,
-                )?)
+                Some(if let Some(history) = &interpreted_history {
+                    store.claim_interpreted_confirmation(
+                        chat_id,
+                        &widget.id,
+                        request_id,
+                        value.clone().unwrap(),
+                        text,
+                        &fingerprint,
+                        history,
+                    )?
+                } else {
+                    store.claim_confirmation(
+                        chat_id,
+                        &widget.id,
+                        request_id,
+                        value.clone().unwrap(),
+                        answer_source,
+                        text,
+                        spoken,
+                        &fingerprint,
+                    )?
+                })
             } else {
                 store.stale_confirmation(chat_id, "superseded")?
             };
@@ -1114,6 +1307,11 @@ impl Chats {
     #[cfg(test)]
     pub(crate) fn test_session(&self, chat_id: &str) -> SessionApi {
         self.session(chat_id).unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_widget_voice_script(&self, path: PathBuf) {
+        *self.widget_voice_script.lock().unwrap() = Some(path);
     }
 
     fn session(&self, chat_id: &str) -> Result<SessionApi, Failure> {

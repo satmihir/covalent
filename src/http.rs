@@ -625,6 +625,7 @@ mod tests {
 
     include!("confirmation_http_tests.rs");
     include!("widget_http_tests.rs");
+    include!("widget_voice_http_tests.rs");
 
     const CHILD: &str = "COVALENT_TEST_CHILD";
 
