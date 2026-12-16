@@ -11,7 +11,7 @@ type Props = {
 };
 
 /** A conversation answer, deliberately separate from workspace permission UI. */
-export function Confirmation({ widget, disabledReason, attempt, onAnswer, onCheck }: Props) {
+export function ConfirmationPanel({ widget, disabledReason, attempt, onAnswer, onCheck }: Props) {
   const id = useId();
   const status = useRef<HTMLParagraphElement>(null);
   const pending = widget.state === "pending";

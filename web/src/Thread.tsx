@@ -17,7 +17,7 @@ import {
 } from "./icons";
 import { nativeApp } from "./nativeApp";
 import { liveSessions } from "./sessionView";
-import { Confirmation } from "./Confirmation";
+import { ConfirmationPanel } from "./ConfirmationPanel";
 import { messageConfirmation, pendingConfirmation, isConfirmationAnswer, type ConfirmationAttempt, type ConfirmationValue } from "./confirmation";
 
 type Props = {
@@ -466,7 +466,7 @@ export function Thread({ chatId, messages, previews, fileUrl, onOpenFile, onRetr
                   {m.activity.length > 0 && <Activity actions={m.activity} live={false} onOpenFile={onOpenFile} />}
                   {m.images.length > 0 && <Images images={m.images} fileUrl={fileUrl} />}
                   {messageConfirmation(m) ? (
-                    <Confirmation
+                    <ConfirmationPanel
                       widget={messageConfirmation(m)!}
                       disabledReason={m.widgetConflict ? "This question could not be synchronized. Reload the conversation before answering." : confirmationDisabled ||
                         (messageConfirmation(m)?.state === "pending" && pendingConfirmation(messages) !== messageConfirmation(m)?.id ? "This question is no longer active." : undefined)}
