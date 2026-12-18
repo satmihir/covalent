@@ -70,7 +70,7 @@ fn declarations_for_backend(
     vec![
         HostTool {
             name: "show_widget".into(),
-            description: "Ask an ordinary conversation question using a small fixed UI form. Supply required plain-text spoken describing the question and options, and components (text, buttons, single_choice, multi_choice, text_input, group). No styling, markup, scripts, permissions or actions. Do not use for requested follow-ups on an existing, already-approved coding session. Every field is required. Use at most one question widget per turn. On validation failure correct the spec and retry. After success finish with exactly the returned fallback_text and wait for the next user message; the answer arrives as structured conversation data, not as this tool's result.".into(),
+            description: "Ask an ordinary conversation question using a small fixed UI form. Supply required plain-text spoken describing the question and options, and components (text, buttons, single_choice, multi_choice, text_input, group). No styling, markup, scripts, permissions or actions. Do not use for requested follow-ups on an existing, already-approved coding session. Every field is required. text_input may include optional default_value: a sensible initial answer supported by the conversation, never placeholder text. Omit unknown defaults. Defaults remain editable and never submit or fill missing answers automatically. Use at most one question widget per turn. On validation failure correct the spec and retry. After success finish with exactly the returned fallback_text and wait for the next user message; the answer arrives as structured conversation data, not as this tool's result.".into(),
             input_schema: crate::widget::schema(),
             read_only: true,
         },
@@ -240,6 +240,17 @@ mod tests {
             let tools = declarations_for_backend("re:agent", "Claude or OpenAI", configured);
             let widget = tools.iter().find(|t| t.name == "show_widget").unwrap();
             assert!(widget.read_only);
+            for instructions in [widget.description.as_str(), crate::widget::PROMPT] {
+                for guidance in [
+                    "default_value",
+                    "supported by the conversation",
+                    "placeholder text",
+                    "editable",
+                    "never submit or fill missing answers automatically",
+                ] {
+                    assert!(instructions.contains(guidance), "missing {guidance}");
+                }
+            }
             assert_eq!(widget.input_schema["additionalProperties"], false);
             assert_eq!(
                 widget.input_schema["required"],

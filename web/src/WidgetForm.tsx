@@ -1,6 +1,6 @@
 import { useId, useState, type RefObject } from "react";
 import type { GenericWidget, ConfirmationValue } from "./confirmation";
-import { widgetFields, widgetValue, type WidgetComponent, type WidgetValue } from "./widget";
+import { widgetDefaults, widgetFields, widgetValue, type WidgetComponent, type WidgetValue } from "./widget";
 
 type Props = {
   widget: GenericWidget;
@@ -14,7 +14,8 @@ type Props = {
 /** Fixed native controls only. Model text never becomes markup, styles, links, or handlers. */
 export function WidgetForm({ widget, disabled, statusId, promptId, status, onAnswer }: Props) {
   const id = useId();
-  const [answers, setAnswers] = useState<WidgetValue>({});
+  // ConfirmationPanel keys this form by widget ID: resyncs must not overwrite edits.
+  const [answers, setAnswers] = useState<WidgetValue>(() => widgetDefaults(widget.spec));
   const [error, setError] = useState(false);
   const fields = widgetFields(widget.spec);
   const direct = fields.length === 1 && fields[0].type === "buttons";
@@ -37,8 +38,11 @@ export function WidgetForm({ widget, disabled, statusId, promptId, status, onAns
     const inputId = `${id}-${component.id}`;
     if (component.type === "text_input") return <div className="widget-field" key={key}>
       <label htmlFor={inputId}>{component.label} <span className="widget-required">(required)</span></label>
-      <input id={inputId} type="text" required maxLength={2048} disabled={disabled} value={typeof values[component.id] === "string" ? values[component.id] as string : ""}
+      {component.default_value?.includes("\n") ? <textarea id={inputId} required maxLength={2048} disabled={disabled} rows={3}
+        value={typeof values[component.id] === "string" ? values[component.id] as string : ""}
         onChange={(event) => set(component.id, event.target.value)} />
+        : <input id={inputId} type="text" required maxLength={2048} disabled={disabled} value={typeof values[component.id] === "string" ? values[component.id] as string : ""}
+          onChange={(event) => set(component.id, event.target.value)} />}
     </div>;
     return <fieldset className="widget-field" key={key}>
       <legend>{component.label} <span className="widget-required">(required)</span></legend>

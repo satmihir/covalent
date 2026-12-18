@@ -76,11 +76,31 @@ Example tool arguments:
 ```
 
 Fixed components: `text` (`text`), `buttons`, `single_choice`, `multi_choice`
-(`id`, `label`, `options`), `text_input` (`id`, `label`), and `group`
-(`label`, `components`). Options contain only `value` and `label`. All form
+(`id`, `label`, `options`), `text_input` (`id`, `label`, optional `default_value`),
+and `group` (`label`, `components`). Options contain only `value` and `label`. All form
 fields are required. Groups use one fixed presentation; the model cannot
 specify CSS, colors, HTML, URLs, scripts, event handlers, arbitrary layout,
 network requests, or tool actions. Text is rendered as escaped React text.
+
+For example, `{"type":"text_input","id":"branch","label":"Branch","default_value":"main"}`
+starts the text box with `main`. The model should supply a sensible value supported
+by the conversation when available, not a placeholder or an invented fact; otherwise
+omit `default_value`. Defaults are optional nonblank strings with the same 2,048
+UTF-8-byte and control-character bounds as text answers, and count toward the
+4,096-byte spec limit. They are accepted only on `text_input`, including in groups.
+Existing specs without defaults still start empty. Multiline defaults use a
+multiline text box so no line breaks disappear from the displayed suggestion.
+
+Defaults initialize editable form state once per widget, not on every snapshot or
+SSE update. Users can keep, edit, or clear them; clearing leaves a required field
+empty rather than restoring its default. Submission still requires an explicit
+user action and complete valid answers. Durable receipts override suggestions
+when displaying submitted answers, including after reload. Reloading an unanswered
+form starts again from its defaults, not any unsaved edits, as with other form
+state. Defaults do not fill missing fields in typed/voice answers or change the
+spoken fallback. No storage migration or widget-version change is needed. Existing
+re:agent Sessions retain their saved tool declarations; create a new chat to expose
+the updated schema to the model.
 
 Validation rejects unknown fields at every level and bounds encoded specs and
 outcomes to 4,096 bytes (the pinned re:agent observation cap), spoken text to

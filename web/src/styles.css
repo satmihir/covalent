@@ -2097,8 +2097,9 @@ a.session-link:focus-visible {
 .widget-options { display: grid; gap: 4px; }
 .widget-option { display: flex; align-items: center; gap: 10px; min-height: 44px; }
 .widget-option input { flex: 0 0 auto; width: 20px; height: 20px; accent-color: var(--accent); }
-.widget-field input[type="text"] { box-sizing: border-box; width: 100%; min-width: 0; min-height: 44px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); font: inherit; }
-.widget-field input:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.widget-field input[type="text"], .widget-field textarea { box-sizing: border-box; width: 100%; min-width: 0; min-height: 44px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); font: inherit; }
+.widget-field textarea { resize: vertical; }
+.widget-field input:focus-visible, .widget-field textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .widget-buttons { display: flex; flex-wrap: wrap; gap: 10px; }
 .widget-buttons button { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; }
 .confirmation button[aria-pressed="true"] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); opacity: 1; }

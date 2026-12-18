@@ -1,7 +1,7 @@
 export type WidgetOption = { value: string; label: string };
 export type WidgetField =
   | { type: "buttons" | "single_choice" | "multi_choice"; id: string; label: string; options: WidgetOption[] }
-  | { type: "text_input"; id: string; label: string };
+  | { type: "text_input"; id: string; label: string; default_value?: string };
 export type WidgetComponent = WidgetField | { type: "text"; text: string } | { type: "group"; label: string; components: WidgetComponent[] };
 export type WidgetSpec = { spoken: string; components: WidgetComponent[] };
 export type WidgetValue = Record<string, string | string[]>;
@@ -49,7 +49,9 @@ export function widgetSpec(value: unknown): WidgetSpec | null {
       if (!["buttons", "single_choice", "multi_choice", "text_input"].includes(component.type as string) ||
           !identifier(component.id) || ids.has(component.id) || !safeText(component.label, 256) || ++fields > 12) return false;
       ids.add(component.id);
-      if (component.type === "text_input") return keys(component, ["type", "id", "label"]);
+      if (component.type === "text_input") return Object.hasOwn(component, "default_value")
+        ? keys(component, ["type", "id", "label", "default_value"]) && safeText(component.default_value, 2048)
+        : keys(component, ["type", "id", "label"]);
       if (!keys(component, ["type", "id", "label", "options"]) || !Array.isArray(component.options) || component.options.length < 2 || component.options.length > 8) return false;
       const values = new Set<string>();
       const labels = new Set<string>();
@@ -75,6 +77,12 @@ export function widgetFields(spec: WidgetSpec): WidgetField[] {
   return spec.components.flatMap(function flatten(component): WidgetField[] {
     return component.type === "group" ? component.components.flatMap(flatten) : component.type === "text" ? [] : [component];
   });
+}
+
+/** Editable starting values only; never use these to complete a submitted or spoken answer. */
+export function widgetDefaults(spec: WidgetSpec): WidgetValue {
+  return Object.fromEntries(widgetFields(spec).flatMap((field) =>
+    field.type === "text_input" && field.default_value !== undefined ? [[field.id, field.default_value]] : []));
 }
 
 /** No partial answers, unknown fields, duplicate selections, or oversized input values. */

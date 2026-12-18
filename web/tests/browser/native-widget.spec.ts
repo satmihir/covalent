@@ -15,7 +15,7 @@ const spec = {
     { type: "multi_choice", id: "extras", label: "Extras", options: [
       { value: "examples", label: "Examples" }, { value: "sources", label: "Sources" },
     ] },
-    { type: "text_input", id: "topic", label: "Topic" },
+    { type: "text_input", id: "topic", label: "Topic", default_value: "Rust" },
   ] }],
 };
 const question = () => message({ widget: widget({ type: "widget", id: "native-widget", spec }), text: spec.spoken });
@@ -48,6 +48,8 @@ test.beforeEach(async ({ page, fixture }) => {
 test("native host renders all generic fields from GET and submits the same structured click answer", async ({ page, fixture }) => {
   await openChat(page);
   await expect(panel(page).getByRole("group", { name: "Preferences", exact: true })).toBeVisible();
+  await expect(panel(page).getByRole("textbox", { name: /^Topic/ })).toHaveValue("Rust");
+  expect(fixture.posts).toEqual([]);
   await fill(page);
   await activate(page, panel(page).getByRole("button", { name: "Submit answers", exact: true }));
   await expect(panel(page).getByRole("status")).toHaveText("Answer submitted.");

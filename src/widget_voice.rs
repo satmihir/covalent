@@ -23,7 +23,8 @@ const PROMPT: &str = "You only interpret the user's answer to an ordinary conver
     hedges such as 'staging, I guess' can still identify one unambiguous choice. The history is \
     prior clarification transcripts, oldest first and including the current transcript last; \
     use it only to understand the answer to this same widget. Do not invent missing fields, \
-    options, or text. Do not guess when selections are ambiguous, conflicting, or incomplete. \
+    options, or text. Visual defaults are omitted and are not user answers. \
+    Do not guess when selections are ambiguous, conflicting, or incomplete. \
     Return ONLY one JSON object, with no Markdown or surrounding prose, in exactly one shape: \
     {\"type\":\"answer\",\"values\":{\"field_id\":\"declared_option_value_or_text\"}} \
     or {\"type\":\"clarify\",\"question\":\"One brief plain-text clarification question\"}. \
@@ -143,6 +144,19 @@ pub fn input(widget: &Widget, transcript: &str, history: &[String]) -> Result<Va
             }
         }
     }
+    // Defaults are editable visual suggestions, not evidence of what the user said.
+    // Strip them from both projections without changing the persisted widget spec.
+    fn remove_defaults(components: &mut [Component]) {
+        for component in components {
+            match component {
+                Component::TextInput { default_value, .. } => *default_value = None,
+                Component::Group { components, .. } => remove_defaults(components),
+                _ => {}
+            }
+        }
+    }
+    let mut spec = spec.clone();
+    remove_defaults(&mut spec.components);
     let mut definitions = Vec::new();
     collect(&spec.components, &mut definitions);
     Ok(json!({
@@ -415,6 +429,44 @@ mod tests {
         );
         assert!(input(&widget, &"é".repeat(4097), &[]).is_err());
         assert!(input(&widget, " \t\n", &[]).is_err());
+    }
+
+    #[test]
+    fn visual_defaults_never_supply_voice_interpretation_data_or_missing_answers() {
+        let legacy = widget();
+        let transcript = "staging; none";
+        let expected = input(&legacy, transcript, &[]).unwrap();
+        let mut spec = serde_json::to_value(legacy.spec.as_ref().unwrap()).unwrap();
+        spec["components"][0]["components"][2]["default_value"] = json!("VISUAL SUGGESTION");
+        let mut with_default = legacy.clone();
+        with_default.spec = Some(widget::validate(&spec).unwrap());
+        assert_eq!(input(&with_default, transcript, &[]).unwrap(), expected);
+        spec["components"] = spec["components"][0]["components"].clone();
+        // Exercise every supported group depth as well as a top-level text field.
+        for depth in 0..=3 {
+            let mut with_default = legacy.clone();
+            with_default.spec = Some(widget::validate(&spec).unwrap());
+            let payload = input(&with_default, transcript, &[]).unwrap();
+            assert!(!payload.to_string().contains("default_value"), "{depth}");
+            assert!(
+                !payload.to_string().contains("VISUAL SUGGESTION"),
+                "{depth}"
+            );
+            assert_eq!(payload["field_definitions"], expected["field_definitions"]);
+            assert_eq!(payload["raw_transcript"], transcript);
+            assert!(serde_json::to_value(with_default.spec.as_ref().unwrap())
+                .unwrap()
+                .to_string()
+                .contains("VISUAL SUGGESTION"));
+            assert!(validate_decision(
+                &with_default,
+                r#"{"type":"answer","values":{"environment":"staging","extras":[]}}"#
+            )
+            .is_err());
+            spec["components"] =
+                json!([{"type":"group","label":"Details","components":spec["components"]}]);
+        }
+        assert!(PROMPT.contains("Visual defaults are omitted and are not user answers"));
     }
 
     #[test]
