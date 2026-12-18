@@ -170,6 +170,47 @@ mod widgets {
     }
 
     #[tokio::test]
+    async fn text_input_defaults_survive_host_decoding_submission_and_reopening() {
+        if !isolated("http::tests::widgets::text_input_defaults_survive_host_decoding_submission_and_reopening", &[]) { return; }
+        for answer in ["Rust & café", "Edited topic: ownership"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut spec = form();
+            spec["components"][1]["components"][3]["default_value"] = json!("Rust & café");
+            let (app, chats) = scripted_app(dir.path(), script(&spec));
+            let (id, initial) = begin(&app).await;
+            let pending = widget(&initial);
+            // A real pinned-runtime host call must retain the optional property
+            // through typed decoding, collection, persistence, and HTTP projection.
+            assert_eq!(widget_outcomes(&chats, &id), vec![true]);
+            assert_eq!(pending["spec"], spec, "{initial}");
+            assert_eq!(pending["state"], "pending");
+            assert!(pending["response"].is_null());
+            assert_eq!(initial["messages"].as_array().unwrap().len(), 4);
+            assert_eq!(pending["prompt"], fallback(&form()));
+            let uri = response_uri(&id, pending);
+            assert_error(call(&app, "POST", &uri, json!({"request_id":"answer", "value":{
+                "format":"short", "tone":"friendly", "extras":[]
+            }})).await, StatusCode::BAD_REQUEST, "invalid_argument");
+            assert_eq!(settled(&app, &id).await["messages"], initial["messages"]);
+            let value = json!({"format":"short", "tone":"friendly", "extras":[], "topic":answer});
+            let (status, body) = call(&app, "POST", &uri,
+                json!({"request_id":"answer", "value":value})).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let canonical = settled(&app, &id).await;
+            assert_eq!(widget(&canonical)["spec"], spec);
+            assert_eq!(widget(&canonical)["state"], "resolved");
+            assert_eq!(widget(&canonical)["response"]["value"], value);
+            assert_model_answer(&chats, &id, pending, &value);
+            drop(app);
+            drop(chats);
+            let (reopened, _) = scripted_app(dir.path(), script(&spec));
+            let (status, loaded) = call(&reopened, "GET", &format!("/api/chats/{id}"), Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{loaded}");
+            assert_eq!(loaded["messages"], canonical["messages"]);
+        }
+    }
+
+    #[tokio::test]
     async fn voice_labels_and_clicks_produce_the_same_object_values() {
         if !isolated("http::tests::widgets::voice_labels_and_clicks_produce_the_same_object_values", &[]) { return; }
         for kind in ["single_choice", "buttons"] {

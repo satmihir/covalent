@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Message } from "./api.ts";
 import { boundAnswerValue, shouldBindAnswer, confirmation, isConfirmationAnswer, mergeMessage, pendingConfirmation, type GenericWidget } from "./confirmation.ts";
-import { equalWidgetData, normalizeWidget, widgetFallback, legacyWidgetFallback, widgetSpec, widgetValue, type WidgetComponent, type WidgetSpec } from "./widget.ts";
+import { equalWidgetData, normalizeWidget, widgetDefaults, widgetFallback, legacyWidgetFallback, widgetSpec, widgetValue, type WidgetComponent, type WidgetSpec } from "./widget.ts";
 
 const choices = [{ value: "short", label: "Short" }, { value: "long", label: "Long" }];
 const field: WidgetComponent = { type: "single_choice", id: "length", label: "Length", options: choices };
@@ -289,4 +289,39 @@ test("multi-choice comma lists keep their historical meaning instead of matching
   });
   assert.deepEqual(confirmation(storedReceipt), storedReceipt);
   assert.deepEqual(mergeMessage(message(storedReceipt), message(widget({ spec: colors }))).widget, storedReceipt);
+});
+
+
+test("text defaults are optional, bounded inert strings only on text inputs", () => {
+  const text = { type: "text_input", id: "name", label: "Name" } as const;
+  assert.deepEqual(widgetDefaults(spec([text, field])), {});
+  for (const value of ["Ada", "  Ada  ", "First line\nSecond\tline", "<img src=x onerror=alert(1)>", "é".repeat(1024), "😀".repeat(512)]) {
+    const form = spec([{ type: "group", label: "Details", components: [{ ...text, default_value: value }] }]);
+    assert.deepEqual(widgetSpec(form), form);
+    assert.deepEqual(widgetDefaults(form), { name: value });
+  }
+  for (const value of [null, undefined, 1, false, [], {}, "", " \n\t", "x\0", "x\r", "\u0085", "\ud800", "é".repeat(1025), "x".repeat(2049)]) {
+    assert.equal(widgetSpec(spec([{ ...text, default_value: value } as never])), null);
+  }
+  for (const component of [field, { type: "text", text: "Context" }, { type: "group", label: "Group", components: [text] }]) {
+    assert.equal(widgetSpec(spec([{ ...component, default_value: "Not a text field" } as never])), null);
+  }
+  assert.equal(widgetSpec(spec([{ ...text, default_value: "x".repeat(2048) }, { ...text, id: "other", default_value: "x".repeat(2048) }])), null, "defaults count toward the complete spec byte limit");
+});
+
+test("text defaults never supply missing answers or change fallback and receipt semantics", () => {
+  const text = { type: "text_input", id: "name", label: "Name", default_value: "Ada" } as const;
+  const form = spec([field, text]);
+  assert.deepEqual(widgetDefaults(form), { name: "Ada" });
+  assert.equal(widgetValue(form, { length: "short" }), false);
+  assert.equal(normalizeWidget(form, "length: short"), null);
+  assert.equal(widgetValue(form, { length: "short", name: "" }), false);
+  assert.ok(widgetValue(form, { length: "short", name: "Ada" }));
+  assert.ok(widgetValue(form, { length: "short", name: "Grace" }));
+  assert.deepEqual(normalizeWidget(form, "length: short; name: Grace"), { length: "short", name: "Grace" });
+  assert.equal(widgetFallback(form), widgetFallback(spec([field, { type: "text_input", id: "name", label: "Name" }])));
+  const original = message(widget({ spec: form }));
+  assert.equal(mergeMessage(original, structuredClone(original)).widgetConflict, undefined);
+  const changed = message(widget({ spec: spec([field, { ...text, default_value: "Grace" }]) }));
+  assert.equal(mergeMessage(original, changed).widgetConflict, true, "a changed default is a changed spec, not a form reset");
 });

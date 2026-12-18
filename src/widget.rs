@@ -8,7 +8,10 @@ pub const PROMPT: &str =
     "\n\nWhen an ordinary conversation question benefits from choices or a small form, use \
     show_widget once, after gathering information. Supply spoken text describing the question \
     and options, plus only the supported declarative components. Include all context needed \
-    to answer. Every input field is required. After success finish with exactly the returned \
+    to answer. For text_input, use optional default_value for a sensible initial answer \
+    supported by the conversation; omit it when unknown, and never use placeholder text. \
+    Defaults remain editable and never submit or fill missing answers automatically. \
+    Every input field is required. After success finish with exactly the returned \
     fallback_text and wait for the next user message. Requested follow-ups on an existing, \
     already-approved coding session do not need show_widget or a new read-back; execute \
     session_send, session_ask, session_status or session_read directly. New session starts \
@@ -18,6 +21,7 @@ pub const PROMPT: &str =
 
 const MAX_BYTES: usize = 4096;
 const MAX_ANSWER_BYTES: usize = 16384;
+const MAX_TEXT_ANSWER_BYTES: usize = 2048;
 const MAX_COMPONENTS: usize = 32;
 const MAX_FIELDS: usize = 12;
 const MAX_GROUP_DEPTH: usize = 3;
@@ -53,11 +57,25 @@ pub enum Component {
     TextInput {
         id: String,
         label: String,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "optional_string"
+        )]
+        default_value: Option<String>,
     },
     Group {
         label: String,
         components: Vec<Component>,
     },
+}
+
+// Missing defaults are allowed, but an explicitly supplied value must be a string,
+// not null. Keep serde and the advertised optional-string schema in agreement.
+fn optional_string<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,7 +118,8 @@ pub fn schema() -> Json {
             ));
         }
         variants.push(object(
-            json!({"type":{"const":"text_input"}, "id":id(), "label":string(256)}),
+            json!({"type":{"const":"text_input"}, "id":id(), "label":string(256),
+                "default_value":string(MAX_TEXT_ANSWER_BYTES)}),
             &["type", "id", "label"],
         ));
         if depth > 0 {
@@ -218,6 +237,13 @@ fn validate_impl(arguments: &Json, allow_legacy: bool) -> Result<Spec, String> {
                         return Err("a widget may contain at most 12 input fields".into());
                     }
                     valid_string(field.label, 256, "field label")?;
+                    if let Component::TextInput {
+                        default_value: Some(value),
+                        ..
+                    } = component
+                    {
+                        valid_string(value, MAX_TEXT_ANSWER_BYTES, "text input default_value")?;
+                    }
                     if let Some(options) = field.options {
                         if !(2..=8).contains(&options.len()) {
                             return Err(format!("field {} must have 2 to 8 options", field.id));
@@ -287,7 +313,7 @@ fn field(component: &Component) -> Option<Field<'_>> {
             options: Some(options),
             multi: true,
         }),
-        Component::TextInput { id, label } => Some(Field {
+        Component::TextInput { id, label, .. } => Some(Field {
             id,
             label,
             options: None,
@@ -511,7 +537,7 @@ pub fn validate_values(spec: &Spec, values: &Json) -> Result<Json, String> {
             let text = value
                 .as_str()
                 .ok_or_else(|| format!("{} must be a string", field.id))?;
-            valid_string(text, 2048, "text answer")?;
+            valid_string(text, MAX_TEXT_ANSWER_BYTES, "text answer")?;
             Json::String(text.trim().to_owned())
         };
         canonical.insert(field.id.to_owned(), value);
@@ -806,6 +832,117 @@ mod tests {
         args["spoken"] = json!("é".repeat(1025));
         assert!(validate(&args).is_err());
         assert!(validate(&arguments(vec![input("x", "Line\nwith\ttab")])).is_ok());
+    }
+
+    #[test]
+    fn text_input_defaults_are_optional_strings_and_preserve_legacy_receipts() {
+        let legacy = arguments(vec![input("topic", "Topic")]);
+        let legacy_spec = validate(&legacy).unwrap();
+        assert_eq!(serde_json::to_value(&legacy_spec).unwrap(), legacy);
+        assert_eq!(validate_stored(&legacy).unwrap(), legacy_spec);
+        let mut args = legacy.clone();
+        args["components"][0]["default_value"] = json!("  Rust & café\nwith\ttabs  ");
+        let s = validate(&args).unwrap();
+        assert_eq!(serde_json::to_value(&s).unwrap(), args);
+        assert_eq!(validate_stored(&args).unwrap(), s);
+        assert_eq!(fallback(&s), fallback(&legacy_spec));
+        assert_eq!(legacy_fallback(&s), legacy_fallback(&legacy_spec));
+        assert_eq!(answer(&args).data, answer(&legacy).data);
+        let candidate = collected(&entries("default", args), &fallback(&s)).unwrap();
+        assert_eq!(candidate.spec, Some(s.clone()));
+        assert!(validate_values(&s, &json!({})).is_err());
+        assert!(validate_values(&s, &json!({"topic":""})).is_err());
+        assert_eq!(normalize(&s, ""), None);
+        assert_eq!(
+            validate_values(&s, &json!({"topic":"An edited answer"})),
+            Ok(json!({"topic":"An edited answer"}))
+        );
+        assert_eq!(
+            normalize(&s, "Spoken answer"),
+            Some(json!({"topic":"Spoken answer"}))
+        );
+        let mut nested = input("topic", "Topic");
+        nested["default_value"] = json!("Rust");
+        for depth in 0..=MAX_GROUP_DEPTH {
+            let args = arguments(vec![nested.clone()]);
+            assert_eq!(
+                serde_json::to_value(validate(&args).unwrap()).unwrap(),
+                args,
+                "depth {depth}"
+            );
+            nested = json!({"type":"group", "label":"Details", "components":[nested]});
+        }
+        let mut topic = input("topic", "Topic");
+        topic["default_value"] = json!("Rust");
+        let form = spec(vec![choice("single_choice"), topic]);
+        assert!(validate_values(&form, &json!({"color":"red"})).is_err());
+        for incomplete in ["red", "color: red", "red;", "color: red; topic:"] {
+            assert_eq!(normalize(&form, incomplete), None, "{incomplete}");
+        }
+    }
+
+    #[test]
+    fn text_input_defaults_obey_text_answer_bounds_and_strict_shapes() {
+        for value in ["x".repeat(2048), "é".repeat(1024), "  A\nB\tC  ".into()] {
+            let mut component = input("x", "X");
+            component["default_value"] = json!(value);
+            let args = arguments(vec![component]);
+            let s = validate(&args).unwrap();
+            assert_eq!(serde_json::to_value(&s).unwrap(), args);
+            assert!(validate_values(&s, &json!({"x":value})).is_ok());
+        }
+        for value in [
+            "".into(),
+            " \n\t".into(),
+            "x\0".into(),
+            "x\r".into(),
+            "x\u{7f}".into(),
+            "x\u{85}".into(),
+            "x".repeat(2049),
+            "é".repeat(1025),
+        ] {
+            let mut component = input("x", "X");
+            component["default_value"] = json!(value);
+            let args = arguments(vec![component]);
+            assert!(
+                validate(&args).unwrap_err().contains("default_value"),
+                "{value:?}"
+            );
+            assert!(validate_stored(&args).is_err());
+        }
+        for value in [Json::Null, json!(false), json!(42), json!([]), json!({})] {
+            let mut component = input("x", "X");
+            component["default_value"] = value;
+            assert!(serde_json::from_value::<Component>(component.clone()).is_err());
+            assert!(validate(&arguments(vec![component])).is_err());
+        }
+        for mut component in [
+            json!({"type":"text", "text":"Context"}),
+            choice("buttons"),
+            choice("single_choice"),
+            choice("multi_choice"),
+            json!({"type":"group", "label":"Details", "components":[input("x", "X")]}),
+        ] {
+            component["default_value"] = json!("Not a text input");
+            assert!(serde_json::from_value::<Component>(component.clone()).is_err());
+            assert!(validate(&arguments(vec![component])).is_err());
+        }
+        let mut top_level = arguments(vec![input("x", "X")]);
+        top_level["default_value"] = json!("Not a component");
+        assert!(validate(&top_level).is_err());
+        let mut option = choice("buttons");
+        option["options"][0]["default_value"] = json!("Not a component");
+        assert!(validate(&arguments(vec![option])).is_err());
+
+        // Defaults count toward the existing complete serialized-argument cap.
+        let mut args = arguments(vec![input("x", "X"), input("y", "Y")]);
+        for index in [0, 1] {
+            args["components"][index]["default_value"] = json!("x".repeat(2048));
+        }
+        assert!(validate(&args).unwrap_err().contains("4096-byte"));
+        let mut escaped = arguments(vec![input("x", "X")]);
+        escaped["components"][0]["default_value"] = json!("\\".repeat(2048));
+        assert!(validate(&escaped).unwrap_err().contains("4096-byte"));
     }
 
     #[test]
@@ -1508,6 +1645,33 @@ mod tests {
             assert_eq!(component["additionalProperties"], false);
             let variants = component["oneOf"].as_array().unwrap();
             assert!(variants.iter().all(|v| v["additionalProperties"] == false));
+            let default = &component["properties"]["default_value"];
+            assert_eq!(default["type"], "string");
+            assert_eq!(default["minLength"], 1);
+            assert_eq!(default["maxLength"], MAX_TEXT_ANSWER_BYTES);
+            assert_eq!(default["allOf"][0]["pattern"], r"\S");
+            assert_eq!(
+                default["allOf"][1]["pattern"],
+                r"^[^\u0000-\u0008\u000B-\u001F\u007F-\u009F]*$"
+            );
+            assert!(!component["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("default_value")));
+            for variant in variants {
+                let is_text_input = variant["properties"]["type"]["const"] == "text_input";
+                assert_eq!(
+                    variant["properties"].get("default_value").is_some(),
+                    is_text_input
+                );
+                assert!(!variant["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("default_value")));
+                if is_text_input {
+                    assert_eq!(&variant["properties"]["default_value"], default);
+                }
+            }
             assert_eq!(
                 variants
                     .iter()

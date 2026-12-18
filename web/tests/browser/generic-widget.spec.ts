@@ -230,6 +230,9 @@ test("unknown or malformed specs leave the full readable fallback and no widget 
     { spoken: SPOKEN, components: [{ ...components[3], options: [{ value: "same", label: "One" }, { value: "same", label: "Two" }] }] },
     { spoken: SPOKEN, components: [components[1], components[1]] },
     { spoken: SPOKEN, components: [] },
+    { spoken: SPOKEN, components: [{ ...components[4], default_value: null }] },
+    { spoken: SPOKEN, components: [{ ...components[4], default_value: " " }] },
+    { spoken: SPOKEN, components: [{ ...components[1], default_value: "quick" }] },
   ];
   fixture.messages = malformed.map((spec, index) => message({
     id: `malformed-widget-${index}`, text: `Full fallback ${index}: choose a pace in your reply.`, widget: generic({ id: `widget-${index}`, spec }),
@@ -829,5 +832,92 @@ test("legacy unmarked answers hide with a resolved receipt but identical ordinar
   await expect(page.locator(".row.user .bubble")).toHaveText(JSON.stringify(answers));
   await page.reload();
   await expect(page.locator(".row.user")).toHaveCount(1);
+  expect(fixture.posts).toEqual([]);
+});
+
+
+const defaultQuestion = (defaultValue = "Tuesday morning", id = ID) => genericMessage({ id, spec: {
+  spoken: "When should we meet?", components: [{ type: "group", label: "Meeting", components: [
+    { type: "text_input", id: "time", label: "Preferred time", default_value: defaultValue },
+    { type: "text_input", id: "note", label: "Note" },
+  ] }],
+} });
+
+for (const edit of [false, true]) {
+  test(`nested text defaults are editable starting values and submit ${edit ? "edited" : "unchanged"} text only on request`, async ({ page, fixture }) => {
+    const initial = defaultQuestion();
+    fixture.messages = [initial];
+    await openChat(page);
+    const form = panel(page);
+    const time = form.getByRole("textbox", { name: /^Preferred time/ });
+    const note = form.getByRole("textbox", { name: /^Note/ });
+    await expect(time).toHaveValue("Tuesday morning");
+    await expect(note).toHaveValue("");
+    expect(fixture.posts).toEqual([]);
+    await form.getByRole("button", { name: "Submit answers", exact: true }).click();
+    expect(fixture.posts).toEqual([]); // An unfilled field without a default still blocks submission.
+    const value = edit ? "Wednesday afternoon" : "Tuesday morning";
+    if (edit) {
+      await time.fill("");
+      await expect(time).toHaveValue("");
+      await note.fill("Bring notes");
+      await form.getByRole("button", { name: "Submit answers", exact: true }).click();
+      expect(fixture.posts).toEqual([]); // Clearing never restores the default.
+      await time.fill(value);
+    } else await note.fill("Bring notes");
+    await emit(page, { type: "message", message: structuredClone(initial) });
+    await emit(page, { type: "lagged" });
+    await expect(time).toHaveValue(value);
+    await expect(note).toHaveValue("Bring notes");
+    await form.getByRole("button", { name: "Submit answers", exact: true }).click();
+    await expect(form.getByRole("status")).toHaveText("Answer submitted.");
+    expect(fixture.posts).toEqual([{
+      path: `/api/chats/${chat.id}/widgets/${ID}/responses`,
+      body: { request_id: expect.any(String), value: { time: value, note: "Bring notes" } },
+    }]);
+    await expect(time).toHaveValue(value);
+    await expect(summary(form).locator("dd")).toHaveText([value, "Bring notes"]);
+    await page.reload();
+    await expect(time).toHaveValue(value); // Stored answers beat defaults on remount too.
+    await expect(time).toBeDisabled();
+    await expect(summary(form).locator("dd")).toHaveText([value, "Bring notes"]);
+    expect(fixture.posts).toHaveLength(1);
+  });
+}
+
+test("multiline defaults remain complete inert editable text, including on pending reload", async ({ page, fixture }) => {
+  const literal = "First line\n<img src=x onerror=alert(1)>\nLast line";
+  fixture.messages = [defaultQuestion(literal)];
+  await openChat(page);
+  const form = panel(page);
+  const time = form.getByRole("textbox", { name: /^Preferred time/ });
+  await expect(time).toHaveValue(literal);
+  await expect(time).toHaveJSProperty("tagName", "TEXTAREA");
+  await expect(form.locator("img, script")).toHaveCount(0);
+  await time.fill("An unsent edit");
+  await page.reload();
+  await expect(time).toHaveValue(literal);
+  expect(fixture.posts).toEqual([]);
+  await form.getByRole("textbox", { name: /^Note/ }).fill("Reviewed");
+  await form.getByRole("button", { name: "Submit answers", exact: true }).click();
+  await expect(form.getByRole("status")).toHaveText("Answer submitted.");
+  expect(fixture.posts[0].body.value).toEqual({ time: literal, note: "Reviewed" });
+  await expect(time).toHaveValue(literal);
+  await expect(time).toBeDisabled();
+  await expect(summary(form).locator("dd")).toHaveText([literal, "Reviewed"]);
+});
+
+test("a replacement widget initializes its own default rather than retaining the old edit", async ({ page, fixture }) => {
+  fixture.messages = [defaultQuestion()];
+  await openChat(page);
+  const time = panel(page).getByRole("textbox", { name: /^Preferred time/ });
+  await time.fill("An old edit");
+  const previous = defaultQuestion();
+  previous.widget = { ...previous.widget!, state: "stale", revision: 2, reason: "superseded" };
+  const replacement = { ...defaultQuestion("Friday", "replacement-widget"), id: "replacement-reply" };
+  fixture.messages = [previous, replacement];
+  await emit(page, { type: "message", message: previous });
+  await emit(page, { type: "message", message: replacement });
+  await expect(panel(page).last().getByRole("textbox", { name: /^Preferred time/ })).toHaveValue("Friday");
   expect(fixture.posts).toEqual([]);
 });
