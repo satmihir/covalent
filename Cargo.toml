@@ -5,7 +5,7 @@ edition = "2021"
 license = "Apache-2.0"
 
 [dependencies]
-reagent = { git = "https://github.com/satmihir/re-agent", rev = "2865c981eb33f92c72638432927980c223b9193e" }
+reagent = { git = "https://github.com/satmihir/re-agent", rev = "70bd787901bdde8412c12f8ff1c1c509eba0f03b" }
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
