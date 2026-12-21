@@ -1,4 +1,4 @@
-import CovalentVoice
+@testable import CovalentVoice
 import Testing
 
 // The scenarios of web/src/voiceLoop.test.ts, under the same names.
@@ -43,6 +43,9 @@ private final class Fake {
     var sends: [(text: String, reply: Deferred<Server.Reply>)] = []
     var speeches: [Spoken] = []
     var pending: Set<String> = []
+    var pendingCheck: Deferred<Bool>?
+    var voiceAllowed = true
+    var voiceCheck: Deferred<Bool>?
     var cancelled: [String] = []
     var errors: [Error] = []
 
@@ -63,7 +66,14 @@ private final class Fake {
                 self.speeches.append(speech)
                 return Speech(stop: { speech.stopped = true }, done: { try await speech.done.value() })
             },
-            pending: { self.pending.contains($0.replyId) },
+            pending: { reply in
+                if let check = self.pendingCheck { return (try? await check.value()) ?? false }
+                return self.pending.contains(reply.replyId)
+            },
+            allowsVoice: {
+                if let check = self.voiceCheck { return (try? await check.value()) ?? false }
+                return self.voiceAllowed
+            },
             cancel: { self.cancelled.append($0.chatId) },
             onStatus: { self.statuses.append($0) },
             onError: { self.errors.append($0) }
@@ -178,6 +188,95 @@ struct VoiceLoopTests {
         #expect(f.loop.status == .transcribing)
     }
 
+    @Test("manual Stop still cancels a pending reply when its send returns late")
+    func manualStopDuringSend() async {
+        let f = Fake()
+        await f.hear()
+        f.transcripts[0].settle(.success("hello"))
+        await settle()
+        f.loop.interrupt()
+        f.pending.insert("r1")
+        f.sends[0].reply.settle(.success(Server.Reply(chatId: "chat", replyId: "r1")))
+        await settle()
+        #expect(f.cancelled == ["chat"])
+        #expect(f.speeches.isEmpty)
+    }
+
+    @Test("closing voice during admission leaves the new Run as text", arguments: [false, true])
+    func closeDuringSend(interruptedBeforeClose: Bool) async {
+        let f = Fake()
+        await f.hear()
+        f.transcripts[0].settle(.success("hello"))
+        await settle()
+        if interruptedBeforeClose { f.loop.speechStarted() }
+        f.loop.close()
+        f.pending.insert("r1")
+        f.sends[0].reply.settle(.success(Server.Reply(chatId: "chat", replyId: "r1")))
+        await settle()
+        #expect(f.cancelled.isEmpty)
+        #expect(f.speeches.isEmpty)
+    }
+
+    @Test("closing voice drops a barge-in cancel already checking for an unfinished reply")
+    func closeDuringBargeIn() async {
+        let f = Fake()
+        _ = await f.ask("hello", "r1")
+        let pending = Deferred<Bool>()
+        f.pendingCheck = pending
+        f.loop.speechStarted()
+        await settle()
+        f.loop.close()
+        pending.settle(.success(true))
+        await settle()
+        #expect(f.cancelled.isEmpty)
+        f.speeches[0].done.settle(.success(()))
+        await settle()
+    }
+
+    @Test("pending MCP review prevents barge-in cancellation and spoken sends")
+    func reviewBlocksBargeIn() async {
+        let f = Fake()
+        _ = await f.ask("hi", "r1")
+        f.speeches[0].onAudio()
+        f.voiceAllowed = false
+        f.loop.speechStarted()
+        await f.hear()
+        f.transcripts.last!.settle(.success("yes"))
+        f.speeches[0].done.settle(.success(()))
+        await settle()
+        #expect(f.speeches[0].stopped)
+        #expect(f.cancelled.isEmpty)
+        #expect(f.sends.map(\.text) == ["hi"])
+    }
+
+    @Test("closing voice during a review status check prevents a late cancel or send")
+    func closeDuringReviewCheck() async {
+        let f = Fake()
+        _ = await f.ask("hello", "r1")
+        let review = Deferred<Bool>()
+        f.voiceCheck = review
+        f.loop.speechStarted()
+        await settle()
+        f.loop.close()
+        review.settle(.success(true))
+        f.speeches[0].done.settle(.success(()))
+        await f.loop.heard([])
+        await settle()
+        #expect(f.cancelled.isEmpty)
+        #expect(f.transcripts.count == 1)
+
+        let sending = Fake()
+        let sendReview = Deferred<Bool>()
+        sending.voiceCheck = sendReview
+        await sending.hear()
+        sending.transcripts[0].settle(.success("hello"))
+        await settle()
+        sending.loop.close()
+        sendReview.settle(.success(true))
+        await settle()
+        #expect(sending.sends.isEmpty)
+    }
+
     @Test("a speech stream that ends while the reply is rewritten is asked for again, a few times")
     func rewrittenReply() async {
         let f = Fake()
@@ -237,5 +336,51 @@ struct VoiceLoopTests {
         await settle()
         #expect(f.errors.count == 2)
         #expect(f.loop.status == .listening)
+    }
+}
+
+@MainActor
+struct VoiceReviewTests {
+    @Test("the native watcher ends voice as soon as it observes MCP review", .timeLimit(.minutes(1)))
+    func watcherEndsVoice() async {
+        var reads = 0
+        var endings = 0
+        let review = VoiceReview(status: {
+            reads += 1
+            return .init(enabled: true, pending: reads > 1)
+        }, onEnd: { reason in
+            #expect(reason == nil)
+            endings += 1
+        })
+        #expect(await review.allowsVoice())
+        await review.watch()
+        #expect(review.isClosed)
+        #expect(!(await review.allowsVoice()))
+        #expect(reads == 2)
+        #expect(endings == 1)
+    }
+
+    @Test("an earlier clear response cannot reopen voice after the server refuses speech")
+    func refusalInvalidatesInFlightCheck() async {
+        let status = Deferred<Server.MCPConsentStatus?>()
+        var endings = 0
+        let review = VoiceReview(status: { try await status.value() }, onEnd: { _ in endings += 1 })
+        let checking = Task { await review.allowsVoice() }
+        await settle()
+        #expect(!review.handleRefusal(Server.Failure(message: "not speakable", code: "not_speakable")))
+        #expect(review.handleRefusal(Server.Failure(message: "review", code: Server.mcpConsentPending)))
+        status.settle(.success(.init(enabled: true, pending: false)))
+        #expect(!(await checking.value))
+        #expect(endings == 1)
+    }
+
+    @Test("legacy servers allow voice, but a status failure doesn't")
+    func legacyVersusFailure() async {
+        let legacy = VoiceReview(status: { nil }, onEnd: { _ in Issue.record("Legacy fallback ended voice") })
+        #expect(await legacy.allowsVoice())
+        var reason: String?
+        let offline = VoiceReview(status: { throw Offline() }, onEnd: { reason = $0 })
+        #expect(!(await offline.allowsVoice()))
+        #expect(reason != nil)
     }
 }

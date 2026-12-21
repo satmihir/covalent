@@ -6,7 +6,8 @@ use crate::personalization::{Personalization, CLEARED, MESSAGE};
 use crate::store::{Chat, Image, Message, NoticeContext, Store};
 use reagent::session_api::{
     self, ApiError, CommandState, EntryCursor, EventCursor, EventKind, HistoryMode, HostTool,
-    PlanMode, PreviewCursor, PreviewPage, ReasoningEffort, RunKind, RunRef, RunState, SessionApi,
+    McpApprovalRef, McpConsentApi, McpConsentReceipt, McpConsentRequest, McpDecision, PlanMode,
+    PreviewCursor, PreviewPage, ReasoningEffort, RunKind, RunRef, RunState, SessionApi,
     SessionChange, SessionOptions, SessionSnapshot,
 };
 use serde::Serialize;
@@ -77,6 +78,8 @@ pub struct Launch {
     /// data is Covalent's data folder: each chat's folder is in `workspaces/`, and the
     /// pictures chats made before they had folders are in `images/`.
     pub data: PathBuf,
+    /// Named MCP endpoints selected for regular chat openings only.
+    pub mcp_servers: Vec<String>,
     /// images lets new chats create pictures, which needs the OpenAI key.
     pub images: bool,
 }
@@ -133,6 +136,7 @@ impl Launch {
             max_tool_calls: MAX_TOOL_CALLS,
             origin: Some("covalent".into()),
             host_tools: crate::tools::declarations(&crate::tools::models(), claude_code_configured),
+            mcp_servers: self.mcp_servers.clone(),
             ..SessionOptions::default()
         }
     }
@@ -153,6 +157,8 @@ pub enum Event {
     Title { chat_id: String, title: String },
     /// Archived removes a chat from every open sidebar.
     Archived { chat_id: String },
+    /// McpConsent is an invalidation hint; only the consent endpoint returns review details.
+    McpConsent { chat_id: String, pending: bool },
     /// CodingStatus tells clients to reload the sidebar's coding status snapshot.
     CodingStatus,
     /// Preview carries reply text the model wrote since the previous preview of that message.
@@ -267,10 +273,41 @@ impl From<rusqlite::Error> for Failure {
     }
 }
 
+fn mcp_consent_failure(error: ApiError) -> Failure {
+    match error.code {
+        "unavailable" | "permission_denied" => Failure::new(
+            409,
+            "conflict",
+            "This chat's MCP approval is no longer available",
+        ),
+        _ => error.into(),
+    }
+}
+
 #[derive(Hash, PartialEq, Eq)]
 enum SendKey {
     Chat(String),
     Request(String),
+}
+
+/// The guard belongs to the opening, not to a browser connection or a persisted chat.
+struct LiveChat {
+    mcp_consent: Option<McpConsentApi>,
+    api: SessionApi,
+}
+
+impl LiveChat {
+    fn new(api: SessionApi, mcp_enabled: bool) -> Result<Self, Failure> {
+        let mcp_consent = mcp_enabled
+            .then(|| api.register_mcp_consent())
+            .transpose()?;
+        Ok(Self { mcp_consent, api })
+    }
+
+    fn close(self) -> Result<(), ApiError> {
+        drop(self.mcp_consent);
+        self.api.close().map(drop)
+    }
 }
 
 /// Chats owns the store and one live Session handle per chat in use.
@@ -279,7 +316,7 @@ pub struct Chats {
     /// watching records the exact coding runs admitted by each chat. Lock before the store when
     /// both are needed, so a snapshot can't see a run disappear before its reply is recorded.
     watching: Mutex<HashMap<String, Vec<RunRef>>>,
-    live: Mutex<HashMap<String, SessionApi>>,
+    live: Mutex<HashMap<String, LiveChat>>,
     /// sends serializes admission per chat and protects the globally unique request IDs.
     sends: Mutex<HashMap<SendKey, Arc<Mutex<()>>>>,
     /// Foreground intent, including a failed admission, supersedes older questions.
@@ -342,6 +379,11 @@ impl Chats {
     /// List returns all chats, most recently active first.
     pub fn list(&self) -> Result<Vec<Chat>, Failure> {
         Ok(self.store.lock().unwrap().chats()?)
+    }
+
+    /// Operator-selected aliases for the chat bootstrap, never endpoints or credentials.
+    pub fn mcp_servers(&self) -> &[String] {
+        &self.launch.mcp_servers
     }
 
     /// Get returns a chat and its messages.
@@ -477,16 +519,19 @@ impl Chats {
         })?;
         let options = self.launch.chat_options(chosen, workspace.clone());
         let tool_schema = chat_tool_schema(&options.host_tools);
-        let api = match session_api::open_session(options) {
-            Ok(api) => api,
+        let opening = match session_api::open_session(options)
+            .map_err(Failure::from)
+            .and_then(|api| LiveChat::new(api, !self.mcp_servers().is_empty()))
+        {
+            Ok(opening) => opening,
             Err(error) => {
                 let _ = std::fs::remove_dir(&workspace);
-                return Err(error.into());
+                return Err(error);
             }
         };
-        let snapshot = api.get_snapshot()?;
+        let snapshot = opening.api.get_snapshot()?;
         let id = snapshot.session.session_id;
-        self.attach(&id, &api, tool_schema);
+        self.attach(&id, &opening.api, tool_schema);
         let chat = self.store.lock().unwrap().create_chat(
             &id,
             &snapshot.model,
@@ -494,7 +539,7 @@ impl Chats {
             Some(&folder),
             now_ms(),
         )?;
-        self.live.lock().unwrap().insert(id, api);
+        self.live.lock().unwrap().insert(id, opening);
         Ok(chat)
     }
 
@@ -799,6 +844,13 @@ impl Chats {
         let first = messages.is_empty();
         let mut api = self.session(chat_id)?;
         let snapshot = api.get_snapshot()?;
+        if spoken && snapshot.mcp_consent_pending {
+            return Err(Failure::new(
+                409,
+                "mcp_consent_pending",
+                "Review the external tool call in chat before using voice.",
+            ));
+        }
         if answering.is_some()
             && (!snapshot.live_runs.is_empty() || snapshot.active_control_request_id.is_some())
         {
@@ -937,6 +989,7 @@ impl Chats {
             sources: vec![],
             images: vec![],
             activity: vec![],
+            mcp_effect_unknown: false,
             attachments: attached.into_iter().map(|(a, _)| a).collect(),
             has_coding_reply: false,
             widget: None,
@@ -1100,7 +1153,13 @@ impl Chats {
 
     /// Cancel asks every unfinished conversation Run in a chat to stop.
     pub fn cancel(&self, chat_id: &str) -> Result<(), Failure> {
-        let Some(api) = self.live.lock().unwrap().get(chat_id).cloned() else {
+        let Some(api) = self
+            .live
+            .lock()
+            .unwrap()
+            .get(chat_id)
+            .map(|opening| opening.api.clone())
+        else {
             return Ok(());
         };
         for run in api.get_snapshot()?.live_runs {
@@ -1111,6 +1170,111 @@ impl Chats {
         Ok(())
     }
 
+    /// Status-only observation for voice clients. Polling does not open a Session or read
+    /// the consent payload.
+    pub fn mcp_review_pending(&self, chat_id: &str) -> bool {
+        self.live
+            .lock()
+            .unwrap()
+            .get(chat_id)
+            .filter(|opening| opening.mcp_consent.is_some())
+            .and_then(|opening| opening.api.get_snapshot().ok())
+            .is_some_and(|snapshot| snapshot.mcp_consent_pending)
+    }
+
+    /// Reads only from the current opening. An idle chat never starts a Session for a review.
+    pub fn pending_mcp_call(&self, chat_id: &str) -> Result<Option<McpConsentRequest>, Failure> {
+        Ok(self
+            .with_mcp_consent(chat_id, |guard| {
+                guard.get_pending_mcp_call().map_err(mcp_consent_failure)
+            })?
+            .flatten())
+    }
+
+    pub fn resolve_mcp_call(
+        &self,
+        chat_id: &str,
+        request_id: &str,
+        approval: &McpApprovalRef,
+        decision: McpDecision,
+    ) -> Result<McpConsentReceipt, Failure> {
+        self.with_mcp_consent(chat_id, |guard| {
+            if approval.run.session.session_id != chat_id {
+                return Err(Failure::new(
+                    409,
+                    "conflict",
+                    "MCP approval does not belong to this chat",
+                ));
+            }
+            let resolve = || {
+                guard
+                    .resolve_mcp_call(request_id, approval, decision)
+                    .map_err(mcp_consent_failure)
+            };
+            if decision != McpDecision::AllowOnce {
+                return resolve();
+            }
+            let exact_pending = guard
+                .get_pending_mcp_call()
+                .map_err(mcp_consent_failure)?
+                .is_some_and(|pending| pending.approval == *approval);
+            let store = self.store.lock().unwrap();
+            let Some((pending, was_unsettled)) = store.mcp_allow_state(&approval.run)? else {
+                return Err(Failure::new(
+                    409,
+                    "conflict",
+                    "MCP approval has no recorded reply",
+                ));
+            };
+            // A settled Run or an already armed Run may return an exact retry receipt. Do
+            // not arm an unrelated or stale reference, or allow a call without a durable row.
+            let armed = match (exact_pending, pending, was_unsettled) {
+                (true, true, false) => true,
+                (false, false, _) | (_, true, true) => false,
+                _ => {
+                    return Err(Failure::new(
+                        409,
+                        "conflict",
+                        "MCP approval no longer identifies an undecided live request",
+                    ));
+                }
+            };
+            if armed {
+                // Committed before the in-memory decision can be claimed. Never persist the
+                // review or restore the decision. On crash this bit is only evidence of risk.
+                store.set_mcp_allow_unsettled(&approval.run, true)?;
+            }
+            let result = resolve();
+            if armed && result.is_err() {
+                // The library did not accept this decision (e.g. cancellation or expiry
+                // won the race). Keep any prior marker for another call in this Run.
+                store.set_mcp_allow_unsettled(&approval.run, false)?;
+            }
+            result
+        })?
+        .ok_or_else(|| Failure::new(409, "conflict", "This chat has no live MCP approval"))
+    }
+
+    fn with_mcp_consent<T>(
+        &self,
+        chat_id: &str,
+        apply: impl FnOnce(&McpConsentApi) -> Result<T, Failure>,
+    ) -> Result<Option<T>, Failure> {
+        {
+            let live = self.live.lock().unwrap();
+            if let Some(opening) = live.get(chat_id) {
+                // Decisions must not outlive removal of their opening. This protects only
+                // the local observation, SQLite marker, and in-memory decision, never a wait
+                // for the human, a Run, or the network.
+                return opening.mcp_consent.as_ref().map(apply).transpose();
+            }
+        }
+        if self.store.lock().unwrap().chat(chat_id)?.is_none() {
+            return Err(Failure::new(404, "not_found", "no such chat"));
+        }
+        Ok(None)
+    }
+
     #[cfg(test)]
     pub(crate) fn test_session(&self, chat_id: &str) -> SessionApi {
         self.session(chat_id).unwrap()
@@ -1118,19 +1282,21 @@ impl Chats {
 
     fn session(&self, chat_id: &str) -> Result<SessionApi, Failure> {
         let mut live = self.live.lock().unwrap();
-        if let Some(api) = live.get(chat_id) {
-            return Ok(api.clone());
+        if let Some(opening) = live.get(chat_id) {
+            return Ok(opening.api.clone());
         }
         // Reuse the saved instructions and tool schema, including older session_start schemas.
         let saved = saved_host_tools(chat_id);
-        let api = session_api::resume_session(chat_id)?;
+        let api = session_api::resume_session_with_mcp(chat_id, self.mcp_servers())?;
         // Resume now holds the checkpoint lease. Recovery may rewrite the checkpoint but
         // preserves host_tools. Unreadable or changed declarations cannot authorize mutations.
         let tool_schema = saved
             .filter(|before| saved_host_tools(chat_id).as_ref() == Some(before))
             .map_or(ChatToolSchema::Unknown, |tools| chat_tool_schema(&tools));
         self.attach(chat_id, &api, tool_schema);
-        live.insert(chat_id.into(), api.clone());
+        let opening = LiveChat::new(api, !self.mcp_servers().is_empty())?;
+        let api = opening.api.clone();
+        live.insert(chat_id.into(), opening);
         Ok(api)
     }
 
@@ -1214,6 +1380,7 @@ impl Chats {
             sources: vec![],
             images: vec![],
             activity: vec![],
+            mcp_effect_unknown: false,
             attachments: vec![],
             has_coding_reply: false,
             widget: None,
@@ -1265,10 +1432,18 @@ impl Chats {
         let mut sources = Vec::new();
         let mut images = Vec::new();
         let mut refused = false;
+        let mut mcp_effect = None;
         let (text, status, reason) = match api.wait_run(run).map(|info| info.result) {
             Ok(Some(result)) => {
                 let text = String::from_utf8_lossy(&result.reply).into_owned();
                 sources = result.sources;
+                // Cancellation is a Run status, not evidence that a dispatched call had no effect.
+                mcp_effect = Some(
+                    result
+                        .effects
+                        .iter()
+                        .any(|e| e.tool == "mcp_call" && e.effect == "unknown"),
+                );
                 // An image that was saved is shown however the reply ended: it exists.
                 images = result
                     .effects
@@ -1284,7 +1459,9 @@ impl Chats {
                     }
                     "cancelled" => (text, "cancelled", None),
                     status => {
-                        let reason = if result.reason.is_empty() {
+                        let reason = if mcp_effect == Some(true) {
+                            "An MCP call ended without a confirmed result.".into()
+                        } else if result.reason.is_empty() {
                             status.to_owned()
                         } else {
                             result.reason
@@ -1339,6 +1516,20 @@ impl Chats {
         reply.sources = sources;
         reply.images = images;
         reply.activity = activity;
+        reply.mcp_effect_unknown = mcp_effect.unwrap_or_else(|| {
+            // An unavailable result cannot clear a possible claim. Do not interpret it as
+            // a denial, even if the opening has already gone away.
+            match store.mcp_allow_state(run) {
+                Ok(state) => state.is_some_and(|(_, unsettled)| unsettled),
+                Err(error) => {
+                    eprintln!(
+                        "covalent: retain uncertain MCP effect for {}: {error}",
+                        run.run_id
+                    );
+                    true
+                }
+            }
+        });
         if let Some(candidate) = candidate {
             reply.text = candidate.spec.as_ref().map_or_else(
                 || confirmation::fallback(&candidate.prompt),
@@ -1424,19 +1615,62 @@ impl Chats {
         mut events: EventCursor,
     ) -> Vec<Action> {
         let mut activity = Vec::new();
-        loop {
-            let Ok(page) = api.read_events(events.clone(), 100, 30_000, None) else {
-                // Events were missed or belong to an earlier opening; the Entries stay readable.
-                let _ = api.wait_run(run);
-                read_activity(api, run, &mut entries, &mut activity);
-                return activity;
-            };
-            events = page.next_cursor.clone();
-            let ended = page.end_of_opening || page.events.iter().any(|e| {
-                matches!(&e.change, EventKind::RunChanged { run: r, state: RunState::Terminal, .. }
-                        if r.run_id == run.run_id)
+        let mut pending = false;
+        let mcp_enabled = !self.mcp_servers().is_empty();
+        // Reconcile with the opening's current state, not a historic `pending: true` from
+        // an event page. A client always treats the hint as a signal to fetch a fresh review.
+        let set_pending = |last: &mut bool, snapshot: Option<&SessionSnapshot>, changed: bool| {
+            let current = snapshot.is_some_and(|s| {
+                s.mcp_consent_pending && s.active_conversation_run.as_ref() == Some(run)
             });
-            let added = page.events.iter().any(|e| e.entries_available.is_some());
+            // A decision and the next review can land on the same page. A new true
+            // hint is still needed even if an earlier review was also pending.
+            if *last != current || (changed && current) {
+                *last = current;
+                let _ = self.events.send(Event::McpConsent {
+                    chat_id: chat_id.into(),
+                    pending: current,
+                });
+            }
+        };
+        loop {
+            let wait = if mcp_enabled { 2_000 } else { 30_000 };
+            let (ended, added) = match api.read_events(events.clone(), 100, wait, None) {
+                Ok(page) => {
+                    events = page.next_cursor;
+                    let ended = page.end_of_opening || page.events.iter().any(|e| {
+                        matches!(&e.change, EventKind::RunChanged { run: r, state: RunState::Terminal, .. } if r == run)
+                    });
+                    if mcp_enabled && !ended {
+                        let changed = page
+                            .events
+                            .iter()
+                            .any(|e| matches!(&e.change, EventKind::McpConsentChanged { .. }));
+                        if changed || page.events.is_empty() {
+                            set_pending(&mut pending, api.get_snapshot().ok().as_ref(), changed);
+                        }
+                    }
+                    (
+                        ended,
+                        page.events.iter().any(|e| e.entries_available.is_some()),
+                    )
+                }
+                Err(error) if mcp_enabled && error.code == "cursor_expired" => {
+                    let Ok(snapshot) = api.get_snapshot() else {
+                        break;
+                    };
+                    set_pending(&mut pending, Some(&snapshot), true);
+                    if events == snapshot.event_cursor {
+                        break;
+                    }
+                    events = snapshot.event_cursor;
+                    (
+                        !snapshot.live_runs.iter().any(|info| &info.run == run),
+                        true,
+                    )
+                }
+                Err(_) => break,
+            };
             if (added || ended) && read_activity(api, run, &mut entries, &mut activity) {
                 let mut previews = self.previews.lock().unwrap();
                 if let Some((_, preview)) = previews.get_mut(&run.run_id) {
@@ -1449,9 +1683,15 @@ impl Chats {
                 }
             }
             if ended {
+                set_pending(&mut pending, None, false);
                 return activity;
             }
         }
+        // An unrecoverable event error leaves the Entries readable after the Run.
+        set_pending(&mut pending, None, false);
+        let _ = api.wait_run(run);
+        read_activity(api, run, &mut entries, &mut activity);
+        activity
     }
 
     /// Saved_image describes a generated file by the size in its PNG header.
@@ -1955,6 +2195,7 @@ mod tests {
                     scripted: None,
                     data: dir.path().to_owned(),
                     images: false,
+                    mcp_servers: Vec::new(),
                 },
             )
         };
@@ -2130,6 +2371,7 @@ mod tests {
             scripted: None,
             data: dir.clone(),
             images: false,
+            mcp_servers: Vec::new(),
         };
         let checkpoint = |id: &str| -> Value {
             let path = reagent::checkpoint::directory(id)
@@ -2333,6 +2575,7 @@ mod tests {
             scripted: None,
             data: fake.data.clone(),
             images: false,
+            mcp_servers: Vec::new(),
         };
         let legacy_workspace = root.join("ship-it");
         std::fs::create_dir(&legacy_workspace).unwrap();

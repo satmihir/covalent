@@ -9,6 +9,8 @@ import { ArrowUpIcon, CloseIcon, MicIcon, PaperclipIcon, StopIcon, VoiceIcon } f
 type Props = {
   value: string;
   running: boolean;
+  sendDisabled: boolean;
+  descriptionId?: string;
   focusKey: string;
   onChange: (value: string) => void;
   onSend: (text: string) => void;
@@ -58,6 +60,8 @@ function Chip({ file, onRemove }: { file: File; onRemove: () => void }) {
 export function Composer({
   value,
   running,
+  sendDisabled,
+  descriptionId,
   focusKey,
   onChange,
   onSend,
@@ -139,7 +143,7 @@ export function Composer({
   }, [focusKey]);
 
   const submit = () => {
-    if (!empty && !running) onSend(trimConversationText(value));
+    if (!empty && !running && !sendDisabled) onSend(trimConversationText(value));
   };
 
   return (
@@ -180,6 +184,7 @@ export function Composer({
         value={value}
         placeholder="Message Covalent"
         aria-label="Message"
+        aria-describedby={descriptionId}
         onChange={(e) => onChange(e.target.value)}
         onPaste={(e) => {
           // Pasted files attach; pasted text goes into the message as usual.
@@ -212,11 +217,11 @@ export function Composer({
           <StopIcon />
         </button>
       ) : voice && empty && dictation === "idle" ? (
-        <button type="button" className="send-button" onClick={onVoiceMode} aria-label="Start voice mode" title="Voice mode">
+        <button type="button" className="send-button" onClick={onVoiceMode} disabled={sendDisabled} aria-label="Start voice mode" title="Voice mode">
           <VoiceIcon />
         </button>
       ) : (
-        <button type="submit" className="send-button" disabled={empty} aria-label="Send message" title="Send">
+        <button type="submit" className="send-button" disabled={empty || sendDisabled} aria-label="Send message" title="Send">
           <ArrowUpIcon />
         </button>
       )}

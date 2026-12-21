@@ -33,6 +33,7 @@ mod confirmation_admission {
                 title_effort: None,
                 scripted: Some(script),
                 images: false,
+                mcp_servers: Vec::new(),
             },
         );
         let chat = chats.create(None, None).unwrap();

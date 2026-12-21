@@ -87,6 +87,11 @@ private struct WebPage: UIViewRepresentable {
 
     func updateUIView(_ view: WKWebView, context: Context) {}
 
+    static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
+        coordinator.closeVoice()
+        view.configuration.userContentController.removeScriptMessageHandler(forName: "covalent")
+    }
+
     @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
         private let server: Server
@@ -108,17 +113,17 @@ private struct WebPage: UIViewRepresentable {
             guard message.frameInfo.isMainFrame, let body = message.body as? [String: Any] else {
                 return
             }
-            guard let chatId = body["voice"] as? String else { return voice.stop() }
+            if body["voice"] is NSNull { return closeVoice() }
+            guard let chatId = body["voice"] as? String else { return }
             let cookies = message.webView?.configuration.websiteDataStore.httpCookieStore
-            Task {
-                // The app's own requests travel apart from the page's, so they are given the
-                // page's sign-in.
-                let host = server.base.host()?.lowercased()
-                for cookie in await cookies?.allCookies() ?? [] where cookie.domain == host {
-                    HTTPCookieStorage.shared.setCookie(cookie)
-                }
-                await voice.start(server: server, chatId: chatId)
-            }
+            // The app's own requests travel apart from the page's, so they are given the sign-in.
+            voice.start(server: server, chatId: chatId) { await cookies?.allCookies() ?? [] }
+        }
+
+        func closeVoice() { voice.close() }
+
+        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            closeVoice()
         }
 
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async
@@ -173,6 +178,7 @@ private struct WebPage: UIViewRepresentable {
 
         /// iOS may end the page's process while the app is behind another; the page comes back.
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            closeVoice()
             webView.reload()
         }
     }

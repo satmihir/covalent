@@ -33,8 +33,10 @@ public final class VoiceLoop {
         public var speak: @MainActor (Server.Reply, _ onAudio: @escaping @MainActor () -> Void) -> Speech
         /// pending reports whether a reply is still being written.
         public var pending: @MainActor (Server.Reply) async -> Bool
+        /// allowsVoice checks whether voice may send a message or cancel a Run.
+        public var allowsVoice: @MainActor () async -> Bool
         /// cancel stops the chat's reply that is still being written.
-        public var cancel: @MainActor (Server.Reply) -> Void
+        public var cancel: @MainActor (Server.Reply) async -> Void
         public var onStatus: @MainActor (VoiceStatus) -> Void
         public var onError: @MainActor (Error) -> Void
 
@@ -43,7 +45,8 @@ public final class VoiceLoop {
             send: @escaping @MainActor (String) async throws -> Server.Reply,
             speak: @escaping @MainActor (Server.Reply, _ onAudio: @escaping @MainActor () -> Void) -> Speech,
             pending: @escaping @MainActor (Server.Reply) async -> Bool,
-            cancel: @escaping @MainActor (Server.Reply) -> Void,
+            allowsVoice: @escaping @MainActor () async -> Bool = { true },
+            cancel: @escaping @MainActor (Server.Reply) async -> Void,
             onStatus: @escaping @MainActor (VoiceStatus) -> Void,
             onError: @escaping @MainActor (Error) -> Void
         ) {
@@ -51,6 +54,7 @@ public final class VoiceLoop {
             self.send = send
             self.speak = speak
             self.pending = pending
+            self.allowsVoice = allowsVoice
             self.cancel = cancel
             self.onStatus = onStatus
             self.onError = onError
@@ -62,8 +66,14 @@ public final class VoiceLoop {
     private static let retries = 5
 
     public private(set) var status = VoiceStatus.listening
-    /// turn changes whenever the user starts over, so late results of an older turn are ignored.
-    private var turn = 0
+    /// A superseded turn remembers if it was interrupted while its send was still in flight.
+    private final class Turn {
+        var interrupted = false
+    }
+    private var turn = Turn()
+    /// Closing or pausing detaches even superseded turns: none should cancel a reply afterward.
+    private var attachment = 0
+    private var closed = false
     private var speech: Speech?
     private var reply: Server.Reply?
     private let deps: Deps
@@ -74,17 +84,27 @@ public final class VoiceLoop {
 
     /// Heard takes one finished utterance; it starts a new turn, replacing any unfinished one.
     public func heard(_ audio: [Float]) async {
-        let turn = interrupt()
+        guard !closed else { return }
+        interrupt()
+        let turn = self.turn
+        let attachment = self.attachment
         set(.transcribing)
         do {
             let text = try await deps.transcribe(audio).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard turn == self.turn else { return }
+            guard turn === self.turn else { return }
             guard !text.isEmpty else { return set(.listening) }
+            let allowed = await deps.allowsVoice()
+            guard turn === self.turn else { return }
+            guard allowed else { return set(.listening) }
             set(.thinking)
             let reply = try await deps.send(text)
-            guard turn == self.turn else {
-                // The user spoke again while this message was on its way; its reply is not wanted.
-                return cancelIfPending(reply)
+            guard turn === self.turn else {
+                // Barge-in or a manual Stop may cancel an in-flight turn. Ending voice mode
+                // (including for MCP review) must instead leave the admitted Run alone.
+                if attachment == self.attachment, turn.interrupted {
+                    cancelIfPending(reply)
+                }
+                return
             }
             self.reply = reply
             try await play(turn, reply)
@@ -99,19 +119,29 @@ public final class VoiceLoop {
     }
 
     /// Interrupt stops the current turn's reply, cancelling it if still being written.
-    @discardableResult
-    public func interrupt() -> Int {
+    public func interrupt() {
+        guard !closed else { return }
         let reply = self.reply
-        close()
+        turn.interrupted = true
+        discardTurn()
         if let reply { cancelIfPending(reply) }
         set(.listening)
-        return turn
     }
 
     /// Close stops the speech and ignores this loop's late results, and lets a reply still being
     /// written finish as text.
     public func close() {
-        turn += 1
+        closed = true
+        detach()
+    }
+
+    private func detach() {
+        attachment += 1
+        discardTurn()
+    }
+
+    private func discardTurn() {
+        turn = Turn()
         speech?.stop()
         speech = nil
         reply = nil
@@ -120,21 +150,22 @@ public final class VoiceLoop {
     /// Pause stops the speech and ignores late results, as close does, but the loop stays open:
     /// the next utterance starts a turn as usual. A reply still being written finishes as text.
     public func pause() {
-        close()
+        guard !closed else { return }
+        detach()
         set(.listening)
     }
 
     /// Play reads a reply aloud, asking again while its stream ends with the reply unfinished.
-    private func play(_ turn: Int, _ reply: Server.Reply) async throws {
+    private func play(_ turn: Turn, _ reply: Server.Reply) async throws {
         for _ in 0...Self.retries {
             let speech = deps.speak(reply) { [weak self] in
-                if turn == self?.turn { self?.set(.speaking) }
+                if turn === self?.turn { self?.set(.speaking) }
             }
             self.speech = speech
             try await speech.done()
-            guard turn == self.turn else { return }
+            guard turn === self.turn else { return }
             let pending = await deps.pending(reply)
-            guard turn == self.turn else { return }
+            guard turn === self.turn else { return }
             if !pending { break }
         }
         speech = nil
@@ -143,17 +174,21 @@ public final class VoiceLoop {
     }
 
     private func cancelIfPending(_ reply: Server.Reply) {
+        let attachment = self.attachment
         Task {
-            if await deps.pending(reply) { deps.cancel(reply) }
+            guard attachment == self.attachment, await deps.pending(reply), attachment == self.attachment,
+                await deps.allowsVoice(), attachment == self.attachment
+            else { return }
+            await deps.cancel(reply)
         }
     }
 
-    private func fail(_ turn: Int, _ error: Error) {
-        guard turn == self.turn else { return }
-        deps.onError(error)
+    private func fail(_ turn: Turn, _ error: Error) {
+        guard turn === self.turn else { return }
         speech = nil
         reply = nil
         set(.listening)
+        deps.onError(error)
     }
 
     private func set(_ status: VoiceStatus) {

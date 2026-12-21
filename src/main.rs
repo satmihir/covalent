@@ -6,6 +6,8 @@ mod coding;
 mod confirmation;
 mod files;
 mod http;
+#[cfg(test)]
+mod mcp_chat_tests;
 mod native_cli;
 mod native_sessions;
 mod native_transcript;
@@ -68,7 +70,38 @@ fn data_dir() -> Result<PathBuf, String> {
     Ok(data)
 }
 
+/// Parses the operator's selection without reading credentials or connecting to MCP.
+fn mcp_servers(value: &str) -> Result<Vec<String>, &'static str> {
+    let mut servers = Vec::new();
+    if value.trim().is_empty() {
+        return Ok(servers);
+    }
+    for alias in value.split(',').map(str::trim) {
+        // Match re:agent's alias syntax before exposing names in the chat bootstrap.
+        let mut bytes = alias.bytes();
+        if alias.len() > 32
+            || !bytes.next().is_some_and(|b| b.is_ascii_lowercase())
+            || !bytes
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+        {
+            return Err("COVALENT_MCP_SERVERS must be a comma-separated list of server aliases (1–32 characters, starting with a lowercase ASCII letter, then lowercase letters, digits, '-' or '_')");
+        }
+        if servers.iter().any(|name| name == alias) {
+            return Err("COVALENT_MCP_SERVERS contains a duplicate server alias");
+        }
+        servers.push(alias.to_owned());
+    }
+    Ok(servers)
+}
+
 async fn serve() -> Result<(), String> {
+    let selection = match std::env::var("COVALENT_MCP_SERVERS") {
+        Ok(value) => mcp_servers(&value)?,
+        Err(std::env::VarError::NotPresent) => Vec::new(),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("COVALENT_MCP_SERVERS must be valid UTF-8".into());
+        }
+    };
     let data = data_dir()?;
     let token = access::Token::load(&data)?;
     let store =
@@ -81,6 +114,7 @@ async fn serve() -> Result<(), String> {
         title_effort: env("COVALENT_TITLE_EFFORT"),
         scripted: None,
         data: data.clone(),
+        mcp_servers: selection,
         // Images are made with the OpenAI key, as voice is; without it chats make none.
         images: env("OPENAI_API_KEY").is_some(),
     };
@@ -112,4 +146,33 @@ async fn serve() -> Result<(), String> {
     axum::serve(listener, app)
         .await
         .map_err(|e| format!("serve: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mcp_servers;
+
+    #[test]
+    fn mcp_selection_is_opt_in_and_accepts_only_unique_aliases() {
+        assert!(mcp_servers(" \t").unwrap().is_empty());
+        assert_eq!(
+            mcp_servers(" home, notes_2 , lan-3 ").unwrap(),
+            ["home", "notes_2", "lan-3"]
+        );
+        for invalid in [
+            "home,",
+            ",home",
+            "home,,notes",
+            "Home",
+            "0home",
+            "https://host/mcp",
+            "home, home",
+        ] {
+            let error = mcp_servers(invalid).unwrap_err();
+            assert!(error.starts_with("COVALENT_MCP_SERVERS"));
+            assert!(!error.contains(invalid), "{error}");
+        }
+        assert!(mcp_servers(&"a".repeat(32)).is_ok());
+        assert!(mcp_servers(&"a".repeat(33)).is_err());
+    }
 }
