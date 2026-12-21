@@ -25,3 +25,17 @@ The app has no screen-type selector or saved screen-type setting. Project names 
 Both sidebar suites run with and without a simulated `window.webkit.messageHandlers.covalent` bridge installed before application startup. This exercises the native-host code path at 769/1280/1440/1441/1920px and the mobile drawer, checking that it retains the same single web sidebar control rather than suppressing or duplicating it. The native host supplies voice controls, not a separate sidebar. The current Xcode target is iPhone-only and portrait-only in both Debug and Release (`ios/Covalent.xcodeproj/project.pbxproj`, `TARGETED_DEVICE_FAMILY = 1` and `UIInterfaceOrientationPortrait`), so its normal UI uses the phone drawer. Wide native-bridge cases simulate a larger embedded viewport; they are not evidence of observed iPad or landscape native support. **This is Chromium bridge simulation, not verification of the actual iOS app, WKWebView/WebKit rendering, or VoiceOver.** Those require a separate native-device/simulator accessibility pass; this Linux environment has no `xcodebuild`.
 
 Coverage checks accessible expanded/control semantics; click, Enter, and Space; retained focus and button identity; hidden sidebar accessibility and Tab behavior; the exact 260px main-column expansion; preserved draft/conversation; empty history; chat navigation, files, personalization, and New chat after reopening; selected-file/draft/conversation preservation across phone/persistent transitions (including the mobile files overlay); and mobile overlay/scrim/navigation behavior. Scrim dismissal returns focus to the menu; selecting a chat preserves the existing composer autofocus. Collapse persists across all persistent-layout widths, including the former 1440/1441 boundary. Crossing into the drawer resets persistent collapse, so returning starts expanded. The same focused button survives the transition; if a sidebar link is focused on entry to the drawer, it stays visible in the open drawer and keeps focus on return. Browser isolation resets the component-memory collapse preference between tests.
+
+
+## Native-host widget coverage
+
+`native-widget.spec.ts` runs alongside generic widgets in `widget-desktop-light` and `widget-phone-dark`. It installs the `covalent` bridge before startup and checks GET/SSE rendering, all field types, structured submission plus the next ordinary message, reconnect, voice-mode disabling/restoration, and unknown-version text fallback. The desktop project uses mouse clicks; the phone project uses touch. This closes the generic-widget native-bridge coverage gap without claiming an installed-app test. See [the phone investigation](../../../docs/phone-widget-investigation.md) for findings and device diagnostics.
+
+To opt into Linux WebKit phone coverage (including the generic-widget suite), install its browser and host dependencies, then run:
+
+```sh
+npx playwright install --with-deps webkit
+PLAYWRIGHT_WEBKIT=1 npm run test:browser -- --project=widget-webkit-phone
+```
+
+The WebKit project's launch options do not inherit `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`. It is optional so the default Chromium suite does not require a second engine. The investigation host downloaded WebKit but could not launch it because `libavif13` is missing; no WebKit success is claimed. Even a passing Linux WebKit run would not validate WKWebView integration, native cookies, locked-phone/background audio, or live mic/TTS. Use Xcode and an attached iPhone for those checks.

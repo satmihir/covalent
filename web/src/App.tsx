@@ -14,7 +14,7 @@ import {
 import { play, type Playback } from "./audio";
 import { CODING_READ_PREFIX, codingDots, codingReads, codingStatusRefresh } from "./codingStatus";
 import { Composer } from "./Composer";
-import { trimConversationText, boundAnswerValue, equalWidgetData, validAnswerValue, isConfirmationAnswer, messageConfirmation, pendingConfirmation, reconcile, upsert, type ConfirmationAttempt, type ConfirmationValue } from "./confirmation";
+import { trimConversationText, boundAnswerValue, shouldBindAnswer, equalWidgetData, validAnswerValue, isConfirmationAnswer, messageConfirmation, pendingConfirmation, reconcile, upsert, type ConfirmationAttempt, type ConfirmationValue } from "./confirmation";
 import type { Reply, VoiceContext } from "./voiceLoop";
 
 // Voice mode brings a speech detector and ONNX Runtime; they load when it is first opened.
@@ -479,16 +479,17 @@ export function App() {
     const target = binding ?? { chatId: current.current, id: null };
     const prior = typedAttempt.current;
     const replay = !files.length && !paths.length && !!prior && prior.chatId === current.current && prior.text === text && prior.spoken === spoken && prior.binding === target.id;
-    // A bound generic answer is classified against its captured spec, including during voice transcription.
-    const binary = replay || boundAnswerValue(messagesRef.current, target.id, text, files.length + paths.length) !== null ||
-      boundAnswerValue(messagesRef.current, pendingConfirmation(messagesRef.current), text, files.length + paths.length) !== null ||
+    // Route every spoken generic answer to its captured widget, including raw model-fallback speech.
+    // Looking at the latest question only detects a changed target; it must never rebind the utterance.
+    const binary = replay || shouldBindAnswer(messagesRef.current, target.id, text, files.length + paths.length, spoken) ||
+      shouldBindAnswer(messagesRef.current, pendingConfirmation(messagesRef.current), text, files.length + paths.length, spoken) ||
       // If a generic question vanished during an utterance, never silently send that utterance unbound.
       (!!target.id && !files.length && !paths.length && !messagesRef.current.some((m) => messageConfirmation(m)?.id === target.id));
     if (binary && !replay && (target.chatId !== current.current || target.id !== pendingConfirmation(messagesRef.current))) {
       setNotice({ text: "The question changed. Review it before sending this answer.", tone: "error" });
       return null;
     }
-    if (binary && current.current && readyChat !== current.current) {
+    if (binary && current.current && (readyChat !== current.current || !connected.current)) {
       setNotice({ text: "Reconnect and synchronize the conversation before sending this answer.", tone: "error" });
       return null;
     }
@@ -696,7 +697,7 @@ export function App() {
   const confirmationDisabled = archived ? "This chat is archived."
     : mcpView.blocked ? "Review the MCP tool call before answering."
     : voiceMode ? (messages.some((m) => messageConfirmation(m)?.type === "widget" && messageConfirmation(m)?.state === "pending")
-      ? "Speak your answer using the field IDs read aloud, or leave voice mode to use the form." : "Say Yes or No, or leave voice mode to tap.")
+      ? "Answer naturally, use an option's position, or answer fields in the order presented. Leave voice mode to use the form." : "Say Yes or No, or leave voice mode to tap.")
     : bootstrapping ? "Wait for chat settings to load."
     : dictating ? "Finish dictation to use these buttons."
     : readyChat !== chatId || !connected.current ? "Reconnect and synchronize the conversation to answer."

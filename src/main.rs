@@ -19,6 +19,7 @@ mod store;
 mod title;
 mod tools;
 mod widget;
+mod widget_voice;
 
 use std::path::PathBuf;
 

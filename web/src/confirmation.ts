@@ -84,6 +84,15 @@ export function boundAnswerValue(messages: Message[], id: string | null, text: s
   return widget?.type === "widget" ? normalizeWidget(widget.spec, text) : confirmationValue(text);
 }
 
+/** Natural spoken widget answers stay bound even when only the server can interpret them.
+ * This only classifies routing, never guesses a structured answer or checks freshness. */
+export function shouldBindAnswer(messages: Message[], id: string | null, text: string, attachments = 0, spoken = false): boolean {
+  if (attachments) return false;
+  const widget = messages.map(messageConfirmation).find((widget) => widget?.id === id);
+  return (spoken && widget?.type === "widget" && !!trimConversationText(text)) ||
+    boundAnswerValue(messages, id, text) !== null;
+}
+
 export function validAnswerValue(widget: ConversationWidget, value: unknown): value is ConfirmationValue {
   return widget.type === "widget" ? widgetValue(widget.spec, value) : value === "yes" || value === "no";
 }
@@ -128,6 +137,39 @@ export function reconcile(server: Message[], local: Message[], chatId: string): 
     if (message.chat_id === chatId && !optimistic.has(message.id)) next.push(message);
   }
   return next.sort((a, b) => a.created_at_ms - b.created_at_ms);
+}
+
+/** Hide presentation only when a stored, renderable widget already presents this answer.
+ * confirmation_response is the durable widget-answer marker, not a replacement for text.
+ * Older rows can use the widget's receipt link. Orphaned/conflicting/malformed data stays
+ * visible: a pending widget plus an invisible answer must never look unanswered. */
+export function widgetAnswerPresentation(messages: Message[]): (message: Message) => boolean {
+  // Decode each widget once per thread render, not once per user row in a long history.
+  const owners = new Map<string, { row: Message; widget: ConversationWidget }[]>();
+  const key = (chatId: string, id: string) => JSON.stringify([chatId, id]);
+  for (const row of messages) {
+    const widget = messageConfirmation(row);
+    const id = widget?.response?.user_message_id;
+    if (!widget || !id) continue;
+    const address = key(row.chat_id, id);
+    owners.set(address, [...(owners.get(address) ?? []), { row, widget }]);
+  }
+  return (message) => {
+    if (message.role !== "user" || message.status !== "complete" || message.attachments.length) return false;
+    const matches = owners.get(key(message.chat_id, message.id));
+    if (matches?.length !== 1 || matches[0].row.widgetConflict) return false;
+    const { widget } = matches[0];
+    const response = widget.response;
+    if (widget.state !== "resolved" || !response || response.request_id !== message.id) return false;
+    const marker: unknown = message.confirmation_response;
+    return marker === undefined || (object(marker) && keys(marker, ["widget_id", "value", "source"]) &&
+      marker.widget_id === widget.id && marker.source === response.source &&
+      validAnswerValue(widget, marker.value) && equalWidgetData(marker.value, response.value));
+  };
+}
+
+export function hideWidgetAnswer(message: Message, messages: Message[]): boolean {
+  return widgetAnswerPresentation(messages)(message);
 }
 
 /** Receipt links, not the failed continuation's status, decide whether an answer can be resent. */

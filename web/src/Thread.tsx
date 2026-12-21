@@ -20,7 +20,7 @@ import { liveSessions } from "./sessionView";
 import { ConfirmationPanel } from "./ConfirmationPanel";
 import { McpDecisionStatus, McpReviewCard } from "./McpReviewCard";
 import type { McpConsentView, McpDecision, McpReview } from "./mcpConsent";
-import { messageConfirmation, pendingConfirmation, isConfirmationAnswer, type ConfirmationAttempt, type ConfirmationValue } from "./confirmation";
+import { widgetAnswerPresentation, messageConfirmation, pendingConfirmation, isConfirmationAnswer, type ConfirmationAttempt, type ConfirmationValue } from "./confirmation";
 
 type Props = {
   chatId: string | null;
@@ -426,6 +426,7 @@ export function Thread({ chatId, messages, previews, fileUrl, onOpenFile, onRetr
   const runId = (review?.approval ?? attempt?.request.approval)?.run.run_id;
   const scroller = useRef<HTMLDivElement>(null);
   const stuck = useRef(true);
+  const hideAnswer = widgetAnswerPresentation(messages);
 
   useLayoutEffect(() => {
     stuck.current = true;
@@ -448,7 +449,7 @@ export function Thread({ chatId, messages, previews, fileUrl, onOpenFile, onRetr
     >
       <div className="thread-inner">
         {messages.map((m) =>
-          m.role === "notice" ? (
+          hideAnswer(m) ? null : m.role === "notice" ? (
             <SessionNotice key={m.id} message={m} onViewed={onCodingReplyViewed} />
           ) : m.role === "user" ? (
             <div key={m.id} className="row user">

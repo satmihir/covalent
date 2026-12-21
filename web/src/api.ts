@@ -94,6 +94,7 @@ export type Message = {
   attachments: Attachment[];
   /** Validated at the rendering boundary; future or malformed widgets stay text only. */
   widget?: unknown;
+  /** Durable widget-answer marker. Keep text/history intact; presentation uses the linked receipt. */
   confirmation_response?: { widget_id: string; value: ConfirmationValue; source: "button" | "text" | "voice" };
   /** Local-only protocol conflict: refresh, but never enable ambiguous controls. */
   widgetConflict?: boolean;
