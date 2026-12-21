@@ -1223,6 +1223,7 @@ pub(crate) mod tests {
             scripted: None,
             data: coding.data.clone(),
             images: false,
+            mcp_servers: Vec::new(),
         };
         let store = Store::open(&root.join("covalent.db")).unwrap();
         let chats = Chats::with_coding(store, launch, coding.clone());

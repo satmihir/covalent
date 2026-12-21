@@ -1026,6 +1026,7 @@ mod widget_voice {
                 has_coding_reply: false,
                 widget: None,
                 confirmation_response: None,
+                mcp_effect_unknown: false,
             })
             .unwrap();
         let (_, before) = call(&app, "GET", &format!("/api/chats/{id}"), Value::Null).await;

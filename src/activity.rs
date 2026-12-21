@@ -64,9 +64,30 @@ pub fn record(activity: &mut Vec<Action>, content: &EntryContent) -> bool {
             else {
                 return false;
             };
+            action.state = if outcome.ok { "done" } else { "failed" }.into();
+            if matches!(
+                action.tool.as_str(),
+                "mcp_list" | "mcp_describe" | "mcp_call"
+            ) {
+                // Never project remote result data, review fields, or free-form errors into
+                // the activity sent to browsers and stored in the message row.
+                if !outcome.ok {
+                    action.error = Some(if outcome.effect_unknown {
+                        "The server may have acted. Check it before trying again."
+                    } else {
+                        match outcome.code.bytes.as_slice() {
+                            b"mcp_tool_error" => "The server reported an error and may have changed remote state.",
+                            b"permission_denied" => "MCP access was not granted.",
+                            b"not_executed" | b"cancelled" => "The MCP tool did not run.",
+                            b"mcp_stale" => "The MCP tool description was out of date.",
+                            _ => "The MCP tool failed.",
+                        }
+                    }.into());
+                }
+                return true;
+            }
             // A file read's data holds the file and is cut short; only small results parse.
             let data: Value = serde_json::from_slice(&outcome.data.bytes).unwrap_or_default();
-            action.state = if outcome.ok { "done" } else { "failed" }.into();
             action.operation = data["operation"].as_str().map(str::to_owned);
             if action.target.is_none() {
                 action.target = data["path"].as_str().map(str::to_owned);
@@ -99,6 +120,7 @@ fn text(bytes: &ContentBytes) -> String {
 /// coding Session's name, or a file's path.
 fn target(tool: &str, arguments: &[u8]) -> Option<String> {
     let key = match tool {
+        "mcp_list" | "mcp_describe" | "mcp_call" => return None,
         "search_text" | "repo_find" => "query",
         "generate_image" => "output_path",
         "repo_clone" => "repo",
@@ -161,6 +183,12 @@ mod tests {
             outcome("session_send", true, json!({"name": "fix-it"})),
             None
         );
+    }
+
+    #[test]
+    fn mcp_review_arguments_do_not_enter_activity() {
+        let malformed = br#"{"server":"home","path":"private""#;
+        assert_eq!(target("mcp_call", malformed), None);
     }
 
     #[test]

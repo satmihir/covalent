@@ -25,6 +25,7 @@ import { nativeApp, VOICE_ENDED } from "./nativeApp";
 import { touched } from "./fileView";
 import { FolderIcon, Logo, MenuIcon, NewChatIcon, SidebarIcon } from "./icons";
 import { ModelPicker } from "./ModelPicker";
+import { emptyConsent, McpConsentState } from "./mcpConsent";
 import type { Choice } from "./modelGrid";
 import { pairedReply } from "./pairedReply";
 import { Personalization } from "./Personalization";
@@ -72,6 +73,10 @@ function bump(chats: Chat[], id: string): Chat[] {
 
 export function App() {
   const [chats, setChats] = useState<Chat[]>([]);
+  // null until the first successful chat bootstrap; older servers may omit the aliases.
+  const [mcpServers, setMcpServers] = useState<string[] | null>(null);
+  const bootstrapping = mcpServers === null;
+  const mcpConfigured = useRef(false);
   const [chatId, setChatId] = useState<string | null>(idFromPath);
   const [codingStatus, setCodingStatus] = useState<CodingStatus>({});
   const [refreshCodingStatus] = useState(() => codingStatusRefresh(api.codingStatus, setCodingStatus));
@@ -138,6 +143,7 @@ export function App() {
   const [defaultChoice, setDefaultChoice] = useState<Choice | null>(null);
   const [newChoice, setNewChoice] = useState<Choice | null>(remembered);
   const current = useRef(chatId);
+  const selection = useRef(0);
   // Previews change many times a second; the ref is applied at once and shown once per frame.
   const previewRef = useRef<Record<string, Preview>>({});
   const [previews, setPreviews] = useState<Record<string, Preview>>({});
@@ -148,6 +154,7 @@ export function App() {
   const playback = useRef<Playback | null>(null);
   // Voice mode replaces the composer; voiceReply is the reply it is waiting on or reading.
   const [voiceMode, setVoiceMode] = useState(false);
+  const voiceOpen = useRef(false);
   const [voiceReply, setVoiceReply] = useState<string | null>(null);
   // The files panel stays open from chat to chat; the file it shows belongs to one chat.
   const [filesOpen, setFilesOpen] = useState(false);
@@ -173,6 +180,30 @@ export function App() {
     setSpeaking(null);
   }, []);
 
+  const closeVoiceMode = useCallback(() => {
+    if (voiceOpen.current) {
+      voiceOpen.current = false;
+      nativeApp?.postMessage({ voice: null });
+    }
+    setVoiceMode(false);
+    setVoiceReply(null);
+  }, []);
+
+  const [mcpView, setMcpView] = useState(emptyConsent);
+  const [consent] = useState(() => new McpConsentState({
+    get: api.mcpConsent,
+    post: api.mcpDecide,
+    rejected: (error) => error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 408,
+    publish: (view) => {
+      if (view.blocked) {
+        closeVoiceMode();
+        stopSpeaking();
+      }
+      setMcpView(view);
+    },
+  }));
+  const voiceAllowed = () => voiceOpen.current && !consent.view.blocked;
+
   const showPreviews = useCallback((next: Record<string, Preview>) => {
     previewRef.current = next;
     setPreviews(next);
@@ -180,7 +211,9 @@ export function App() {
 
   const select = useCallback(
     (id: string | null) => {
+      selection.current++;
       current.current = id;
+      consent.select(id);
       setChatId(id);
       setMessages([]);
       setReadyChat(null);
@@ -189,30 +222,40 @@ export function App() {
       setNotice(null);
       closeSidebar();
       stopSpeaking();
-      setVoiceMode(false);
+      closeVoiceMode();
       setFile(null);
       setAttached([]);
     },
-    [showPreviews, stopSpeaking, closeSidebar],
+    [showPreviews, stopSpeaking, closeSidebar, closeVoiceMode, consent],
   );
 
   const load = useCallback(
     async (id: string) => {
       const epoch = connectionEpoch.current;
+      const target = selection.current;
       try {
         const snapshot = await api.chat(id);
-        if (current.current !== id) return snapshot;
+        if (current.current !== id || selection.current !== target) return null;
+        if (snapshot.chat.archived_at_ms != null) {
+          consent.select(null);
+          closeVoiceMode();
+        } else {
+          for (const message of snapshot.messages) {
+            if (message.role === "assistant" && (message.status !== "pending" || message.mcp_effect_unknown)) consent.end(message.id);
+          }
+          if (mcpConfigured.current) void consent.refresh();
+        }
         setOpenChat(snapshot.chat);
         setMessages((list) => reconcile(snapshot.messages, list, id));
         showPreviews(snapshot.previews);
         if (connected.current && epoch === connectionEpoch.current) setReadyChat(id);
         return snapshot;
       } catch (error) {
-        if (current.current === id) setNotice({ text: describe(error), tone: "error" });
+        if (current.current === id && selection.current === target) setNotice({ text: describe(error), tone: "error" });
         return null;
       }
     },
-    [showPreviews],
+    [closeVoiceMode, consent, showPreviews],
   );
 
   const refreshedConflicts = useRef(new Set<string>());
@@ -250,29 +293,48 @@ export function App() {
     if (gap && current.current) {
       connectionEpoch.current++;
       setReadyChat(null);
+      if (mcpConfigured.current) void consent.refresh(true);
       void load(current.current);
     }
-  }, [load, showPreviews]);
+  }, [consent, load, showPreviews]);
 
   const open = useCallback(
     (id: string | null, push = true) => {
       if (push) history.pushState(null, "", id ? `/c/${id}` : "/");
       select(id);
-      if (id) void load(id);
+      if (id) {
+        if (mcpConfigured.current) void consent.refresh(true, true);
+        void load(id);
+      }
     },
-    [select, load],
+    [consent, select, load],
   );
+
+  const refreshChats = useCallback(async () => {
+    const { chats, mcp_servers } = await api.chats();
+    if (!Array.isArray(chats) || (mcp_servers !== undefined && (!Array.isArray(mcp_servers) || mcp_servers.some((alias) => typeof alias !== "string")))) {
+      throw new Error("Could not load chat settings.");
+    }
+    const enabled = !!mcp_servers?.length;
+    const newlyEnabled = enabled && !mcpConfigured.current;
+    mcpConfigured.current = enabled;
+    setChats(chats);
+    setMcpServers(mcp_servers ?? []);
+    // An existing chat may already be waiting for approval when this page opens.
+    if (newlyEnabled) void consent.refresh(true, true);
+  }, [consent]);
 
   const resync = useCallback(() => {
     connectionEpoch.current++;
     setReadyChat(null);
-    api.chats().then(setChats, () => {});
+    refreshChats().catch(() => {});
     void refreshCodingStatus();
+    if (mcpConfigured.current || consent.view.blocked) void consent.refresh(true);
     if (current.current) void load(current.current);
-  }, [load, refreshCodingStatus]);
+  }, [consent, load, refreshChats, refreshCodingStatus]);
 
   useEffect(() => {
-    api.chats().then(setChats, (error) => setNotice({ text: describe(error), tone: "error" }));
+    refreshChats().catch((error) => setNotice({ text: describe(error), tone: "error" }));
     void refreshCodingStatus();
     const onStorage = (event: StorageEvent) => {
       if (event.key === null || event.key.startsWith(CODING_READ_PREFIX)) updateReads();
@@ -297,21 +359,32 @@ export function App() {
     return () => {
       removeEventListener("popstate", onPop);
       removeEventListener("storage", onStorage);
+      consent.select(null);
+      closeVoiceMode();
     };
-  }, [open, refreshCodingStatus]);
+  }, [closeVoiceMode, consent, open, refreshChats, refreshCodingStatus]);
 
   useEffect(() => {
     const source = new EventSource("/api/events");
     // Events are not replayed. Take a snapshot after subscribing, including on first open,
     // so a completion between the initial load and the subscription isn't missed.
     source.onopen = () => { connected.current = true; connectionEpoch.current++; resync(); };
-    source.onerror = () => { connected.current = false; connectionEpoch.current++; setReadyChat(null); };
+    source.onerror = () => {
+      connected.current = false;
+      connectionEpoch.current++;
+      setReadyChat(null);
+      if (consent.view.blocked || consent.view.attempt) void consent.refresh(true);
+    };
     const foreground = () => { if (document.visibilityState === "visible") resync(); };
     document.addEventListener("visibilitychange", foreground);
     source.onmessage = (e) => {
       const event = JSON.parse(e.data) as ServerEvent;
       if (event.type === "message") {
         if (event.message.chat_id === current.current) {
+          if (event.message.role === "assistant" && (event.message.status !== "pending" || event.message.mcp_effect_unknown)) {
+            consent.end(event.message.id);
+            if (mcpConfigured.current) void consent.refresh();
+          }
           setMessages((list) => upsert(list, event.message));
           // The final reply replaces its preview, including a stopped reply's partial text.
           const { [event.message.id]: _done, ...rest } = previewRef.current;
@@ -322,6 +395,7 @@ export function App() {
         const [user] = event.messages;
         if (event.chat_id === current.current) {
           setMessages((list) => (list.some((m) => m.id === `local:${user.id}`) ? list : event.messages.reduce(upsert, list)));
+          if (mcpConfigured.current) void consent.refresh();
         }
         setChats((list) => bump(list, event.chat_id));
       } else if (event.type === "preview") {
@@ -338,9 +412,15 @@ export function App() {
         setChats((list) => list.map((c) => (c.id === event.chat_id ? { ...c, title: event.title } : c)));
       } else if (event.type === "archived") {
         setChats((list) => list.filter((c) => c.id !== event.chat_id));
-        if (event.chat_id === current.current) void load(event.chat_id);
+        if (event.chat_id === current.current) {
+          consent.select(null);
+          closeVoiceMode();
+          void load(event.chat_id);
+        }
       } else if (event.type === "coding_status") {
         void refreshCodingStatus();
+      } else if (event.type === "mcp_consent") {
+        if (event.chat_id === current.current && typeof event.pending === "boolean") void consent.refresh(true, event.pending);
       } else {
         resync();
       }
@@ -352,35 +432,34 @@ export function App() {
       cancelAnimationFrame(frame.current);
       frame.current = 0;
     };
-  }, [resync, flushPreviews, showPreviews, refreshCodingStatus]);
+  }, [closeVoiceMode, consent, resync, flushPreviews, showPreviews, refreshCodingStatus]);
 
   // In the iPhone app, voice mode is the app's: it says when it has ended, and is told when
   // this page ends it, by switching chats for one.
   useEffect(() => {
     const ended = (event: Event) => {
-      setVoiceMode(false);
+      voiceOpen.current = false;
+      closeVoiceMode();
       const reason = (event as CustomEvent<string | null>).detail;
       if (reason) setNotice({ text: reason, tone: "error" });
     };
     addEventListener(VOICE_ENDED, ended);
     return () => removeEventListener(VOICE_ENDED, ended);
-  }, []);
-  useEffect(() => {
-    const app = nativeApp;
-    if (!voiceMode || !app) return;
-    return () => app.postMessage({ voice: null });
-  }, [voiceMode]);
+  }, [closeVoiceMode]);
 
   /** OpenedChat returns the open chat's ID, creating the chat when a new one is showing. */
   const openedChat = async (): Promise<string> => {
     if (current.current) return current.current;
     const epoch = connectionEpoch.current;
+    const target = selection.current;
     const chat = await api.create(newChoice?.model ?? null, newChoice?.effort ?? null);
+    setChats((list) => [chat, ...list]);
+    if (selection.current !== target || current.current) throw new Error("The active chat changed.");
     // A chat made while events are arriving starts empty and in step: there is no snapshot to wait for.
     if (connected.current && epoch === connectionEpoch.current) setReadyChat(chat.id);
     setOpenChat(chat);
-    setChats((list) => [chat, ...list]);
     current.current = chat.id;
+    consent.select(chat.id);
     setChatId(chat.id);
     history.pushState(null, "", `/c/${chat.id}`);
     return chat.id;
@@ -393,6 +472,8 @@ export function App() {
     spoken = false,
     { files = [], paths = [], binding = draftBinding.current }: { files?: File[]; paths?: string[]; binding?: { chatId: string | null; id: string | null } | null } = {},
   ): Promise<Reply | null> => {
+    if (bootstrapping || consent.view.blocked || (spoken && !voiceAllowed())) return null;
+    const selected = selection.current;
     // VoiceLoop owns concurrent utterances and barge-in; do not serialize its sends.
     if (!spoken && sendLock.current) return null;
     const target = binding ?? { chatId: current.current, id: null };
@@ -442,6 +523,9 @@ export function App() {
       if (binary && typedAttempt.current) typedAttempt.current.chatId = sentTo;
       // Uncertainty is checked before an identical explicit replay, never rebound to a new question.
       if (replay && !(await load(sentTo))) throw new Error("Could not check the previous answer. Try checking again when connected.");
+      if (selection.current !== selected || current.current !== sentTo || consent.view.blocked || (spoken && !voiceAllowed())) {
+        throw new Error("The active reply changed before the message was sent.");
+      }
       const server = await api.send(sentTo, requestId, text, spoken, uploaded, binary ? target.id : undefined);
       if (binary) {
         typedAttempt.current = null;
@@ -450,13 +534,14 @@ export function App() {
           draftBinding.current = null;
         }
       }
-      if (current.current === sentTo) setMessages((list) => reconcile(server, list, sentTo));
+      if (current.current === sentTo && selection.current === selected) setMessages((list) => reconcile(server, list, sentTo));
       setChats((list) => bump(list, sentTo));
       const reply = pairedReply(server, id, requestId);
       return reply ? { chatId: id, replyId: reply.id } : null;
     } catch (error) {
-      if (current.current !== id) return null;
+      if (current.current !== id || selection.current !== selected) return null;
       setMessages((list) => list.filter((m) => !isOptimistic(m)));
+      if (spoken && !voiceAllowed()) return null;
       if (!spoken && (!binary || trimConversationText(draftRef.current) === text)) {
         setDraft(text);
         draftBinding.current = target;
@@ -475,6 +560,7 @@ export function App() {
 
   const sendSpoken = async (text: string, binding: VoiceContext | null = null) => {
     const reply = await send(text, true, { binding });
+    if (!voiceAllowed() || (reply && current.current !== reply.chatId)) return null;
     if (reply) setVoiceReply(reply.replyId);
     return reply;
   };
@@ -486,17 +572,23 @@ export function App() {
   };
 
   const startVoiceMode = async () => {
+    if (bootstrapping || consent.view.blocked || voiceOpen.current) return;
+    const selected = selection.current;
     stopSpeaking();
     setNotice(null);
     setVoiceReply(null);
     if (nativeApp) {
       // The app talks in a chat that exists, so a new one is created before it starts.
       try {
-        nativeApp.postMessage({ voice: await openedChat() });
+        const id = await openedChat();
+        if (selection.current !== selected || consent.view.blocked || voiceOpen.current) return;
+        nativeApp.postMessage({ voice: id });
       } catch (error) {
-        return setNotice({ text: describe(error), tone: "error" });
+        if (selection.current === selected) setNotice({ text: describe(error), tone: "error" });
+        return;
       }
     }
+    voiceOpen.current = true;
     setVoiceMode(true);
   };
 
@@ -507,10 +599,16 @@ export function App() {
       remember(choice);
       return;
     }
+    if (consent.view.blocked) return;
+    const selected = selection.current;
     try {
       const chat = await api.switchModel(chatId, model, effort);
       remember(choice);
-      if (current.current === chatId) setOpenChat(chat);
+      if (current.current === chatId && selection.current === selected) {
+        consent.select(chatId);
+        if (mcpConfigured.current) void consent.refresh(true, true);
+        setOpenChat(chat);
+      }
       setChats((list) => list.map((c) => (c.id === chat.id ? chat : c)));
     } catch (error) {
       setNotice({ text: describe(error), tone: "error" });
@@ -529,7 +627,10 @@ export function App() {
   };
 
   const retry = (reply: Message) => {
+    if (reply.mcp_effect_unknown || current.current !== reply.chat_id || consent.view.blocked ||
+        messagesRef.current.find((m) => m.id === reply.id)?.mcp_effect_unknown) return;
     const i = messages.indexOf(reply);
+    if (i < 0) return;
     const prompt = messages
       .slice(0, i)
       .reverse()
@@ -549,7 +650,7 @@ export function App() {
   const speak = (reply: Message) => {
     const again = playback.current !== null && speaking === reply.id;
     stopSpeaking();
-    if (again || !chatId) return;
+    if (again || !chatId || consent.view.blocked) return;
     const current = play(api.speechUrl(chatId, reply.id));
     playback.current = current;
     setSpeaking(reply.id);
@@ -562,8 +663,21 @@ export function App() {
       });
   };
 
-  const stop = () => {
-    if (chatId) api.cancel(chatId).catch((error) => setNotice({ text: describe(error), tone: "error" }));
+  const stop = async () => {
+    if (!chatId) return;
+    const selected = selection.current;
+    const runId = (consent.view.review?.approval ?? consent.view.attempt?.request.approval)?.run.run_id ??
+      [...messagesRef.current].reverse().find((m) => m.role === "assistant" && m.status === "pending")?.id;
+    if (runId) consent.beginCancel(runId);
+    try {
+      await api.cancel(chatId);
+      if (runId && selection.current === selected) consent.end(runId);
+    } catch (error) {
+      if (selection.current !== selected) return;
+      if (runId) consent.resume(runId);
+      if (mcpConfigured.current) void consent.refresh(true);
+      setNotice({ text: describe(error), tone: "error" });
+    }
   };
 
   // A notice about a re:agent session can arrive while a reply is still being written.
@@ -572,9 +686,19 @@ export function App() {
   const title = chats.find((c) => c.id === chatId)?.title ?? openChat?.title;
   const empty = !chatId && messages.length === 0;
   const archived = openChat?.archived_at_ms != null;
+  const showMcpDisclosure = !archived && !!mcpServers?.length;
+  const checkMcp = !!chatId && !archived && ((!!mcpServers?.length && running) || mcpView.blocked || !!mcpView.attempt);
+  useEffect(() => {
+    if (!checkMcp) return;
+    void consent.refresh();
+    const poll = window.setInterval(() => void consent.refresh(), 2500);
+    return () => clearInterval(poll);
+  }, [chatId, checkMcp, consent]);
   const confirmationDisabled = archived ? "This chat is archived."
+    : mcpView.blocked ? "Review the MCP tool call before answering."
     : voiceMode ? (messages.some((m) => messageConfirmation(m)?.type === "widget" && messageConfirmation(m)?.state === "pending")
       ? "Answer naturally, use an option's position, or answer fields in the order presented. Leave voice mode to use the form." : "Say Yes or No, or leave voice mode to tap.")
+    : bootstrapping ? "Wait for chat settings to load."
     : dictating ? "Finish dictation to use these buttons."
     : readyChat !== chatId || !connected.current ? "Reconnect and synchronize the conversation to answer."
     : messages.some((m) => m.role === "assistant" && m.status === "pending") || sending ? "Wait for the current reply before answering." : undefined;
@@ -600,7 +724,7 @@ export function App() {
   };
   const answerConfirmation = async (message: Message, value: ConfirmationValue) => {
     const widget = messageConfirmation(message);
-    if (!widget || !validAnswerValue(widget, value) || widget.state !== "pending" || message.widgetConflict || confirmationDisabled || sendLock.current ||
+    if (!widget || !validAnswerValue(widget, value) || widget.state !== "pending" || message.widgetConflict || confirmationDisabled || consent.view.blocked || sendLock.current ||
         pendingConfirmation(messagesRef.current) !== widget.id || current.current !== message.chat_id) return;
     const key = `${message.chat_id}:${widget.id}`;
     const previous = attempts.current[key];
@@ -700,7 +824,7 @@ export function App() {
           <ModelPicker
             models={models}
             value={choice}
-            disabled={running || archived || (chatId !== null && !openChat)}
+            disabled={running || archived || mcpView.blocked || (chatId !== null && !openChat)}
             onChange={(model, effort) => void chooseModel(model, effort)}
           />
           <span className="topbar-title">{chatId ? (title ?? "New chat") : ""}</span>
@@ -731,14 +855,17 @@ export function App() {
             previews={previews}
             fileUrl={(path) => (openChat?.workspace && chatId ? api.fileUrl(chatId, path) : api.imageUrl(path))}
             onOpenFile={folder ? openFile : undefined}
-            onRetry={archived ? undefined : retry}
-            onSpeak={voice && !voiceMode ? speak : undefined}
+            onRetry={archived || bootstrapping || mcpView.blocked ? undefined : retry}
+            onSpeak={voice && !voiceMode && !mcpView.blocked ? speak : undefined}
             speaking={speaking}
             onCodingReplyViewed={viewCodingReply}
             confirmationDisabled={confirmationDisabled}
             confirmationAttempts={confirmationAttempts}
             onConfirmation={(message, value) => void answerConfirmation(message, value)}
             onCheckConfirmation={(message) => void checkConfirmation(message)}
+            mcpConsent={archived ? emptyConsent : mcpView}
+            onMcpDecision={(review, decision) => void consent.decide(review, decision)}
+            onMcpRetry={(attempt) => void consent.retry(attempt)}
           />
         )}
         <div className="composer-dock">
@@ -761,6 +888,12 @@ export function App() {
               </button>
             </div>
           )}
+          {showMcpDisclosure && (
+            <p className="mcp-disclosure" id="mcp-disclosure" role="note">
+              <strong>MCP servers:</strong> {mcpServers.join(", ")}. Discovery shares untrusted tool metadata with the model provider.
+              Tool calls require approval.
+            </p>
+          )}
           {archived ? (
             <p className="archived-note">
               This chat is archived. Continue it in a terminal with <code>reagent --resume {chatId}</code>
@@ -773,16 +906,19 @@ export function App() {
               send={sendSpoken}
               onUtteranceStart={captureBinding}
               pending={pending}
-              cancel={(id) => void api.cancel(id).catch(() => {})}
+              allowed={voiceAllowed}
+              cancel={(id) => { if (current.current === id && voiceAllowed()) void api.cancel(id).catch(() => {}); }}
               searching={voiceReply !== null && previews[voiceReply]?.searching === true}
               onError={(text) => setNotice({ text, tone: "error" })}
-              onClose={() => setVoiceMode(false)}
+              onClose={closeVoiceMode}
               />
             </Suspense>
           ) : (
             <Composer
               value={draft}
               running={running || sending}
+              sendDisabled={bootstrapping || mcpView.blocked}
+              descriptionId={showMcpDisclosure ? "mcp-disclosure" : undefined}
               focusKey={chatId ?? "new"}
               onChange={changeDraft}
               onDictationStart={beginDictation}
@@ -791,7 +927,7 @@ export function App() {
               files={takesFiles ? attached : null}
               onAttach={attach}
               onRemove={(file) => setAttached((list) => list.filter((f) => f !== file))}
-              onStop={stop}
+              onStop={() => void stop()}
               voice={voice}
               onVoiceMode={() => void startVoiceMode()}
               onError={(text) => setNotice({ text, tone: "error" })}

@@ -1,4 +1,5 @@
 import type { ConfirmationValue } from "./confirmation";
+import type { McpDecisionRequest } from "./mcpConsent";
 
 export type Chat = {
   id: string;
@@ -80,6 +81,8 @@ export type Message = {
   text: string;
   status: MessageStatus;
   reason: string | null;
+  /** A dispatched MCP call may have changed external state; do not replay the prompt. */
+  mcp_effect_unknown?: boolean;
   created_at_ms: number;
   /** sources lists the pages a reply cites from web search. */
   sources: Source[];
@@ -125,6 +128,7 @@ export type ServerEvent =
   | { type: "activity"; chat_id: string; message_id: string; activity: Action[] }
   | { type: "archived"; chat_id: string }
   | { type: "coding_status" }
+  | { type: "mcp_consent"; chat_id: string; pending: boolean }
   | { type: "lagged" };
 
 /** SessionRow is one line of a coding Session's transcript: the user's words, the agent's,
@@ -196,8 +200,9 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function request<T>(method: string, path: string, body?: unknown, options?: Pick<RequestInit, "cache" | "signal">): Promise<T> {
   const response = await fetch(path, {
+    ...options,
     method,
     headers: body === undefined ? undefined : { "content-type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -212,9 +217,13 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 }
 
 export const api = {
-  chats: () => request<{ chats: Chat[] }>("GET", "/api/chats").then((d) => d.chats),
+  chats: () => request<{ chats: Chat[]; mcp_servers?: string[] }>("GET", "/api/chats"),
   chat: (id: string) =>
     request<{ chat: Chat; messages: Message[]; previews: Record<string, Preview> }>("GET", `/api/chats/${id}`),
+  mcpConsent: (id: string, signal: AbortSignal) =>
+    request<unknown>("GET", `/api/chats/${encodeURIComponent(id)}/mcp-consent`, undefined, { signal, cache: "no-store" }),
+  mcpDecide: (id: string, decision: McpDecisionRequest, signal: AbortSignal) =>
+    request<unknown>("POST", `/api/chats/${encodeURIComponent(id)}/mcp-consent`, decision, { signal, cache: "no-store" }),
   codingStatus: () => request<{ chats: CodingStatus }>("GET", "/api/coding-status").then((d) => d.chats),
   codingReply: (chatId: string, noticeId: string) =>
     request<{ text: string }>("GET", `/api/chats/${chatId}/coding-replies/${noticeId}`).then((d) => d.text),

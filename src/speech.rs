@@ -415,7 +415,13 @@ pub async fn read_aloud(
     let mut cutter = Cutter::default();
     loop {
         let (chats_, chat, message) = (chats.clone(), chat_id.clone(), message_id.clone());
-        let read = tokio::task::spawn_blocking(move || chats_.reply(&chat, &message)).await;
+        let read = tokio::task::spawn_blocking(move || {
+            if chats_.mcp_review_pending(&chat) {
+                return Ok(Reply::Ended);
+            }
+            chats_.reply(&chat, &message)
+        })
+        .await;
         let (text, done) = match read {
             Ok(Ok(Reply::Pending(text))) => (text, false),
             Ok(Ok(Reply::Complete(text))) => (text, true),
@@ -439,7 +445,7 @@ pub async fn read_aloud(
         }
         let changed = tokio::select! {
             _ = out.closed() => false,
-            changed = changed(&mut events, &message_id) => changed,
+            changed = changed(&mut events, &chat_id, &message_id) => changed,
         };
         if !changed {
             break;
@@ -448,12 +454,13 @@ pub async fn read_aloud(
     reader.close().await;
 }
 
-/// Changed waits for news of one message; after missed events it assumes there was some.
-async fn changed(events: &mut broadcast::Receiver<Event>, id: &str) -> bool {
+/// Changed waits for news of one message or its chat's review status.
+async fn changed(events: &mut broadcast::Receiver<Event>, chat: &str, id: &str) -> bool {
     loop {
         match events.recv().await {
             Ok(Event::Preview { message_id, .. }) if message_id == id => return true,
             Ok(Event::Message { message }) if message.id == id => return true,
+            Ok(Event::McpConsent { chat_id, .. }) if chat_id == chat => return true,
             Ok(_) => {}
             Err(broadcast::error::RecvError::Lagged(_)) => return true,
             Err(broadcast::error::RecvError::Closed) => return false,
@@ -492,7 +499,27 @@ fn rejected() -> Failure {
 
 #[cfg(test)]
 mod tests {
-    use super::upsampled;
+    use super::{changed, upsampled, Event};
+
+    #[tokio::test]
+    async fn speech_wakes_for_the_current_chats_mcp_review() {
+        let (event, mut reader) = tokio::sync::broadcast::channel(4);
+        event
+            .send(Event::McpConsent {
+                chat_id: "other".into(),
+                pending: true,
+            })
+            .unwrap();
+        event
+            .send(Event::McpConsent {
+                chat_id: "current".into(),
+                pending: true,
+            })
+            .unwrap();
+        drop(event);
+        assert!(changed(&mut reader, "current", "reply").await);
+        assert!(!changed(&mut reader, "current", "reply").await);
+    }
 
     #[test]
     fn upsampling_draws_straight_lines_between_samples() {

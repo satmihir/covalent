@@ -1,4 +1,5 @@
 @testable import CovalentVoice
+import Foundation
 import Testing
 
 @Test(arguments: [
@@ -33,4 +34,44 @@ func aSpokenSendFindsItsOwnReplyEvenWithLaterMessages() throws {
     #expect(throws: Server.Failure.self) {
         try Server.pairedReply(["messages": replay], chatId: "b", requestId: "request")
     }
+}
+
+@Test
+func mcpConsentStatusIsRequestedWithoutCache() throws {
+    let server = try #require(Server(address: "https://mac.tail1234.ts.net"))
+    let request = server.mcpConsentRequest(chatId: "chat")
+    #expect(request.url?.path == "/api/chats/chat/mcp-consent/status")
+    #expect(request.httpMethod == "GET")
+    #expect(request.cachePolicy == .reloadIgnoringLocalCacheData)
+    #expect(request.value(forHTTPHeaderField: "Cache-Control") == "no-cache, no-store")
+}
+
+@Test(arguments: [(false, false), (true, false), (true, true)])
+func mcpConsentStatusDecodesOnlyTheTwoFlags(enabled: Bool, pending: Bool) throws {
+    let data = Data("{\"enabled\":\(enabled),\"pending\":\(pending)}".utf8)
+    let status = try Server.decodeMCPConsentStatus(data, response: consentResponse(200, "application/json"))
+    #expect(status?.enabled == enabled)
+    #expect(status?.pending == pending)
+}
+
+@Test
+func olderServerFallbackIsDistinctFromMissingChatAndMalformedStatus() throws {
+    let html = Data("<title>Covalent</title><div id=\"root\"></div>".utf8)
+    #expect(try Server.decodeMCPConsentStatus(html, response: consentResponse(200, "text/html")) == nil)
+    #expect(try Server.decodeMCPConsentStatus(Data(), response: consentResponse(404, "text/plain")) == nil)
+    #expect(throws: Server.Failure.self) {
+        try Server.decodeMCPConsentStatus(Data("{\"error\":\"not_found\"}".utf8), response: consentResponse(404, "application/json"))
+    }
+    #expect(throws: Server.Failure.self) {
+        try Server.decodeMCPConsentStatus(Data("{\"enabled\":true}".utf8), response: consentResponse(200, "application/json"))
+    }
+    #expect(throws: Server.Failure.self) {
+        try Server.decodeMCPConsentStatus(html, response: consentResponse(401, "text/html"))
+    }
+}
+
+private func consentResponse(_ statusCode: Int, _ type: String) -> HTTPURLResponse {
+    HTTPURLResponse(
+        url: URL(string: "https://mac.tail1234.ts.net/api/chats/chat/mcp-consent/status")!,
+        statusCode: statusCode, httpVersion: nil, headerFields: ["Content-Type": type])!
 }

@@ -56,6 +56,9 @@ pub struct Message {
     pub images: Vec<Image>,
     /// activity lists the tool calls a reply made, in the order it made them.
     pub activity: Vec<Action>,
+    /// An MCP invocation may have changed remote state without a confirmed outcome.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mcp_effect_unknown: bool,
     /// attachments lists the files the user sent with a message.
     pub attachments: Vec<Attachment>,
     /// A coding notice has a separately stored full reply, available on demand.
@@ -358,6 +361,16 @@ impl Store {
             ("chats", "workspace", "TEXT"),
             ("messages", "activity", "TEXT"),
             ("messages", "attachments", "TEXT"),
+            (
+                "messages",
+                "mcp_allow_unsettled",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "messages",
+                "mcp_effect_unknown",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             ("chats", "personalization", "TEXT"),
             ("chats", "effort", "TEXT"),
             ("chats", "had_coding_session", "INTEGER NOT NULL DEFAULT 0"),
@@ -385,7 +398,9 @@ impl Store {
         // re:agent never restarts work that was in flight, so neither does the display.
         conn.execute(
             "UPDATE messages SET status = 'interrupted',
-                reason = 'The server stopped before this reply finished.'
+                reason = 'The server stopped before this reply finished.',
+                mcp_effect_unknown = mcp_effect_unknown OR mcp_allow_unsettled,
+                mcp_allow_unsettled = 0
              WHERE status = 'pending'",
             [],
         )?;
@@ -1034,6 +1049,31 @@ impl Store {
         tx.commit()
     }
 
+    /// The Run ID is the assistant message's ID. The caller checks the live opening and
+    /// serializes this marker with the consent decision and reply completion.
+    pub fn mcp_allow_state(&self, run: &RunRef) -> rusqlite::Result<Option<(bool, bool)>> {
+        self.conn
+            .query_row(
+                "SELECT status = 'pending', mcp_allow_unsettled FROM messages
+                 WHERE id = ?1 AND chat_id = ?2 AND role = 'assistant'",
+                params![run.run_id, run.session.session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+    }
+
+    pub fn set_mcp_allow_unsettled(&self, run: &RunRef, unsettled: bool) -> rusqlite::Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE messages SET mcp_allow_unsettled = ?3
+             WHERE id = ?1 AND chat_id = ?2 AND role = 'assistant' AND status = 'pending'",
+            params![run.run_id, run.session.session_id, unsettled],
+        )?;
+        if changed != 1 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        Ok(())
+    }
+
     /// Finish_message records a finished reply and returns the updated message. A refusal
     /// keeps its visible complete status but does not retire the notices it was offered.
     pub fn finish_message(&mut self, reply: &Message, refused: bool) -> rusqlite::Result<Message> {
@@ -1041,7 +1081,7 @@ impl Store {
         let tx = self.conn.transaction()?;
         tx.execute(
             "UPDATE messages SET text = ?2, status = ?3, reason = ?4, sources = ?5, images = ?6,
-                activity = ?7
+                activity = ?7, mcp_effect_unknown = ?8, mcp_allow_unsettled = 0
              WHERE id = ?1",
             params![
                 id,
@@ -1050,7 +1090,8 @@ impl Store {
                 reply.reason,
                 list(&reply.sources),
                 list(&reply.images),
-                list(&reply.activity)
+                list(&reply.activity),
+                reply.mcp_effect_unknown
             ],
         )?;
         publish_widget(&tx, reply, refused, None)?;
@@ -1506,8 +1547,8 @@ fn decorate_message(conn: &Connection, message: &mut Message) {
 fn insert_message(conn: &Connection, m: &Message) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT INTO messages (id, chat_id, role, text, status, reason, created_at_ms,
-            attachments)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            attachments, mcp_effect_unknown)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             m.id,
             m.chat_id,
@@ -1516,7 +1557,8 @@ fn insert_message(conn: &Connection, m: &Message) -> rusqlite::Result<()> {
             m.status,
             m.reason,
             m.created_at_ms,
-            list(&m.attachments)
+            list(&m.attachments),
+            m.mcp_effect_unknown
         ],
     )?;
     conn.execute(
@@ -1567,6 +1609,7 @@ fn message(row: &Row) -> rusqlite::Result<Message> {
         sources: column(row, "sources")?,
         images: column(row, "images")?,
         activity: column(row, "activity")?,
+        mcp_effect_unknown: row.get("mcp_effect_unknown")?,
         attachments: column(row, "attachments")?,
         has_coding_reply: row.get("has_coding_reply")?,
         widget: None,
@@ -1603,6 +1646,7 @@ mod tests {
             sources: vec![],
             images: vec![],
             activity: vec![],
+            mcp_effect_unknown: false,
             attachments: vec![],
             has_coding_reply: false,
             widget: None,

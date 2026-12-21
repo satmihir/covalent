@@ -26,6 +26,14 @@ public struct Server: Sendable {
         }
     }
 
+    /// MCP review status contains no review contents or action credentials.
+    public struct MCPConsentStatus: Decodable, Equatable, Sendable {
+        public let enabled: Bool
+        public let pending: Bool
+    }
+
+    public static let mcpConsentPending = "mcp_consent_pending"
+
     public let base: URL
 
     public init(base: URL) {
@@ -51,6 +59,47 @@ public struct Server: Sendable {
             throw Failure(message: "That address answered, but not as Covalent.")
         }
         return available
+    }
+
+    /// A separate, uncached session shares the web sign-in and bounds even a stalled response.
+    private static let consentSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = .shared
+        configuration.urlCache = nil
+        configuration.timeoutIntervalForRequest = 2
+        configuration.timeoutIntervalForResource = 3
+        return URLSession(configuration: configuration)
+    }()
+
+    /// Status is nil only when an older server does not have the route.
+    public func mcpConsentStatus(chatId: String) async throws -> MCPConsentStatus? {
+        let (data, response) = try await Self.consentSession.data(for: mcpConsentRequest(chatId: chatId))
+        guard let response = response as? HTTPURLResponse else {
+            throw Failure(message: "Covalent did not return MCP review status.")
+        }
+        return try Self.decodeMCPConsentStatus(data, response: response)
+    }
+
+    func mcpConsentRequest(chatId: String) -> URLRequest {
+        var request = request("GET", "api/chats/\(chatId)/mcp-consent/status")
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
+        return request
+    }
+
+    static func decodeMCPConsentStatus(_ data: Data, response: HTTPURLResponse) throws -> MCPConsentStatus? {
+        // Older Covalent versions send unknown routes to the web app's index. Some serve a
+        // bare 404 instead. A JSON 404 (e.g. a missing chat) is not a compatibility signal.
+        let status = response.statusCode
+        if status == 404, data.isEmpty { return nil }
+        if status == 200 || status == 404, response.mimeType == "text/html",
+            let html = String(data: data, encoding: .utf8),
+            html.contains("<title>Covalent</title>"), html.contains("<div id=\"root\"></div>")
+        { return nil }
+        guard status == 200, let value = try? JSONDecoder().decode(MCPConsentStatus.self, from: data) else {
+            throw Failure(message: "Covalent did not return MCP review status.")
+        }
+        return value
     }
 
     /// Transcribe turns a recorded utterance into text.
@@ -174,6 +223,8 @@ public struct Server: Sendable {
         var data = Data()
         for try await byte in bytes { data.append(byte) }
         let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        throw Failure(message: object?["message"] as? String ?? "Covalent answered \(status).")
+        throw Failure(
+            message: object?["message"] as? String ?? "Covalent answered \(status).",
+            code: object?["error"] as? String)
     }
 }

@@ -100,7 +100,10 @@ export { equalWidgetData };
 
 /** Full-message SSE and GET share one merge rule. A conflicting revision fails closed. */
 export function mergeMessage(seen: Message, incoming: Message): Message {
-  const base = incoming.status === "pending" && seen.status !== "pending" ? seen : incoming;
+  const latest = incoming.status === "pending" && seen.status !== "pending" ? seen : incoming;
+  // Once known, an uncertain external effect cannot be cleared by an older snapshot.
+  const base = (seen.mcp_effect_unknown || incoming.mcp_effect_unknown) && !latest.mcp_effect_unknown
+    ? { ...latest, mcp_effect_unknown: true } : latest;
   const old = messageConfirmation(seen);
   const next = messageConfirmation(incoming);
   if (!old) return seen.widgetConflict ? { ...base, widgetConflict: true } : base;

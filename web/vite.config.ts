@@ -45,6 +45,10 @@ export default defineConfig({
       "/login": "http://127.0.0.1:7420",
     },
   },
-  // ONNX Runtime loads its WebAssembly glue at run time from /vad/; pre-bundling breaks that.
-  optimizeDeps: { exclude: ["onnxruntime-web"] },
+  optimizeDeps: {
+    // Voice is loaded lazily; discovering its detector on first use can reload the page.
+    include: ["@ricky0123/vad-web"],
+    // ONNX Runtime loads its WebAssembly glue at run time from /vad/; pre-bundling breaks that.
+    exclude: ["onnxruntime-web"],
+  },
 });

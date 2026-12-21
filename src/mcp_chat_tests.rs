@@ -1,0 +1,1161 @@
+use crate::{
+    access::Token,
+    chats::{Chats, Event, Launch},
+    http,
+    store::Store,
+};
+use axum::{
+    body::Body,
+    extract::{Path as RoutePath, State},
+    http::{HeaderMap, Request, StatusCode},
+    response::{IntoResponse, Response},
+    routing::post,
+    Json, Router,
+};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::broadcast;
+use tower::ServiceExt;
+
+const HOME: &str = "COVALENT_TEST_MCP_HOME";
+const ORIGIN: &str = "COVALENT_TEST_MCP_ORIGIN";
+const TOKEN: &str = "offline-covalent-test";
+const MODEL: &str = "gpt-6.1-sol";
+const TOOL: &str = "store_item";
+const TITLE: &str = "Fixture title";
+const REPLY: &str = "Fixture reply";
+const PROTOCOL: &str = "2025-11-25";
+
+// The reviewed argument deliberately cannot round-trip through a JavaScript Number.
+const ARGUMENTS: &str =
+    r#"{"item_id":9007199254740993,"note":"private review fixture\nnext line"}"#;
+const DISCOVERY: [&str; 3] = ["initialize", "notifications/initialized", "tools/list"];
+const WAIT: Duration = Duration::from_secs(10);
+const DISPATCHED: &str = "fixture-dispatched";
+const CRASHED_CHAT: &str = "fixture-crashed-chat";
+const CRASH_EXIT: i32 = 73;
+
+#[derive(Clone, Copy)]
+enum CallResponse {
+    Success,
+    Hold,
+    DropReply,
+    Error,
+}
+
+#[derive(Clone)]
+struct McpFixture {
+    home: PathBuf,
+    traffic: Traffic,
+    response: CallResponse,
+}
+
+type Traffic = Arc<Mutex<Vec<(String, Value)>>>;
+
+// A fresh HOME gives each re:agent opening its own config, checkpoints, and traces.
+// Serve only on loopback and pass no inherited provider credentials or proxy settings.
+async fn isolated(test: &str, traffic: &Traffic) -> Option<PathBuf> {
+    isolated_with(test, traffic, CallResponse::Success, false).await
+}
+
+async fn isolated_with(
+    test: &str,
+    traffic: &Traffic,
+    response: CallResponse,
+    restart: bool,
+) -> Option<PathBuf> {
+    if let Some(home) = env::var_os(HOME) {
+        return Some(home.into());
+    }
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let fixture = Router::new()
+        .route("/v1/responses", post(model).with_state(traffic.clone()))
+        .route(
+            "/mcp/{alias}",
+            post(mcp).with_state(McpFixture {
+                home: home.clone(),
+                traffic: traffic.clone(),
+                response,
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
+    let mut command = Command::new(env::current_exe().unwrap());
+    command
+        .args(["--exact", test, "--nocapture"])
+        .env_clear()
+        .env(HOME, &home)
+        .env(ORIGIN, &origin)
+        .env("HOME", &home)
+        .env("XDG_CACHE_HOME", home.join("cache"))
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("PATH", "/usr/bin:/bin")
+        .env("OPENAI_API_KEY", "offline-mcp-test")
+        .env("REAGENT_OPENAI_AUTH", "key")
+        .env("REAGENT_OPENAI_BASE_URL", format!("{origin}/v1"))
+        .env("REAGENT_RESPONSE_HEADER_TIMEOUT", "4")
+        .env("REAGENT_RESPONSE_IDLE_TIMEOUT", "4");
+    let output = tokio::task::spawn_blocking(move || {
+        if restart {
+            let crash = command.output().unwrap();
+            assert_eq!(
+                crash.status.code(),
+                Some(CRASH_EXIT),
+                "{}{}",
+                String::from_utf8_lossy(&crash.stdout),
+                String::from_utf8_lossy(&crash.stderr)
+            );
+        }
+        command.output().unwrap()
+    })
+    .await
+    .unwrap();
+    server.abort();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    None
+}
+
+fn configure(home: &Path, config: Value) {
+    let dir = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/reagent")
+    } else {
+        home.join("config/reagent")
+    };
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("mcp.json"), config.to_string()).unwrap();
+}
+
+fn chats(home: &Path, aliases: &[&str]) -> Arc<Chats> {
+    Chats::new(
+        Store::open(&home.join("covalent.db")).unwrap(),
+        Launch {
+            model: Some(MODEL.into()),
+            effort: Some("low".into()),
+            title_model: Some(MODEL.into()),
+            title_effort: Some("low".into()),
+            scripted: None,
+            data: home.into(),
+            images: false,
+            mcp_servers: aliases.iter().map(|s| (*s).into()).collect(),
+        },
+    )
+}
+
+fn fixture_db(home: &Path) -> rusqlite::Connection {
+    rusqlite::Connection::open(home.join("covalent.db")).unwrap()
+}
+
+fn allow_marker(home: &Path, run_id: &str) -> bool {
+    fixture_db(home)
+        .query_row(
+            "SELECT mcp_allow_unsettled FROM messages WHERE id = ?1",
+            [run_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+async fn request(
+    chats: &Arc<Chats>,
+    home: &Path,
+    method: &str,
+    uri: &str,
+    body: Value,
+    signed: bool,
+) -> (StatusCode, Value) {
+    let (status, _, body) = request_with(chats, home, method, uri, body, signed, &[]).await;
+    (status, body)
+}
+
+async fn request_with(
+    chats: &Arc<Chats>,
+    home: &Path,
+    method: &str,
+    uri: &str,
+    body: Value,
+    signed: bool,
+    headers: &[(&'static str, &'static str)],
+) -> (StatusCode, HeaderMap, Value) {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", "localhost:8080")
+        .header("content-type", "application/json");
+    if signed {
+        request = request.header("authorization", format!("Bearer {TOKEN}"));
+    }
+    for &(name, value) in headers {
+        request
+            .headers_mut()
+            .unwrap()
+            .insert(name, value.parse().unwrap());
+    }
+    let response = http::router(
+        chats.clone(),
+        None,
+        &home.join("web"),
+        &[],
+        Token(TOKEN.into()),
+    )
+    .oneshot(request.body(Body::from(body.to_string())).unwrap())
+    .await
+    .unwrap();
+    let (parts, body) = response.into_parts();
+    let bytes = body.collect().await.unwrap().to_bytes();
+    let json = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|error| panic!("{method} {uri} returned {}: {error}", parts.status));
+    (parts.status, parts.headers, json)
+}
+
+fn start_turn(chats: &Arc<Chats>, id: &str, phase: &str) {
+    chats
+        .send(id, phase, &format!("MCP fixture: {phase}"), false, &[])
+        .unwrap();
+}
+
+async fn finished(chats: &Arc<Chats>, id: &str, turns: usize, status: &str) {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let (chat, messages) = chats.get(id).unwrap();
+            let reply = messages.last().unwrap();
+            if chat.title.is_some() && reply.status != "pending" {
+                assert_eq!(chat.title.as_deref(), Some(TITLE));
+                assert_eq!(messages.len(), 2 * turns);
+                assert_eq!(reply.status, status, "{reply:?}");
+                assert_eq!(reply.text, if status == "complete" { REPLY } else { "" });
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("conversation and title did not settle");
+}
+
+async fn mcp(
+    RoutePath(alias): RoutePath<String>,
+    State(fixture): State<McpFixture>,
+    Json(request): Json<Value>,
+) -> Response {
+    let method = request["method"].as_str().unwrap();
+    fixture
+        .traffic
+        .lock()
+        .unwrap()
+        .push((alias, request.clone()));
+    let result = match method {
+        "initialize" => {
+            assert_eq!(request["params"]["protocolVersion"], PROTOCOL);
+            json!({"protocolVersion": PROTOCOL, "capabilities": {"tools": {}},
+                "serverInfo": {"name": "offline-test", "version": "1"}})
+        }
+        "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
+        "tools/list" => json!({"tools": [{"name": TOOL, "inputSchema": {"type": "object"}}]}),
+        // A mistaken dispatch would reach this handler and be recorded, not just hit a dead port.
+        "tools/call" => {
+            // A separate connection must already see the committed marker at dispatch.
+            let armed: u32 = fixture_db(&fixture.home)
+                .query_row(
+                    "SELECT count(*) FROM messages WHERE status = 'pending' AND mcp_allow_unsettled",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(armed, 1);
+            fs::write(fixture.home.join(DISPATCHED), "recorded").unwrap();
+            match fixture.response {
+                CallResponse::Success => json!({"content": [{"type": "text", "text": "recorded"}]}),
+                CallResponse::Hold => std::future::pending::<Value>().await,
+                CallResponse::DropReply => {
+                    let dropped = Err::<axum::body::Bytes, _>(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        "fixture dropped the response after recording the call",
+                    ));
+                    return (
+                        [("content-type", "application/json")],
+                        Body::from_stream(tokio_stream::iter([dropped])),
+                    )
+                        .into_response();
+                }
+                CallResponse::Error => json!({
+                    "isError": true, "content": [{"type": "text", "text": "private result fixture"}],
+                    "structuredContent": {"path": "private target", "operation": "private operation"}
+                }),
+            }
+        }
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": result})).into_response()
+}
+
+fn text(text: &str) -> Value {
+    json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]})
+}
+
+fn call(id: &str, name: &str, arguments: Value) -> Value {
+    json!({"type": "function_call", "id": format!("fc_{id}"), "call_id": id, "name": name,
+        "arguments": arguments.to_string(), "status": "completed"})
+}
+
+async fn model(State(traffic): State<Traffic>, Json(request): Json<Value>) -> Response {
+    let tools: Vec<_> = request["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    let mcp_tools: Vec<_> = tools
+        .iter()
+        .copied()
+        .filter(|name| name.starts_with("mcp_"))
+        .collect();
+    let output = if request.to_string().contains("You write titles for chats.") {
+        assert!(mcp_tools.is_empty(), "title saw MCP tools: {mcp_tools:?}");
+        text(TITLE)
+    } else {
+        let input = request["input"].as_array().unwrap();
+        let user = input
+            .iter()
+            .rev()
+            .find(|item| item["role"] == "user")
+            .unwrap()
+            .to_string();
+        assert!(tools.contains(&"session_list"), "missing chat host tools");
+        if user.contains("MCP fixture: disabled") {
+            assert!(
+                mcp_tools.is_empty(),
+                "disabled chat saw MCP tools: {mcp_tools:?}"
+            );
+            text(REPLY)
+        } else {
+            let (phase, prior_rpc_count) = [
+                ("selected", 0),
+                ("repeat", 4),
+                ("resumed", 4),
+                ("cancel-after-dispatch", 0),
+                ("crash-after-dispatch", 0),
+                ("drop-after-dispatch", 0),
+                ("reported-error", 0),
+            ]
+            .into_iter()
+            .find(|(phase, _)| user.contains(&format!("MCP fixture: {phase}")))
+            .unwrap_or_else(|| panic!("unexpected input: {user}"));
+            assert_eq!(mcp_tools, ["mcp_list", "mcp_describe", "mcp_call"]);
+            let id = |name: &str| format!("{phase}-{name}");
+            let result = |name| -> Option<Value> {
+                let output = input.iter().find(|item| {
+                    item["type"] == "function_call_output" && item["call_id"] == id(name)
+                })?;
+                Some(serde_json::from_str(output["output"].as_str().unwrap()).unwrap())
+            };
+            let invoke = |name, revision: &str| {
+                call(
+                    &id(name),
+                    "mcp_call",
+                    json!({"server": "alpha", "tool": TOOL,
+                        "revision": revision, "arguments_json": ARGUMENTS}),
+                )
+            };
+            if let Some(outcome) = result("invoke") {
+                if phase == "selected" {
+                    assert_eq!(outcome["code"], "ok", "{outcome}");
+                    assert_eq!(outcome["effect"], "applied", "{outcome}");
+                    assert_eq!(outcome["data"]["text"], json!(["recorded"]));
+                } else if phase == "reported-error" {
+                    assert_eq!(outcome["code"], "mcp_tool_error", "{outcome}");
+                    assert_eq!(outcome["effect"], "applied", "{outcome}");
+                } else if phase == "drop-after-dispatch" {
+                    panic!("a lost MCP reply should stop the Run without asking the model again");
+                } else {
+                    assert_eq!(outcome["code"], "permission_denied", "{outcome}");
+                    assert_eq!(outcome["effect"], "none", "{outcome}");
+                }
+                text(REPLY)
+            } else if let Some(description) = result("describe") {
+                assert_eq!(description["code"], "ok", "{description}");
+                let revision = description["data"]["revision"].as_str().unwrap();
+                match (phase, result("stale")) {
+                    ("selected", None) => invoke("stale", "old-revision"),
+                    (_, stale) => {
+                        if let Some(stale) = stale {
+                            assert_eq!(stale["code"], "mcp_stale", "{stale}");
+                            assert_eq!(stale["effect"], "none", "{stale}");
+                        }
+                        invoke("invoke", revision)
+                    }
+                }
+            } else if let Some(denial) = result("unselected") {
+                assert_eq!(denial["code"], "permission_denied", "{denial}");
+                call(
+                    &id("describe"),
+                    "mcp_describe",
+                    json!({"server": "alpha", "tool": TOOL}),
+                )
+            } else {
+                assert_eq!(
+                    traffic.lock().unwrap().len(),
+                    prior_rpc_count,
+                    "eager MCP discovery"
+                );
+                call(&id("unselected"), "mcp_list", json!({"server": "beta"}))
+            }
+        }
+    };
+    let event = json!({"type": "response.completed", "response": {
+        "id": "fixture", "status": "completed", "model": MODEL, "output": [output],
+        "usage": {"input_tokens": 11, "output_tokens": 3}
+    }});
+    (
+        [("content-type", "text/event-stream")],
+        format!("event: response.completed\ndata: {event}\n\n"),
+    )
+        .into_response()
+}
+
+fn consent_route(id: &str) -> String {
+    format!("/api/chats/{id}/mcp-consent")
+}
+
+async fn consent_hint(events: &mut broadcast::Receiver<Event>, id: &str, expected: bool) {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if let Event::McpConsent { chat_id, pending } = &event {
+                assert_eq!(
+                    serde_json::to_value(&event).unwrap(),
+                    json!({"type": "mcp_consent", "chat_id": chat_id, "pending": pending})
+                );
+                if chat_id == id && *pending == expected {
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no MCP consent hint with pending={expected}"));
+}
+
+async fn review(chats: &Arc<Chats>, home: &Path, id: &str, call: &str) -> Value {
+    let (status, headers, body) = request_with(
+        chats,
+        home,
+        "GET",
+        &consent_route(id),
+        Value::Null,
+        true,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(headers["cache-control"], "no-store");
+    let approval = &body["pending"]["approval"];
+    let reference: reagent::session_api::McpApprovalRef =
+        serde_json::from_value(approval.clone()).unwrap();
+    assert_eq!(reference.run.session.session_id, id);
+    assert!(!reference.approval_id.is_empty());
+    assert!(!reference.run.run_id.is_empty());
+    assert!(reference.deadline_at_ms > 0);
+    let revision = &body["pending"]["revision"];
+    assert!(!revision.as_str().unwrap().is_empty());
+    assert_eq!(
+        body,
+        json!({"pending": {
+            "approval": approval,
+            "call_id": call,
+            "server": "alpha",
+            "endpoint": format!("{}/mcp/alpha", env::var(ORIGIN).unwrap()),
+            "auth_mode": "anonymous",
+            "tool": TOOL,
+            "revision": revision,
+            "arguments_json": ARGUMENTS,
+        }})
+    );
+    body["pending"].clone()
+}
+
+fn decision(request_id: &str, approval: &Value, choice: &str) -> Value {
+    json!({"request_id": request_id, "approval": approval, "decision": choice})
+}
+
+async fn decide(chats: &Arc<Chats>, home: &Path, uri: &str, body: Value) -> (StatusCode, Value) {
+    request(chats, home, "POST", uri, body, true).await
+}
+
+async fn assert_idle(chats: &Arc<Chats>, home: &Path, uri: &str) {
+    let (status, headers, body) =
+        request_with(chats, home, "GET", uri, Value::Null, true, &[]).await;
+    assert_eq!((status, body), (StatusCode::OK, json!({"pending": null})));
+    assert_eq!(headers["cache-control"], "no-store");
+}
+
+#[tokio::test]
+async fn selected_chat_requires_consent_for_each_call_and_opening() {
+    let traffic = Traffic::default();
+    let Some(home) = isolated(
+        "mcp_chat_tests::selected_chat_requires_consent_for_each_call_and_opening",
+        &traffic,
+    )
+    .await
+    else {
+        let traffic = traffic.lock().unwrap();
+        let actual: Vec<_> = traffic
+            .iter()
+            .map(|(alias, rpc)| (alias.as_str(), rpc["method"].as_str().unwrap()))
+            .collect();
+        let expected: Vec<_> = DISCOVERY
+            .into_iter()
+            .chain(["tools/call"])
+            .chain(DISCOVERY)
+            .map(|method| ("alpha", method))
+            .collect();
+        // Exactly one send for approval (including its retry), none for stale revision,
+        // denial, cancellation, bad decisions, or the unselected server.
+        assert_eq!(actual, expected);
+        assert_eq!(
+            traffic[3].1["params"],
+            json!({"name": TOOL, "arguments": serde_json::from_str::<Value>(ARGUMENTS).unwrap()})
+        );
+        return;
+    };
+    let origin = env::var(ORIGIN).unwrap();
+    configure(
+        &home,
+        json!({"servers": {
+            "alpha": {"url": format!("{origin}/mcp/alpha")},
+            "beta": {"url": format!("{origin}/mcp/beta")}
+        }}),
+    );
+
+    let first = chats(&home, &["alpha"]);
+    assert_eq!(
+        request(&first, &home, "GET", "/api/chats", Value::Null, false)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, bootstrap) = request(&first, &home, "GET", "/api/chats", Value::Null, true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bootstrap["chats"], json!([]));
+    assert_eq!(bootstrap["mcp_servers"], json!(["alpha"]));
+    assert!(!bootstrap.to_string().contains(&origin));
+    let id = first.create(None, None).unwrap().id;
+    let api = first.test_session(&id);
+    let opened = api.get_snapshot().unwrap();
+    let notice = opened.mcp_notice.unwrap();
+    assert!(
+        notice.contains("alpha") && !notice.contains("beta"),
+        "{notice}"
+    );
+    let uri = consent_route(&id);
+    let other = first.create(None, None).unwrap().id;
+    let other_uri = consent_route(&other);
+    assert_idle(&first, &home, &uri).await;
+    assert_idle(&first, &home, &other_uri).await;
+    assert_eq!(
+        request(
+            &first,
+            &home,
+            "GET",
+            &consent_route("missing"),
+            Value::Null,
+            true,
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+
+    let mut events = first.subscribe();
+    start_turn(&first, &id, "selected");
+    consent_hint(&mut events, &id, true).await;
+    let pending = review(&first, &home, &id, "selected-invoke").await;
+    let (status, thread) = request(
+        &first,
+        &home,
+        "GET",
+        &format!("/api/chats/{id}"),
+        Value::Null,
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let reply = &thread["messages"][1];
+    assert_eq!(reply["status"], "pending");
+    assert_eq!(reply["text"], "");
+    assert!(thread["previews"]
+        .as_object()
+        .unwrap()
+        .values()
+        .all(|preview| preview["text"] == ""));
+    assert!(!thread.to_string().contains("private review fixture"));
+    assert_eq!(
+        request(&first, &home, "GET", &uri, Value::Null, false)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let status_uri = format!("{uri}/status");
+    let (status, headers, voice_status) =
+        request_with(&first, &home, "GET", &status_uri, Value::Null, true, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["cache-control"], "no-store");
+    assert_eq!(voice_status, json!({"enabled": true, "pending": true}));
+    let (status, body) = request(
+        &first,
+        &home,
+        "POST",
+        &format!("/api/chats/{id}/messages"),
+        json!({"request_id": "voice-during-review", "text": "yes", "spoken": true}),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "mcp_consent_pending");
+    assert_eq!(first.get(&id).unwrap().1.len(), 2);
+
+    let approval = &pending["approval"];
+    let run_id = approval["run"]["run_id"].as_str().unwrap();
+    let allow = decision("allow", approval, "allow_once");
+    assert!(!allow_marker(&home, run_id));
+    assert_eq!(
+        request(&first, &home, "POST", &uri, allow.clone(), false)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    for origin in ["http://localhost:8081", "https://localhost:8080"] {
+        assert_eq!(
+            request_with(
+                &first,
+                &home,
+                "POST",
+                &uri,
+                allow.clone(),
+                true,
+                &[("origin", origin)],
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN,
+            "cross-origin POST from {origin}"
+        );
+    }
+    assert_eq!(
+        decide(&first, &home, &other_uri, allow.clone()).await.0,
+        StatusCode::CONFLICT
+    );
+    let mut wrong_opening = allow.clone();
+    wrong_opening["approval"]["run"]["session"]["instance_id"] = json!("wrong-opening");
+    let mut tampered = allow.clone();
+    tampered["approval"]["approval_id"] = json!("wrong-approval");
+    let mut expired = allow.clone();
+    expired["approval"]["deadline_at_ms"] = json!(0);
+    // Exercise a synthetic expired ref at the HTTP boundary; upstream's short-deadline
+    // guard test covers monotonic expiration without waiting 120 seconds here.
+    for rejected in [wrong_opening, tampered, expired] {
+        let (status, body) = decide(&first, &home, &uri, rejected).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    }
+    assert_eq!(
+        request_with(
+            &first,
+            &home,
+            "POST",
+            &uri,
+            allow.clone(),
+            true,
+            &[("content-type", "text/plain")],
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    let mut extra_arguments = allow.clone();
+    extra_arguments["arguments_json"] = json!("{}");
+    let mut extra_approval = allow.clone();
+    extra_approval["approval"]["tool"] = json!("another_tool");
+    for bad in [
+        extra_arguments,
+        extra_approval,
+        decision("allow", approval, "allow_always"),
+    ] {
+        let (status, body) = decide(&first, &home, &uri, bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    let (status, _) = decide(&first, &home, &uri, decision("", approval, "allow_once")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!allow_marker(&home, run_id));
+
+    let db = fixture_db(&home);
+    db.execute_batch(
+        "CREATE TRIGGER fixture_fail_arm BEFORE UPDATE OF mcp_allow_unsettled ON messages
+         WHEN NEW.mcp_allow_unsettled = 1
+         BEGIN SELECT RAISE(ABORT, 'fixture failed to persist marker'); END;",
+    )
+    .unwrap();
+    assert_eq!(
+        decide(&first, &home, &uri, allow.clone()).await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(review(&first, &home, &id, "selected-invoke").await, pending);
+    assert!(!allow_marker(&home, run_id));
+    db.execute_batch("DROP TRIGGER fixture_fail_arm").unwrap();
+
+    let (status, headers, receipt) = request_with(
+        &first,
+        &home,
+        "POST",
+        &uri,
+        allow.clone(),
+        true,
+        &[("origin", "http://localhost:8080")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(headers["cache-control"], "no-store");
+    assert_eq!(receipt, json!({"receipt": allow}));
+    consent_hint(&mut events, &id, false).await;
+    finished(&first, &id, 1, "complete").await;
+    assert!(!first.get(&id).unwrap().1.last().unwrap().mcp_effect_unknown);
+    assert!(!allow_marker(&home, run_id));
+    assert_idle(&first, &home, &uri).await;
+    assert_eq!(
+        request(&first, &home, "GET", &status_uri, Value::Null, true).await,
+        (StatusCode::OK, json!({"enabled": true, "pending": false}))
+    );
+    let (identical_retry, competing_device) = tokio::join!(
+        decide(&first, &home, &uri, allow.clone()),
+        decide(&first, &home, &uri, decision("competing", approval, "deny")),
+    );
+    assert_eq!(identical_retry, (StatusCode::OK, receipt));
+    assert!(!allow_marker(&home, run_id));
+    assert_eq!(competing_device.0, StatusCode::CONFLICT);
+    assert_eq!(
+        decide(&first, &home, &uri, decision("allow", approval, "deny"))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+
+    start_turn(&first, &id, "repeat");
+    consent_hint(&mut events, &id, true).await;
+    let repeat = review(&first, &home, &id, "repeat-invoke").await;
+    for field in ["server", "endpoint", "tool", "revision", "arguments_json"] {
+        assert_eq!(repeat[field], pending[field], "{field}");
+    }
+    assert_ne!(repeat["approval"]["approval_id"], approval["approval_id"]);
+    assert_eq!(
+        repeat["approval"]["run"]["session"],
+        approval["run"]["session"]
+    );
+    assert_eq!(
+        decide(&first, &home, &uri, decision("old", approval, "allow_once"))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    let deny = decision("deny", &repeat["approval"], "deny");
+    assert_eq!(
+        decide(&first, &home, &uri, deny.clone()).await,
+        (StatusCode::OK, json!({"receipt": deny}))
+    );
+    consent_hint(&mut events, &id, false).await;
+    finished(&first, &id, 2, "complete").await;
+    assert!(!first.get(&id).unwrap().1.last().unwrap().mcp_effect_unknown);
+    assert_idle(&first, &home, &uri).await;
+    api.close().unwrap();
+    first.test_session(&other).close().unwrap();
+    drop(first);
+
+    let resumed = chats(&home, &["alpha"]);
+    assert_idle(&resumed, &home, &uri).await;
+    let mut events = resumed.subscribe();
+    start_turn(&resumed, &id, "resumed");
+    consent_hint(&mut events, &id, true).await;
+    let pending = review(&resumed, &home, &id, "resumed-invoke").await;
+    assert_eq!(
+        decide(&resumed, &home, &uri, allow).await.0,
+        StatusCode::CONFLICT,
+        "closed openings must not retain approval receipts"
+    );
+    let api = resumed.test_session(&id);
+    let snapshot = api.get_snapshot().unwrap();
+    assert_eq!(snapshot.session.session_id, opened.session.session_id);
+    assert_ne!(snapshot.session.instance_id, opened.session.instance_id);
+    assert_eq!(snapshot.mcp_notice.as_deref(), Some(notice.as_str()));
+    let resumed_instance = snapshot.session.instance_id;
+    assert_eq!(
+        pending["approval"]["run"]["session"]["instance_id"],
+        resumed_instance
+    );
+    assert_eq!(
+        request(
+            &resumed,
+            &home,
+            "POST",
+            &format!("/api/chats/{id}/cancel"),
+            Value::Null,
+            true,
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    consent_hint(&mut events, &id, false).await;
+    finished(&resumed, &id, 3, "cancelled").await;
+    assert!(
+        !resumed
+            .get(&id)
+            .unwrap()
+            .1
+            .last()
+            .unwrap()
+            .mcp_effect_unknown
+    );
+    assert_idle(&resumed, &home, &uri).await;
+    assert_eq!(
+        decide(
+            &resumed,
+            &home,
+            &uri,
+            decision("cancelled", &pending["approval"], "allow_once"),
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    api.close().unwrap();
+    drop(resumed);
+
+    // Removing selection must work despite a broken config, including for old threads.
+    configure(&home, json!({"not_a_servers_object": true}));
+    let disabled = chats(&home, &[]);
+    let (status, bootstrap) =
+        request(&disabled, &home, "GET", "/api/chats", Value::Null, true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bootstrap["mcp_servers"], json!([]));
+    assert_idle(&disabled, &home, &uri).await;
+    start_turn(&disabled, &id, "disabled-resume");
+    finished(&disabled, &id, 4, "complete").await;
+    let api = disabled.test_session(&id);
+    let snapshot = api.get_snapshot().unwrap();
+    assert!(snapshot.mcp_notice.is_none());
+    assert_eq!(snapshot.session.session_id, id);
+    assert_ne!(snapshot.session.instance_id, resumed_instance);
+    api.close().unwrap();
+    let new = disabled.create(None, None).unwrap();
+    start_turn(&disabled, &new.id, "disabled-new");
+    finished(&disabled, &new.id, 1, "complete").await;
+    let api = disabled.test_session(&new.id);
+    assert!(api.get_snapshot().unwrap().mcp_notice.is_none());
+    api.close().unwrap();
+}
+
+#[tokio::test]
+async fn invalid_selected_configuration_is_sanitized_on_create_and_resume() {
+    let traffic = Traffic::default();
+    let Some(home) = isolated(
+        "mcp_chat_tests::invalid_selected_configuration_is_sanitized_on_create_and_resume",
+        &traffic,
+    )
+    .await
+    else {
+        assert!(traffic.lock().unwrap().is_empty());
+        return;
+    };
+    configure(
+        &home,
+        json!({"servers": {"alpha": {
+            "url": "http://fixture-user:fixture-secret@127.0.0.1:1/private-mcp-path"
+        }}}),
+    );
+    let disabled = chats(&home, &[]);
+    let id = disabled.create(None, None).unwrap().id;
+    disabled.test_session(&id).close().unwrap();
+    drop(disabled);
+
+    let invalid = chats(&home, &["alpha"]);
+    for (uri, body) in [
+        ("/api/chats".into(), Value::Null),
+        (
+            format!("/api/chats/{id}/messages"),
+            json!({"request_id": "rejected", "text": "hello"}),
+        ),
+    ] {
+        let (status, error) = request(&invalid, &home, "POST", &uri, body, true).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(error["error"], "invalid_argument");
+        let message = error["message"].as_str().unwrap();
+        assert!(
+            message.contains("alpha") && message.contains("userinfo"),
+            "{error}"
+        );
+        for private in [
+            "fixture-user",
+            "fixture-secret",
+            "127.0.0.1",
+            "private-mcp-path",
+        ] {
+            assert!(!error.to_string().contains(private), "{error}");
+        }
+    }
+    assert_eq!(invalid.list().unwrap().len(), 1);
+    assert!(invalid.get(&id).unwrap().1.is_empty());
+}
+
+fn configure_fixture(home: &Path) {
+    let origin = env::var(ORIGIN).unwrap();
+    configure(
+        home,
+        json!({"servers": {"alpha": {"url": format!("{origin}/mcp/alpha")}}}),
+    );
+}
+
+fn assert_one_dispatch(traffic: &Traffic) {
+    let traffic = traffic.lock().unwrap();
+    assert_eq!(
+        traffic
+            .iter()
+            .map(|(_, rpc)| rpc["method"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        DISCOVERY
+            .into_iter()
+            .chain(["tools/call"])
+            .collect::<Vec<_>>()
+    );
+}
+
+async fn approve_fixture(
+    chats: &Arc<Chats>,
+    home: &Path,
+    id: &str,
+    phase: &str,
+) -> broadcast::Receiver<Event> {
+    let mut events = chats.subscribe();
+    start_turn(chats, id, phase);
+    consent_hint(&mut events, id, true).await;
+    let pending = review(chats, home, id, &format!("{phase}-invoke")).await;
+    let body = decision("fixture-allow", &pending["approval"], "allow_once");
+    let uri = consent_route(id);
+    let (status, receipt) = decide(chats, home, &uri, body.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(receipt, json!({"receipt": body}));
+    assert_eq!(
+        decide(chats, home, &uri, body).await,
+        (StatusCode::OK, receipt)
+    );
+    events
+}
+
+async fn wait_for_dispatch(chats: &Arc<Chats>, home: &Path, id: &str) {
+    tokio::time::timeout(WAIT, async {
+        while !home.join(DISPATCHED).exists() || chats.get(id).unwrap().0.title.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("approved call did not reach the fixture or title did not settle");
+    let (_, messages) = chats.get(id).unwrap();
+    let reply = messages.last().unwrap();
+    assert_eq!(reply.status, "pending");
+    assert!(!reply.mcp_effect_unknown);
+    assert!(allow_marker(home, &reply.id));
+}
+
+#[tokio::test]
+async fn cancelled_after_dispatch_keeps_uncertainty_on_reload() {
+    let traffic = Traffic::default();
+    let Some(home) = isolated_with(
+        "mcp_chat_tests::cancelled_after_dispatch_keeps_uncertainty_on_reload",
+        &traffic,
+        CallResponse::Hold,
+        false,
+    )
+    .await
+    else {
+        assert_one_dispatch(&traffic);
+        return;
+    };
+    configure_fixture(&home);
+    let first = chats(&home, &["alpha"]);
+    let id = first.create(None, None).unwrap().id;
+    let mut events = approve_fixture(&first, &home, &id, "cancel-after-dispatch").await;
+    wait_for_dispatch(&first, &home, &id).await;
+    first.cancel(&id).unwrap();
+    finished(&first, &id, 1, "cancelled").await;
+    let reply = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Event::Message { message } = events.recv().await.unwrap() {
+                break message;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(reply.mcp_effect_unknown);
+    assert!(!allow_marker(&home, &reply.id));
+    let action = reply
+        .activity
+        .iter()
+        .find(|a| a.tool == "mcp_call")
+        .unwrap();
+    assert_eq!(action.state, "failed");
+    assert_eq!(
+        action.error.as_deref(),
+        Some("The server may have acted. Check it before trying again.")
+    );
+    first.test_session(&id).close().unwrap();
+    drop(first);
+
+    let reopened = chats(&home, &[]);
+    let (status, thread) = request(
+        &reopened,
+        &home,
+        "GET",
+        &format!("/api/chats/{id}"),
+        Value::Null,
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(thread["messages"][1], serde_json::to_value(reply).unwrap());
+    assert!(!thread.to_string().contains("private review fixture"));
+}
+
+#[tokio::test]
+async fn crash_after_dispatch_preserves_uncertainty_without_replay() {
+    let traffic = Traffic::default();
+    let Some(home) = isolated_with(
+        "mcp_chat_tests::crash_after_dispatch_preserves_uncertainty_without_replay",
+        &traffic,
+        CallResponse::Hold,
+        true,
+    )
+    .await
+    else {
+        assert_one_dispatch(&traffic);
+        return;
+    };
+    let recovery = home.join(CRASHED_CHAT);
+    if !recovery.exists() {
+        configure_fixture(&home);
+        let first = chats(&home, &["alpha"]);
+        let id = first.create(None, None).unwrap().id;
+        let _events = approve_fixture(&first, &home, &id, "crash-after-dispatch").await;
+        wait_for_dispatch(&first, &home, &id).await;
+        fs::write(recovery, id).unwrap();
+        // Exit without awaiting or cancelling the live Run and without dropping the opening.
+        std::process::exit(CRASH_EXIT);
+    }
+
+    let id = fs::read_to_string(recovery).unwrap();
+    let reopened = chats(&home, &[]);
+    let (_, messages) = reopened.get(&id).unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1].status, "interrupted");
+    assert!(messages[1].mcp_effect_unknown);
+    assert!(!allow_marker(&home, &messages[1].id));
+    assert!(reopened.pending_mcp_call(&id).unwrap().is_none());
+    // An explicit new message opens and recovers the checkpoint but cannot replay the old call.
+    start_turn(&reopened, &id, "disabled-resume");
+    finished(&reopened, &id, 2, "complete").await;
+    assert!(reopened.get(&id).unwrap().1[1].mcp_effect_unknown);
+    reopened.test_session(&id).close().unwrap();
+}
+
+#[tokio::test]
+async fn dropped_reply_records_uncertainty_without_replay() {
+    let traffic = Traffic::default();
+    let Some(home) = isolated_with(
+        "mcp_chat_tests::dropped_reply_records_uncertainty_without_replay",
+        &traffic,
+        CallResponse::DropReply,
+        false,
+    )
+    .await
+    else {
+        assert_one_dispatch(&traffic);
+        return;
+    };
+    configure_fixture(&home);
+    let first = chats(&home, &["alpha"]);
+    let id = first.create(None, None).unwrap().id;
+    let _events = approve_fixture(&first, &home, &id, "drop-after-dispatch").await;
+    finished(&first, &id, 1, "failed").await;
+    first.test_session(&id).close().unwrap();
+    drop(first);
+
+    let reopened = chats(&home, &[]);
+    let (_, messages) = reopened.get(&id).unwrap();
+    let reply = &messages[1];
+    assert_eq!(reply.status, "failed");
+    assert!(reply.mcp_effect_unknown);
+    assert!(!allow_marker(&home, &reply.id));
+}
+
+#[tokio::test]
+async fn reported_tool_error_surfaces_possible_change_without_review_data() {
+    let traffic = Traffic::default();
+    let Some(home) = isolated_with(
+        "mcp_chat_tests::reported_tool_error_surfaces_possible_change_without_review_data",
+        &traffic,
+        CallResponse::Error,
+        false,
+    )
+    .await
+    else {
+        assert_one_dispatch(&traffic);
+        return;
+    };
+    configure_fixture(&home);
+    let first = chats(&home, &["alpha"]);
+    let id = first.create(None, None).unwrap().id;
+    let _events = approve_fixture(&first, &home, &id, "reported-error").await;
+    finished(&first, &id, 1, "complete").await;
+    first.test_session(&id).close().unwrap();
+    drop(first);
+
+    let reopened = chats(&home, &[]);
+    let (_, messages) = reopened.get(&id).unwrap();
+    let reply = &messages[1];
+    assert!(!reply.mcp_effect_unknown);
+    let action = reply
+        .activity
+        .iter()
+        .find(|a| a.tool == "mcp_call")
+        .unwrap();
+    assert_eq!(action.state, "failed");
+    assert_eq!(
+        action.error.as_deref(),
+        Some("The server reported an error and may have changed remote state.")
+    );
+    assert!(action.target.is_none() && action.operation.is_none());
+    let wire = serde_json::to_string(reply).unwrap();
+    let database = fs::read(home.join("covalent.db")).unwrap();
+    for private in [
+        "private review fixture",
+        "private result fixture",
+        "private target",
+        "private operation",
+    ] {
+        assert!(!wire.contains(private));
+        assert!(!database
+            .windows(private.len())
+            .any(|bytes| bytes == private.as_bytes()));
+    }
+}

@@ -31,8 +31,9 @@ going, give it more to do, or stop it, without touching a keyboard.
   an OpenAI key, makes new ones.
 - **Search the web**, with the pages it used listed under the reply.
 - **Keep it yours.** One program, one data folder, on your machine. Your chats
-  and files stay there; only what a model or voice needs is sent to the
-  provider you chose.
+  and files stay there. Covalent sends what the model or voice needs to the
+  provider you chose. If you opt in to [MCP tools](#lan-mcp-tools), tool
+  metadata can also reach the model provider.
 
 ## Is it for you?
 
@@ -149,10 +150,37 @@ cd web && npm run dev
 | `REAGENT_MODEL` | re:agent's provider default | CLI model for new re:agent coding sessions unless overridden. Also applies wherever chats or titles defer to re:agent. |
 | `COVALENT_CLAUDE_CODE` | unset | Absolute path to a user-installed Claude Code executable. Setting it opts in to the [Claude Code backend](#claude-code). |
 | `COVALENT_HOSTS` | none | Extra host names to answer to, separated by commas, such as a Tailscale name. |
+| `COVALENT_MCP_SERVERS` | unset | Comma-separated re:agent MCP server aliases for discovery in regular chat threads. |
 
 re:agent's own settings, such as `REAGENT_OPENAI_BASE_URL`, apply as usual.
 Sessions are saved in re:agent's session store with the origin label
 `covalent`, which keeps them out of the CLI's session picker and `--continue`.
+
+### LAN MCP tools
+
+MCP is off by default. To enable it, configure named servers in
+`reagent/mcp.json` under the Covalent service account's configuration directory
+(`~/Library/Application Support` on macOS or `$XDG_CONFIG_HOME`, defaulting to
+`~/.config`, on Linux). Then restart Covalent with, for example,
+`COVALENT_MCP_SERVERS=home,notes`. This applies to new and reopened regular
+chat threads, not titles or coding sessions. Unset the setting and restart to
+remove access; this does not erase earlier conversation history.
+
+LAN servers must offer Streamable HTTP over verified HTTPS. Keep CA files and
+bearer credentials on the Covalent host. Run `covalent reagent mcp inspect home`
+under the same account and environment to check connectivity and list tools
+without invoking them. See the [LAN MCP plan](docs/covalent-mcp-plan.md) for a
+configuration example. Discovery can share untrusted tool metadata with the
+model provider. The chat shows the exact server, tool and arguments for each
+call. Choose **Deny** or **Allow once**; an identical repeat needs fresh approval.
+Any signed-in device can decide. Typing or speaking an answer does not approve
+a call. Voice mode stops for review without cancelling the reply; start it again
+when you're ready. Unanswered requests expire after two minutes.
+
+Approved arguments go to the selected MCP server; tool metadata and results may
+reach the model provider. If a reply warns that the server may have acted,
+check the remote state before asking Covalent to try again. Covalent does not
+retry an uncertain call.
 
 ## Signing in
 

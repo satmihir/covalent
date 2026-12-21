@@ -18,6 +18,8 @@ import {
 import { nativeApp } from "./nativeApp";
 import { liveSessions } from "./sessionView";
 import { ConfirmationPanel } from "./ConfirmationPanel";
+import { McpDecisionStatus, McpReviewCard } from "./McpReviewCard";
+import type { McpConsentView, McpDecision, McpReview } from "./mcpConsent";
 import { widgetAnswerPresentation, messageConfirmation, pendingConfirmation, isConfirmationAnswer, type ConfirmationAttempt, type ConfirmationValue } from "./confirmation";
 
 type Props = {
@@ -39,6 +41,9 @@ type Props = {
   confirmationAttempts?: Record<string, ConfirmationAttempt>;
   onConfirmation?: (message: Message, value: ConfirmationValue) => void;
   onCheckConfirmation?: (message: Message) => void;
+  mcpConsent: McpConsentView;
+  onMcpDecision: (review: McpReview, decision: McpDecision) => void;
+  onMcpRetry: (attempt: NonNullable<McpConsentView["attempt"]>) => void;
 };
 
 export const Reply = memo(function Reply({ text }: { text: string }) {
@@ -251,6 +256,9 @@ const VERBS: Record<string, [string, string, string]> = {
   session_stop: ["Stopping", "Stopped", "stop"],
   show_confirmation: ["Asking for confirmation", "Asked for confirmation", "ask for confirmation"],
   show_widget: ["Preparing a question", "Asked a question", "prepare a question"],
+  mcp_list: ["Discovering MCP tools", "Discovered MCP tools", "discover MCP tools"],
+  mcp_describe: ["Reading an MCP tool description", "Read an MCP tool description", "read an MCP tool description"],
+  mcp_call: ["Processing an MCP tool call", "Finished an MCP tool call", "finish the MCP tool call"],
 };
 
 /** Label says what one tool call did, in the words the thread shows. */
@@ -379,7 +387,7 @@ function Status({ message, onRetry }: { message: Message; onRetry?: (m: Message)
       return (
         <div className="reply-error">
           <span>{message.reason ?? "This reply didn't finish."}</span>
-          {onRetry && <button onClick={() => onRetry(message)}>Retry</button>}
+          {onRetry && !message.mcp_effect_unknown && <button onClick={() => onRetry(message)}>Retry</button>}
         </div>
       );
     default:
@@ -413,7 +421,9 @@ function ReadAloud({ active, onClick }: { active: boolean; onClick: () => void }
   );
 }
 
-export function Thread({ chatId, messages, previews, fileUrl, onOpenFile, onRetry, onSpeak, speaking, onCodingReplyViewed, confirmationDisabled, confirmationAttempts, onConfirmation, onCheckConfirmation }: Props) {
+export function Thread({ chatId, messages, previews, fileUrl, onOpenFile, onRetry, onSpeak, speaking, onCodingReplyViewed, confirmationDisabled, confirmationAttempts, onConfirmation, onCheckConfirmation, mcpConsent, onMcpDecision, onMcpRetry }: Props) {
+  const { review, attempt, blocked } = mcpConsent;
+  const runId = (review?.approval ?? attempt?.request.approval)?.run.run_id;
   const scroller = useRef<HTMLDivElement>(null);
   const stuck = useRef(true);
   const hideAnswer = widgetAnswerPresentation(messages);
@@ -426,7 +436,7 @@ export function Thread({ chatId, messages, previews, fileUrl, onOpenFile, onRetr
   useLayoutEffect(() => {
     const el = scroller.current;
     if (el && stuck.current) el.scrollTop = el.scrollHeight;
-  }, [messages, previews, chatId]);
+  }, [messages, previews, chatId, review, blocked]);
 
   return (
     <div
@@ -489,8 +499,26 @@ export function Thread({ chatId, messages, previews, fileUrl, onOpenFile, onRetr
                   })()} />
                 </>
               )}
+              {m.mcp_effect_unknown && (
+                <p className="mcp-effect-warning" role="alert">The server may have acted. Check it before trying again.</p>
+              )}
             </div>
           ),
+        )}
+        {/* A review can arrive before the Run's admitted event, and needs no preview text. */}
+        {!messages.some((m) => m.id === runId && (m.status !== "pending" || m.mcp_effect_unknown)) && (
+          review ? (
+            <div className="row assistant">
+              <McpReviewCard
+                key={JSON.stringify(review.approval)} view={mcpConsent} review={review}
+                onDecision={onMcpDecision} onRetry={onMcpRetry}
+              />
+            </div>
+          ) : (blocked || attempt) && (
+            <div className="row assistant mcp-review">
+              <McpDecisionStatus view={mcpConsent} onRetry={onMcpRetry} />
+            </div>
+          )
         )}
       </div>
     </div>

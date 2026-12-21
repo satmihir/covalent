@@ -6,12 +6,13 @@ use crate::speech::{self, Voice};
 use axum::body::{Body, Bytes};
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{DefaultBodyLimit, FromRef, Path, Request, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, uri::Authority, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Json, Router};
+use reagent::session_api::{McpApprovalRef, McpDecision, RunRef, SessionRef};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::convert::Infallible;
@@ -22,6 +23,8 @@ use tower_http::services::{ServeDir, ServeFile};
 
 /// RECORDING caps one dictated turn, several minutes of compressed speech.
 const RECORDING: usize = 10 * 1024 * 1024;
+/// MCP consent accepts only a decision and approval reference, never tool arguments.
+const MCP_CONSENT_BODY: usize = 4 * 1024;
 
 /// App is what handlers share: the chats, voice when an OpenAI key is configured, and the
 /// access token.
@@ -62,6 +65,34 @@ pub fn router(
     token: Token,
 ) -> Router {
     let frontend = ServeDir::new(web).fallback(ServeFile::new(web.join("index.html")));
+    let admission = middleware::from_fn_with_state(token.clone(), signed_in);
+    let locality = middleware::from_fn_with_state(
+        hosts
+            .iter()
+            .map(|h| h.to_ascii_lowercase())
+            .collect::<Arc<[String]>>(),
+        local,
+    );
+    let consent = Router::new()
+        .route(
+            "/api/chats/{id}/mcp-consent",
+            get(pending_mcp_call).merge(
+                post(resolve_mcp_call)
+                    .route_layer(DefaultBodyLimit::max(MCP_CONSENT_BODY))
+                    .route_layer(middleware::from_fn_with_state(
+                        token.clone(),
+                        mcp_same_origin,
+                    )),
+            ),
+        )
+        .route(
+            "/api/chats/{id}/mcp-consent/status",
+            get(mcp_consent_status),
+        )
+        .layer(admission.clone())
+        .layer(locality.clone())
+        // Also mark host, auth, method and extractor rejections as uncacheable.
+        .layer(middleware::from_fn(no_store));
     Router::new()
         .route("/api/voice", get(voice_available))
         .route(
@@ -103,14 +134,9 @@ pub fn router(
         .fallback_service(frontend)
         // The later layer runs first: a request from another site is refused before its
         // token is looked at.
-        .layer(middleware::from_fn_with_state(token.clone(), signed_in))
-        .layer(middleware::from_fn_with_state(
-            hosts
-                .iter()
-                .map(|h| h.to_ascii_lowercase())
-                .collect::<Arc<[String]>>(),
-            local,
-        ))
+        .layer(admission)
+        .layer(locality)
+        .merge(consent)
         .with_state(App {
             attach: Attach::new(chats.coding().clone()),
             chats,
@@ -198,6 +224,94 @@ fn known(host: &str, hosts: &[String]) -> bool {
     matches!(name.as_str(), "127.0.0.1" | "localhost" | "[::1]") || hosts.contains(&name)
 }
 
+async fn no_store(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+async fn mcp_same_origin(State(token): State<Token>, request: Request, next: Next) -> Response {
+    if check_mcp_origin(&request, &token).is_some() {
+        return next.run(request).await;
+    }
+    Failure::new(403, "forbidden", "Submit MCP consent from the same origin.").into_response()
+}
+
+fn check_mcp_origin(request: &Request, token: &Token) -> Option<()> {
+    // Covalent serves origin-form requests directly or behind a proxy that preserves Host.
+    // Do not accept an alternate request-target authority or trust forwarded headers.
+    if request.uri().authority().is_some() {
+        return None;
+    }
+    let headers = request.headers();
+    let fetch_site = single_header(headers, header::HeaderName::from_static("sec-fetch-site"))?;
+    if fetch_site.is_some_and(|site| site != "same-origin") {
+        return None;
+    }
+    let host = match single_header(headers, header::HOST)? {
+        Some(value) => Some(mcp_authority(value)?),
+        None => None,
+    };
+    if let Some(origin) = single_header(headers, header::ORIGIN)? {
+        let (host, port) = host?;
+        // The documented browser endpoints are direct HTTP on loopback and HTTPS on extra
+        // host names (TLS terminates at the proxy). Default ports are equivalent to explicit ones.
+        let (scheme, default_port) = if known(host.host(), &[]) {
+            ("http", 80)
+        } else {
+            ("https", 443)
+        };
+        let (origin_scheme, authority) = origin.split_once("://")?;
+        let (origin_host, origin_port) = mcp_authority(authority)?;
+        return (scheme.eq_ignore_ascii_case(origin_scheme)
+            && host.host().eq_ignore_ascii_case(origin_host.host())
+            && port.unwrap_or(default_port) == origin_port.unwrap_or(default_port))
+        .then_some(());
+    }
+    if host.is_some() && fetch_site == Some("same-origin") {
+        return Some(());
+    }
+    // An Origin-less API client can explicitly authenticate. A cookie alone is not enough.
+    let bearer = single_header(headers, header::AUTHORIZATION)??.strip_prefix("Bearer ")?;
+    token.matches(bearer).then_some(())
+}
+
+// The outer Option distinguishes a missing header from a malformed or ambiguous one.
+fn single_header(headers: &HeaderMap, name: header::HeaderName) -> Option<Option<&str>> {
+    let mut values = headers.get_all(name).iter();
+    let first = values.next().map(|value| value.to_str()).transpose().ok()?;
+    values.next().is_none().then_some(first)
+}
+
+fn mcp_authority(value: &str) -> Option<(Authority, Option<u16>)> {
+    let authority: Authority = value.parse().ok()?;
+    let host = authority.host();
+    if let Some(ip) = host.strip_prefix('[').and_then(|ip| ip.strip_suffix(']')) {
+        ip.parse::<std::net::Ipv6Addr>().ok()?;
+    } else if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+    {
+        return None;
+    }
+    // Authority can parse userinfo and a port which is empty or not a u16; neither is valid here.
+    let port = match value.strip_prefix(host)? {
+        "" => None,
+        suffix => {
+            let digits = suffix.strip_prefix(':')?;
+            if !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some(digits.parse().ok()?)
+        }
+    };
+    Some((authority, port))
+}
+
 #[derive(Deserialize)]
 struct SendBody {
     request_id: String,
@@ -238,7 +352,7 @@ where
 }
 
 async fn list(State(chats): State<Arc<Chats>>) -> impl IntoResponse {
-    blocking(move || Ok(json!({"chats": chats.list()?}))).await
+    blocking(move || Ok(json!({"chats": chats.list()?, "mcp_servers": chats.mcp_servers()}))).await
 }
 
 async fn coding_status(State(chats): State<Arc<Chats>>) -> impl IntoResponse {
@@ -315,6 +429,135 @@ async fn chat(State(chats): State<Arc<Chats>>, Path(id): Path<String>) -> impl I
         let (chat, messages) = chats.get(&id)?;
         let previews = chats.previews(&id);
         Ok(json!({"chat": chat, "messages": messages, "previews": previews}))
+    })
+    .await
+}
+
+// Native voice can run while the WebView is suspended. It only needs the status,
+// not the endpoint or arguments, and polling must not open a Session.
+async fn mcp_consent_status(
+    State(chats): State<Arc<Chats>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    blocking(move || {
+        Ok(json!({
+            "enabled": !chats.mcp_servers().is_empty(),
+            "pending": chats.mcp_review_pending(&id),
+        }))
+    })
+    .await
+}
+
+async fn pending_mcp_call(
+    State(chats): State<Arc<Chats>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    blocking(move || {
+        let pending = chats.pending_mcp_call(&id)?.map(|request| {
+            let call = request.call;
+            json!({
+                "approval": request.approval,
+                "call_id": call.call_id,
+                "server": call.server,
+                "endpoint": call.endpoint,
+                "auth_mode": call.auth_mode,
+                "tool": call.tool,
+                "revision": call.revision,
+                // Keep the validated payload's Rust JSON representation, not JS numbers.
+                "arguments_json": call.arguments.to_string(),
+            })
+        });
+        Ok(json!({"pending": pending}))
+    })
+    .await
+}
+
+// Untagged struct variants require JSON objects, not positional array forms. Specify the
+// nested wire shapes as well: the library's RunRef and SessionRef allow unknown fields.
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum McpConsentBody {
+    Object {
+        request_id: String,
+        approval: McpApprovalBody,
+        decision: String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum McpApprovalBody {
+    Object {
+        approval_id: String,
+        run: McpRunBody,
+        deadline_at_ms: u64,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum McpRunBody {
+    Object {
+        session: McpSessionBody,
+        run_id: String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum McpSessionBody {
+    Object {
+        session_id: String,
+        instance_id: String,
+    },
+}
+
+async fn resolve_mcp_call(
+    State(chats): State<Arc<Chats>>,
+    Path(id): Path<String>,
+    body: Result<Json<McpConsentBody>, axum::extract::rejection::JsonRejection>,
+) -> impl IntoResponse {
+    let invalid = || Failure::new(400, "invalid_argument", "Invalid MCP consent body.");
+    let Json(McpConsentBody::Object {
+        request_id,
+        approval,
+        decision,
+    }) = body.map_err(|error| {
+        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            Failure::new(413, "payload_too_large", "MCP consent body is too large.")
+        } else {
+            invalid()
+        }
+    })?;
+    let McpApprovalBody::Object {
+        approval_id,
+        run,
+        deadline_at_ms,
+    } = approval;
+    let McpRunBody::Object { session, run_id } = run;
+    let McpSessionBody::Object {
+        session_id,
+        instance_id,
+    } = session;
+    let approval = McpApprovalRef {
+        approval_id,
+        run: RunRef {
+            session: SessionRef {
+                session_id,
+                instance_id,
+            },
+            run_id,
+        },
+        deadline_at_ms,
+    };
+    let decision = match decision.as_str() {
+        "allow_once" => McpDecision::AllowOnce,
+        "deny" => McpDecision::Deny,
+        _ => return Err(invalid()),
+    };
+    blocking(move || {
+        let receipt = chats.resolve_mcp_call(&id, &request_id, &approval, decision)?;
+        Ok(json!({"receipt": receipt}))
     })
     .await
 }
@@ -399,9 +642,18 @@ async fn speak(
 ) -> Result<Response, Failure> {
     let voice = voice(&app)?;
     let (chats, chat, reply) = (app.chats.clone(), id.clone(), message.clone());
-    let found = tokio::task::spawn_blocking(move || chats.reply(&chat, &reply))
-        .await
-        .map_err(|e| Failure::new(500, "internal", format!("request worker failed: {e}")))??;
+    let found = tokio::task::spawn_blocking(move || {
+        if chats.mcp_review_pending(&chat) {
+            return Err(Failure::new(
+                409,
+                "mcp_consent_pending",
+                "Review the external tool call in chat before using voice.",
+            ));
+        }
+        chats.reply(&chat, &reply)
+    })
+    .await
+    .map_err(|e| Failure::new(500, "internal", format!("request worker failed: {e}")))??;
     if found == Reply::Ended {
         return Err(Failure::new(
             409,
@@ -680,6 +932,7 @@ mod tests {
             scripted: None,
             data: dir.into(),
             images: false,
+            mcp_servers: Vec::new(),
         }
     }
 
@@ -1561,7 +1814,7 @@ mod tests {
         assert!(!ids.iter().any(|id| id.starts_with("claude-")), "{models}");
         // Gemini has a key here and is still left out: its requests cannot carry web search.
         assert!(!ids.iter().any(|id| id.starts_with("gemini-")), "{models}");
-        assert_eq!(models["default"], "gpt-6.1-sol");
+        assert_eq!(models["default"], "gpt-6.2-sol");
         assert_eq!(models["default_effort"], "high");
         let newest = models["models"]
             .as_array()
@@ -1779,6 +2032,7 @@ mod tests {
                 sources: vec![],
                 images: vec![],
                 activity: vec![],
+                mcp_effect_unknown: false,
                 attachments: vec![],
                 has_coding_reply: false,
                 widget: None,
@@ -2472,6 +2726,7 @@ mod tests {
             sources: vec![],
             images: vec![],
             activity: vec![],
+            mcp_effect_unknown: false,
             attachments: vec![],
             has_coding_reply: false,
             widget: None,
@@ -2773,6 +3028,182 @@ mod tests {
             STANDARD.decode(SWATCH_PREVIEW).unwrap(),
             "view_image preview: {encoded}"
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_consent_checks_the_full_origin_and_disables_caching() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, chats) = app(dir.path(), &[]);
+        let router = router(
+            chats,
+            None,
+            &dir.path().join("web"),
+            &["mac.tail1234.ts.net".into()],
+            Token(TOKEN.into()),
+        );
+        let cookie = format!("covalent_token={TOKEN}");
+        let bearer = format!("Bearer {TOKEN}");
+        let body = mcp_consent_decision().to_string();
+        let cases: &[(&str, &[(&str, &str)], StatusCode)] = &[
+            (
+                "localhost:7420",
+                &[("origin", "http://localhost:7420")],
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "mac.tail1234.ts.net:443",
+                &[
+                    ("origin", "https://mac.tail1234.ts.net"),
+                    ("sec-fetch-site", "same-origin"),
+                ],
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "mac.tail1234.ts.net:443",
+                &[("origin", "https://mac.tail1234.ts.net:8443")],
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "[::1]:7420",
+                &[("origin", "http://[::1]:7420")],
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "localhost:7420",
+                &[("authorization", &bearer)],
+                StatusCode::NOT_FOUND,
+            ),
+            ("localhost:7420", &[], StatusCode::FORBIDDEN),
+            (
+                "localhost:7420",
+                &[("authorization", "Bearer wrong")],
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "localhost:7420",
+                &[("origin", "http://localhost:5173")],
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "localhost:7420",
+                &[
+                    ("origin", "https://localhost:7420"),
+                    ("x-forwarded-proto", "https"),
+                ],
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "localhost:7420",
+                &[("origin", "http://127.0.0.1:7420")],
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "localhost:7420",
+                &[("origin", "http://localhost:7420/")],
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "localhost:7420",
+                &[
+                    ("origin", "http://localhost:7420"),
+                    ("origin", "http://localhost:7420"),
+                ],
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "localhost:7420",
+                &[
+                    ("origin", "http://localhost:7420"),
+                    ("sec-fetch-site", "same-site"),
+                ],
+                StatusCode::FORBIDDEN,
+            ),
+        ];
+        for &(host, headers, status) in cases {
+            let mut request = Request::post("/api/chats/missing/mcp-consent")
+                .header("host", host)
+                .header("cookie", &cookie)
+                .header("content-type", "application/json");
+            for &(name, value) in headers {
+                request = request.header(name, value);
+            }
+            // A valid decision reaches the missing-chat error only after origin validation.
+            let response = router
+                .clone()
+                .oneshot(request.body(Body::from(body.clone())).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{host} {headers:?}");
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
+        for (request_headers, expected) in [
+            (&[][..], StatusCode::UNAUTHORIZED),
+            (&[("host", "elsewhere.example")][..], StatusCode::FORBIDDEN),
+        ] {
+            let (status, headers, _) =
+                fetch(&router, "/api/chats/missing/mcp-consent", request_headers).await;
+            assert_eq!(status, expected);
+            assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+
+            let (status, headers, _) = fetch(&router, "/api/chats", request_headers).await;
+            assert_eq!(status, expected);
+            assert!(!headers.contains_key(header::CACHE_CONTROL));
+        }
+    }
+
+    fn mcp_consent_decision() -> Value {
+        json!({
+            "request_id": "request",
+            "decision": "allow_once",
+            "approval": {
+                "approval_id": "approval",
+                "deadline_at_ms": 0,
+                "run": {
+                    "run_id": "run",
+                    "session": {"session_id": "missing", "instance_id": "instance"},
+                },
+            },
+        })
+    }
+
+    #[tokio::test]
+    async fn mcp_consent_caps_the_post_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = app(dir.path(), &[]);
+        for (size, status) in [
+            (MCP_CONSENT_BODY, StatusCode::NOT_FOUND),
+            (MCP_CONSENT_BODY + 1, StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            let mut body = mcp_consent_decision().to_string().into_bytes();
+            // Pad with legal JSON whitespace so only the byte limit differs.
+            body.resize(size, b' ');
+            let request = Request::post("/api/chats/missing/mcp-consent")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), status, "{size} bytes");
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_consent_rejects_extra_fields_in_nested_approval_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = app(dir.path(), &[]);
+        let path = "/api/chats/missing/mcp-consent";
+        let body = mcp_consent_decision();
+        assert_eq!(
+            call(&app, "POST", path, body.clone()).await.0,
+            StatusCode::NOT_FOUND,
+        );
+        for target in ["/approval/run", "/approval/run/session"] {
+            let mut malformed = body.clone();
+            malformed.pointer_mut(target).unwrap()["extra"] = json!(true);
+            let (status, error) = call(&app, "POST", path, malformed).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{target}");
+            assert_eq!(error["error"], "invalid_argument");
+        }
     }
 
     #[tokio::test]

@@ -14,6 +14,8 @@ type Props = {
   send: (text: string, context?: VoiceContext) => Promise<Reply | null>;
   onUtteranceStart: () => VoiceContext;
   pending: (replyId: string) => boolean;
+  /** False as soon as the parent closes voice, even before effect cleanup. */
+  allowed: () => boolean;
   cancel: (chatId: string) => void;
   /** searching is true while the reply being waited for searches the web. */
   searching: boolean;
@@ -39,7 +41,7 @@ function label(status: VoiceStatus | "starting", muted: boolean, searching: bool
 
 /** Voice is voice mode: it listens, sends what it hears as a message, and reads the reply aloud,
  *  until closed. The thread above shows the same conversation as text. */
-export function Voice({ send, pending, cancel, searching, onError, onClose, onUtteranceStart }: Props) {
+export function Voice({ send, pending, allowed, cancel, searching, onError, onClose, onUtteranceStart }: Props) {
   const [status, setStatus] = useState<VoiceStatus | "starting">("starting");
   const [muted, setMuted] = useState(false);
   const [paused, setPaused] = useState(false);
@@ -52,8 +54,8 @@ export function Voice({ send, pending, cancel, searching, onError, onClose, onUt
   mutedNow.current = muted;
   // Callbacks change on every render of the app; the loop always calls the latest ones.
   const utterance = useRef<VoiceContext | undefined>(undefined);
-  const latest = useRef({ send, pending, cancel, onError, onClose, onUtteranceStart });
-  latest.current = { send, pending, cancel, onError, onClose, onUtteranceStart };
+  const latest = useRef({ send, pending, allowed, cancel, onError, onClose, onUtteranceStart });
+  latest.current = { send, pending, allowed, cancel, onError, onClose, onUtteranceStart };
 
   useEffect(() => {
     let closed = false;
@@ -66,8 +68,10 @@ export function Voice({ send, pending, cancel, searching, onError, onClose, onUt
       transcribe: (audio) => listen.commit().catch(() => api.transcribe(wav(audio, RATE))),
       context: () => utterance.current,
       send: (text, context) => latest.current.send(text, context),
-      speak: (reply, onAudio) => play(api.speechUrl(reply.chatId, reply.replyId), onAudio, speakers),
-      pending: (replyId) => latest.current.pending(replyId),
+      speak: (reply, onAudio) => latest.current.allowed()
+        ? play(api.speechUrl(reply.chatId, reply.replyId), onAudio, speakers)
+        : { stop() {}, done: Promise.resolve() },
+      pending: (replyId) => latest.current.allowed() && latest.current.pending(replyId),
       cancel: (chatId) => latest.current.cancel(chatId),
       onStatus: setStatus,
       onError: (error) => latest.current.onError(describe(error)),
@@ -141,13 +145,15 @@ export function Voice({ send, pending, cancel, searching, onError, onClose, onUt
       // A pause this long ends a turn; shorter ones are a breath inside it.
       redemptionMs: 800,
       onSpeechStart: () => {
+        if (!latest.current.allowed()) return;
         utterance.current = latest.current.onUtteranceStart();
         listen.start();
       },
-      onSpeechRealStart: () => voice.speechStarted(),
+      onSpeechRealStart: () => { if (latest.current.allowed()) voice.speechStarted(); },
       onVADMisfire: () => listen.discard(),
-      onSpeechEnd: (audio) => void voice.heard(audio),
+      onSpeechEnd: (audio) => { if (latest.current.allowed()) void voice.heard(audio); },
       onFrameProcessed: (probabilities, frame) => {
+        if (!latest.current.allowed()) return;
         listen.frame(frame);
         setLevel(probabilities.isSpeech);
       },

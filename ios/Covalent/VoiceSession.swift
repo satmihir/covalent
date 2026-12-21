@@ -17,7 +17,7 @@ final class VoiceSession {
             // A reply's echo can be as loud in the microphone as the user, so loudness cannot
             // tell them apart. While a reply plays the microphone is muted, and iOS, which
             // cancels the echo, says when the user speaks over it.
-            guard (status == .speaking) != (oldValue == .speaking) else { return }
+            guard audioOpened, (status == .speaking) != (oldValue == .speaking) else { return }
             engine.inputNode.isVoiceProcessingInputMuted = status == .speaking
         }
     }
@@ -34,6 +34,10 @@ final class VoiceSession {
     private var loop: VoiceLoop?
     private var listen: Listen?
     private var observers: [NSObjectProtocol] = []
+    private var startup: Task<Void, Never>?
+    private var review: VoiceReview?
+    private var reviewWatcher: Task<Void, Never>?
+    private var audioOpened = false
     /// starts counts starts and stops, so a start overtaken by either gives up.
     private var starts = 0
     /// ended is told each time voice mode ends, with the reason when something failed.
@@ -46,12 +50,32 @@ final class VoiceSession {
         commonFormat: .pcmFormatFloat32, sampleRate: Server.speechRate, channels: 1,
         interleaved: false)!
 
-    /// Start opens the microphone and speaker and begins listening, talking in the given chat.
-    /// When it cannot, voice mode ends with the reason.
-    func start(server: Server, chatId: String) async {
+    /// Reserve the start synchronously: a newer bridge message can stop it even while WebKit
+    /// is retrieving cookies for the native requests.
+    func start(server: Server, chatId: String, cookies: @escaping @MainActor () async -> [HTTPCookie]) {
         close()
         let start = starts
         status = .starting
+        startup = Task { [weak self] in
+            let cookies = await cookies()
+            guard let self, self.starts == start else { return }
+            let host = server.base.host()?.lowercased()
+            for cookie in cookies where cookie.domain == host {
+                HTTPCookieStorage.shared.setCookie(cookie)
+            }
+            await openVoice(server: server, chatId: chatId, start: start)
+        }
+    }
+
+    private func openVoice(server: Server, chatId: String, start: Int) async {
+        let review = VoiceReview(
+            status: { try await server.mcpConsentStatus(chatId: chatId) },
+            onEnd: { [weak self] reason in
+                guard let self, self.starts == start else { return }
+                if let reason { fail(reason) } else { stop() }
+            })
+        self.review = review
+        guard await review.allowsVoice() else { return }
         let allowed = await AVAudioApplication.requestRecordPermission()
         guard start == starts else { return }
         guard allowed else {
@@ -63,26 +87,40 @@ final class VoiceSession {
             guard available else {
                 return fail("Covalent's voice is off: start it with OPENAI_API_KEY set.")
             }
+            // Permission prompts and the availability check can outlast an earlier clear status.
+            guard await review.allowsVoice(), start == starts else { return }
+            audioOpened = true
             try open()
             let listen = Listen(url: server.listen)
             self.listen = listen
             loop = VoiceLoop(
                 .init(
-                    transcribe: { audio in
+                    transcribe: { [weak self] audio in
                         // The words streamed while speaking come sooner; a turn that could not
-                        // be streamed is sent whole.
+                        // be streamed is sent whole, unless voice stopped in the meantime.
                         if let words = try? await listen.commit() { return words }
+                        guard !review.isClosed, let self, status != .paused else { throw CancellationError() }
                         return try await server.transcribe(wav: wav(audio, rate: 16000))
                     },
-                    send: { try await server.send(chatId: chatId, text: $0) },
+                    send: { text in
+                        do { return try await server.send(chatId: chatId, text: text) }
+                        catch {
+                            review.handleRefusal(error)
+                            throw error
+                        }
+                    },
                     speak: { [unowned self] in speak(server.speech($0), onAudio: $1) },
                     // A reply that can't be asked about is treated as finished.
                     pending: { (try? await server.pending($0)) ?? false },
-                    cancel: { reply in Task { try? await server.cancel(chatId: reply.chatId) } },
+                    allowsVoice: { await review.allowsVoice() },
+                    cancel: { reply in try? await server.cancel(chatId: reply.chatId) },
                     onStatus: { [unowned self] in show($0) },
-                    onError: { [unowned self] in error = $0.localizedDescription }
+                    onError: { [unowned self] error in
+                        if !review.handleRefusal(error) { self.error = error.localizedDescription }
+                    }
                 ))
             status = .listening
+            reviewWatcher = Task { await review.watch() }
         } catch {
             guard start == starts else { return }
             fail(error.localizedDescription)
@@ -91,6 +129,7 @@ final class VoiceSession {
 
     /// Stop ends voice mode; a reply still being written finishes as text.
     func stop() {
+        guard status != .off else { return }
         close()
         ended(nil)
     }
@@ -101,18 +140,28 @@ final class VoiceSession {
     }
 
     /// Close lets go of the microphone, the speaker and the turn in hand.
-    private func close() {
+    func close() {
         starts += 1
+        startup?.cancel()
+        startup = nil
+        review?.close()
+        review = nil
+        reviewWatcher?.cancel()
+        reviewWatcher = nil
         loop?.close()
         loop = nil
         listen?.close()
         listen = nil
-        player.stop()
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-        observers.forEach(NotificationCenter.default.removeObserver)
-        observers = []
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if audioOpened {
+            if status == .speaking { engine.inputNode.isVoiceProcessingInputMuted = false }
+            player.stop()
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+            observers.forEach(NotificationCenter.default.removeObserver)
+            observers = []
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            audioOpened = false
+        }
         detector = SpeechDetector(rate: 16000)
         level = -100
         muted = false
@@ -141,9 +190,13 @@ final class VoiceSession {
             .playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetoothHFP])
         try session.setActive(true)
         try engine.inputNode.setVoiceProcessingEnabled(true)
+        let start = starts
         _ = engine.inputNode.setMutedSpeechActivityEventListener { [weak self] event in
             guard event == .started else { return }
-            Task { @MainActor in self?.spokeOver() }
+            Task { @MainActor in
+                guard let self, self.starts == start else { return }
+                self.spokeOver()
+            }
         }
         if player.engine == nil { engine.attach(player) }
         engine.connect(player, to: engine.mainMixerNode, format: Self.said)
@@ -155,14 +208,20 @@ final class VoiceSession {
             ) { [weak self] note in
                 let began = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt)
                     == AVAudioSession.InterruptionType.began.rawValue
-                Task { @MainActor in self?.interrupted(began: began) }
+                Task { @MainActor in
+                    guard let self, self.starts == start else { return }
+                    self.interrupted(began: began)
+                }
             },
             // The engine stops itself when the audio route or format changes, such as when
             // AirPods connect, and stays stopped until started again.
             center.addObserver(
                 forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
             ) { [weak self] _ in
-                Task { @MainActor in self?.reconfigured() }
+                Task { @MainActor in
+                    guard let self, self.starts == start else { return }
+                    self.reconfigured()
+                }
             },
         ]
     }
@@ -177,9 +236,13 @@ final class VoiceSession {
             throw Server.Failure(message: "The microphone's format can't be converted.")
         }
         converter.downmix = true
+        let start = starts
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
             let frame = Self.convert(buffer, with: converter)
-            Task { @MainActor in self?.hear(frame) }
+            Task { @MainActor in
+                guard let self, self.starts == start else { return }
+                self.hear(frame)
+            }
         }
         engine.prepare()
         try engine.start()
@@ -191,7 +254,7 @@ final class VoiceSession {
 
     /// Reconfigured restarts the engine after the system stopped it for a route change.
     private func reconfigured() {
-        guard status != .off, status != .paused else { return }
+        guard audioOpened, status != .paused else { return }
         do {
             try run()
         } catch {
@@ -221,7 +284,7 @@ final class VoiceSession {
     }
 
     private func hear(_ frame: [Float]) {
-        guard status != .off, status != .paused, !muted, !frame.isEmpty else { return }
+        guard let loop, status != .paused, !muted, !frame.isEmpty else { return }
         level = SpeechDetector.level(frame)
         // While a turn is being streamed, each frame goes to Covalent as it is heard. The frame
         // that starts a turn goes with the rest of what the detector heard of it.
@@ -229,10 +292,13 @@ final class VoiceSession {
         for event in detector.feed(frame) {
             switch event {
             case .started:
-                loop?.speechStarted()
+                loop.speechStarted()
                 listen?.start(detector.utterance)
             case .ended(let utterance):
-                Task { await loop?.heard(utterance) }
+                Task { [weak self] in
+                    guard let self, self.loop === loop, status != .paused else { return }
+                    await loop.heard(utterance)
+                }
             }
         }
     }
@@ -292,7 +358,7 @@ final class VoiceSession {
 
     /// Interrupted pauses voice mode for a call or Siri and resumes it afterwards.
     private func interrupted(began: Bool) {
-        guard status != .off else { return }
+        guard audioOpened else { return }
         guard began else { return resume() }
         loop?.pause()
         listen?.discard()
@@ -303,13 +369,17 @@ final class VoiceSession {
     /// Resume takes the microphone back after a pause. iOS does not always say when a pause
     /// is over, so the bar offers it too.
     func resume() {
-        guard status == .paused else { return }
-        do {
-            try AVAudioSession.sharedInstance().setActive(true)
-            try run()
-            status = .listening
-        } catch {
-            fail("Voice mode could not resume: \(error.localizedDescription)")
+        guard status == .paused, let review else { return }
+        let start = starts
+        Task { [weak self] in
+            guard await review.allowsVoice(), let self, start == starts, status == .paused else { return }
+            do {
+                try AVAudioSession.sharedInstance().setActive(true)
+                try run()
+                status = .listening
+            } catch {
+                fail("Voice mode could not resume: \(error.localizedDescription)")
+            }
         }
     }
 }
