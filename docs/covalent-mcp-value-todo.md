@@ -1,16 +1,55 @@
 # MCP value: TODO
 
 Findings: [covalent-mcp-value-analysis.md](covalent-mcp-value-analysis.md).
-Check items off as they land. `<- ACTIVE` marks the current one.
+Check items off as they land. `<- ACTIVE` marks the current one. Leak numbers
+refer to "Where value leaks today" in the findings.
+
+## Done
 
 - [x] Pull latest Covalent, read re:agent MCP client and Covalent wiring
 - [x] Write up design, build and value leaks
-- [ ] Owner picks direction: which levers, Covalent only or re:agent too  `<- ACTIVE`
+- [x] Owner picked direction: prompt and step tax together, re:agent in scope
+- [x] Covalent prompt: MCP section when servers are selected (leak 1).
+      New chats only: a Session's instructions are fixed when it opens
+- [x] re:agent: operator `description` per server in `mcp.json`, declared
+      beside the alias in `mcp_list`, so reopened chats see it too (leak 1)
+- [x] re:agent: stable revisions. Bound to the opening and to the shown
+      description and schema, survive catalog refresh, a call refreshes an
+      aging catalog instead of failing stale (leak 2)
+
+## Covalent
+
+- [ ] Owner: review and merge re:agent branch
+      `claude/mcp-notes-and-stable-revisions` (two commits)  `<- ACTIVE`
+- [ ] Bump re:agent once that merges (skill: `bump-reagent`). In the same
+      change, document `description` in the README's MCP section
+- [ ] Activity rows show alias and tool name, never arguments (leak 5)
+- [ ] Voice path through review: native approve sheet, or a spoken
+      "needs your approval on screen" before going quiet (leak 4)
+- [ ] MCP panel shows each server's operator note (needs a re:agent API)
+- [ ] Milestone 4 of the MCP plan: live LAN verification (leak 9)
+
+## re:agent
+
+- [ ] Pre-existing, unrelated: `agents::context::tests::sharing_admission_
+      matches_prepublication_bytes_at_each_window_boundary` fails on untouched
+      `main` (`2959a58`) in the cloud container. Check whether it fails locally
+- [ ] Revisions across openings: today a restart, model switch or per-chat
+      toggle still costs one describe per tool. Decide whether to drop the
+      opening binding
+- [ ] Batches made only of registered reads (leak 3, design first)
+- [ ] Collapse list and describe for small catalogs (leak 2, design first)
+- [ ] Scoped sticky approval: this tool, this chat (leak 4, design first)
+- [ ] More result kinds: several images, resource text (leak 6)
+- [ ] Keep-alive per server (leak 8)
+- [ ] stdio or OAuth transport, only if a wanted server needs it (leak 7)
+
+## Owner, no code
+
 - [ ] Inventory the live `mcp.json`: servers, tools, registered reads
-- [ ] Prompt: MCP section when servers are enabled
-- [ ] Prompt: operator-authored per-server blurbs
-- [ ] Activity rows show alias and tool name
-- [ ] Voice path through review
-- [ ] Milestone 4: live LAN verification
-- [ ] re:agent: stable revisions (design first)
-- [ ] re:agent: batch registered reads (design first)
+- [ ] Register every genuinely safe read in `read_only_tools`
+- [ ] Rename aliases for what they do
+- [ ] Write a `description` per server after the re:agent bump
+- [ ] Shape owned servers for this client: coarse tools, strong first 512
+      bytes of description, compact text, one image per result
+- [ ] Decide: is voice the main MCP surface, or the chat thread?

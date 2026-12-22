@@ -1,7 +1,8 @@
 # MCP in Covalent and re:agent: how it works and where value leaks
 
-Status: analysis only, no code changed. Read against Covalent `ff2909d` and
-re:agent `e58f015` (the pinned rev). Companion to
+Status: analysis of Covalent `ff2909d` and re:agent `e58f015` (the pinned
+rev). Since then leaks 1 and 2 have fixes in flight, see "Changes made" at the
+end. Everything above that section describes the pinned behaviour. Companion to
 [covalent-mcp-plan.md](covalent-mcp-plan.md) and re:agent's
 `docs/design/mcp-client.md`. Next steps live in
 [covalent-mcp-value-todo.md](covalent-mcp-value-todo.md).
@@ -160,3 +161,28 @@ Ordered by how much I think each one costs in practice.
   are registered reads?
 - Is voice the main surface for MCP, or the chat thread?
 - Is changing re:agent on the table, or should this round stay in Covalent?
+
+## Changes made
+
+Covalent, this branch:
+
+- `src/chats.rs` adds an MCP section to the instructions of new chats when
+  the operator has selected servers. It names no server, because a chat's
+  instructions are fixed at open and servers can be toggled later.
+
+re:agent, branch `claude/mcp-notes-and-stable-revisions`, not merged or pinned:
+
+- **Operator description.** Optional `description` per server in `mcp.json`,
+  one line, at most 200 bytes. Declared beside the alias in `mcp_list`, so it
+  reaches every opening including old chats. Server-supplied text still never
+  enters declarations.
+- **Stable revisions.** A revision is now a hash of a per-opening key plus the
+  exact description and schema shown to the model. `mcp_call` refreshes a
+  catalog that is missing or within 150 seconds of expiry, then checks the
+  revision. Unchanged tool: the call proceeds. Changed tool: `mcp_stale`
+  before review or send. No description yet in this opening: `mcp_stale`
+  with no connection. Reset and workspace switch still retire every revision.
+  Net effect: later turns cost one model step per call instead of two or three.
+
+What did not change: consent, the solo-call rule, the transport, result
+limits, and the rule that a new opening needs a new description.
