@@ -32,8 +32,9 @@ refer to "Where value leaks today" in the findings.
 
 ## re:agent
 
-- [ ] Pre-existing, unrelated: one `agents::context` test fails on untouched
-      `main` (`2959a58`) in the cloud container. Check whether it fails locally:
+- [ ] Low priority, unrelated: one `agents::context` test fails in the cloud
+      container on untouched `main` (`2959a58`) but passes in CI on Linux and
+      macOS, so it depends on the environment:
       `sharing_admission_matches_prepublication_bytes_at_each_window_boundary`
 - [ ] Revisions across openings: today a restart, model switch or per-chat
       toggle still costs one describe per tool. Decide whether to drop the
