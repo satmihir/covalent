@@ -1,5 +1,6 @@
 use super::*;
 use crate::store::Store;
+use reagent::session_api::HostToolCall;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
@@ -52,6 +53,7 @@ case "$*" in
   --bg*)
     printf '%s\n' launch >> "$HOME/calls"
     if [ ! -f "$HOME/trusted" ]; then printf 'Workspace not trusted. Run `claude` in %s once and accept the trust prompt, then retry.\n' "$PWD" >&2; exit 1; fi
+    printf '%s\000' "$@" > "$HOME/launch-argv"
     printf '%s\n' "$3" > "$HOME/label"
     printf '%s' "${11}" > "$HOME/prompt"
     pwd -P > "$HOME/cwd"
@@ -196,6 +198,53 @@ impl Fixture {
     }
     fn worktree(&self) -> PathBuf {
         repos::worktree_path(&self.data, "me", "repo", "ship-it")
+    }
+}
+
+#[test]
+fn session_start_forwards_exact_claude_5_6_launch_arguments() {
+    let task = "Fix login.\nDo not open a pull request.";
+    let prompt = format!("{task}\n\n{NOTE}");
+    for model in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+        for effort in ["low", "medium", "high", "xhigh", "max"] {
+            let f = Fixture::new();
+            f.write("trusted", "");
+            let n = f.native();
+            let coding = crate::coding::Coding::with_native_fixture(f.data.clone(), n.clone());
+            let (started, _) = crate::tools::answer(
+                &coding,
+                &HostToolCall {
+                    name: "session_start".into(),
+                    arguments: json!({
+                        "repo": "me/repo", "name": "ship-it", "task": task,
+                        "backend": "claude-code", "model": model, "effort": effort,
+                    }),
+                    cancelled: Default::default(),
+                },
+            );
+            assert!(started.ok, "{model}/{effort}: {}", started.message);
+            assert_eq!(f.calls(), "launch\n", "{model}/{effort}");
+            let session = f.row(&n);
+            let argv = fs::read_to_string(f.home.join("launch-argv")).unwrap();
+            let args: Vec<_> = argv.strip_suffix('\0').unwrap().split('\0').collect();
+            assert_eq!(
+                args,
+                [
+                    "--bg",
+                    "--name",
+                    &session.label,
+                    "--model",
+                    model,
+                    "--effort",
+                    effort,
+                    "--settings",
+                    r#"{"env":{"PATH":"/usr/bin:/bin:/usr/sbin:/sbin"}}"#,
+                    "--",
+                    &prompt,
+                ],
+                "{model}/{effort}"
+            );
+        }
     }
 }
 

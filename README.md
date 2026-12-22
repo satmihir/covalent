@@ -425,6 +425,15 @@ request [Claude Code](#claude-code), the chat uses re:agent. Its read-only
   switching models or backends. Claude Code still needs its own explicit
   model and effort.
 
+Claude Opus 5.6 (`claude-opus-5-6`) and Sonnet 5.6 (`claude-sonnet-5-6`)
+require a re:agent build with those entries in its catalog. The same catalog
+feeds the chat model picker and the re:agent session settings; Covalent won't
+offer either model with an older build. Both use `low`, `medium`, `high`,
+`xhigh` or `max`, with `medium` as their own default. This does not change the
+default model or the settings of existing sessions. See Anthropic's [model
+IDs](https://platform.claude.com/docs/en/about-claude/models/overview) and
+[effort levels](https://platform.claude.com/docs/en/build-with-claude/effort).
+
 Before starting, the chat clarifies the repository if necessary, proposes a
 branch and reads back the backend, repository, branch, resolved model and
 effort, task and pull request decision. Confirm to start or correct the plan.
@@ -546,11 +555,14 @@ In a **new chat**, explicitly ask to use Claude Code for a coding task. Asking
 for a Claude model alone does not select this backend. The chat confirms the
 backend, repository, branch, model, effort, task and pull request intent before
 starting. Claude Code has its own model names: `fable`, `opus`, `sonnet` or
-`haiku` for the newest of a family, or a full Claude model ID, with an effort
-of `low`, `medium`, `high`, `xhigh` or `max`. The chat's model picker and
-re:agent's catalog do not apply. The session's commands run with the `PATH`
-Covalent itself was started with, as re:agent sessions' commands do. Existing
-chats keep their saved instructions and tool schemas. A chat that predates
+`haiku` for the newest of a family, or a full Claude model ID. To pin Opus or
+Sonnet to 5.6, choose `claude-opus-5-6` or `claude-sonnet-5-6` explicitly with
+[any of the five effort levels](https://code.claude.com/docs/en/model-config#adjust-effort-level):
+`low`, `medium`, `high`, `xhigh` or `max`. Those models require [Claude Code
+2.1.354 or later](https://code.claude.com/docs/en/model-config). The chat model
+picker and re:agent catalog do not apply. The session's commands run with the
+`PATH` Covalent itself was started with, as re:agent sessions' commands do.
+Existing chats keep their saved instructions and tool schemas. A chat that predates
 this backend cannot discover or control its sessions, and one opened before
 follow-ups were supported still believes they are not; use a new chat. If
 Covalent cannot verify a saved tool schema, it refuses coding-session changes
