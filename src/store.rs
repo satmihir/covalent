@@ -27,6 +27,7 @@ pub struct Chat {
     pub archived_at_ms: Option<i64>,
     /// workspace names the chat's folder under `workspaces/`; chats made before folders have none.
     pub workspace: Option<String>,
+    pub mcp_disabled: Vec<String>,
 }
 
 /// Image is one picture a reply made: a path in the chat's folder, or the file name of a
@@ -359,6 +360,7 @@ impl Store {
             ("messages", "sources", "TEXT"),
             ("messages", "images", "TEXT"),
             ("chats", "workspace", "TEXT"),
+            ("chats", "mcp_disabled", "TEXT NOT NULL DEFAULT '[]'"),
             ("messages", "activity", "TEXT"),
             ("messages", "attachments", "TEXT"),
             (
@@ -435,6 +437,7 @@ impl Store {
     }
 
     /// Create_chat records a new untitled chat and the name of its folder.
+    #[cfg(test)]
     pub fn create_chat(
         &self,
         id: &str,
@@ -443,10 +446,23 @@ impl Store {
         workspace: Option<&str>,
         now_ms: i64,
     ) -> rusqlite::Result<Chat> {
+        self.create_chat_with_mcp(id, model, effort, workspace, now_ms, vec![])
+    }
+
+    pub fn create_chat_with_mcp(
+        &self,
+        id: &str,
+        model: &str,
+        effort: &str,
+        workspace: Option<&str>,
+        now_ms: i64,
+        disabled: Vec<String>,
+    ) -> rusqlite::Result<Chat> {
+        let aliases = serde_json::to_string(&disabled).unwrap();
         self.conn.execute(
-            "INSERT INTO chats (id, model, effort, workspace, created_at_ms, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-            params![id, model, effort, workspace, now_ms],
+            "INSERT INTO chats (id, model, effort, workspace, created_at_ms, updated_at_ms, mcp_disabled)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
+            params![id, model, effort, workspace, now_ms, aliases],
         )?;
         Ok(Chat {
             id: id.into(),
@@ -457,7 +473,16 @@ impl Store {
             effort: Some(effort.into()),
             archived_at_ms: None,
             workspace: workspace.map(str::to_owned),
+            mcp_disabled: disabled,
         })
+    }
+
+    pub fn set_mcp_disabled(&self, id: &str, disabled: &[String]) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE chats SET mcp_disabled = ?2 WHERE id = ?1",
+            params![id, serde_json::to_string(disabled).unwrap()],
+        )?;
+        Ok(())
     }
 
     /// Set_model records the model and reasoning effort a chat's Session now runs at.
@@ -1569,7 +1594,13 @@ fn insert_message(conn: &Connection, m: &Message) -> rusqlite::Result<()> {
 }
 
 fn chat(row: &Row) -> rusqlite::Result<Chat> {
+    // Never silently re-enable servers if the saved selection is corrupt.
+    let index = row.as_ref().column_index("mcp_disabled")?;
+    let mcp_disabled = serde_json::from_str(&row.get::<_, String>(index)?).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(e))
+    })?;
     Ok(Chat {
+        mcp_disabled,
         id: row.get("id")?,
         title: row.get("title")?,
         created_at_ms: row.get("created_at_ms")?,

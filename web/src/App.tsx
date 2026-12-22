@@ -24,6 +24,7 @@ import { Files } from "./Files";
 import { nativeApp, VOICE_ENDED } from "./nativeApp";
 import { touched } from "./fileView";
 import { FolderIcon, Logo, MenuIcon, NewChatIcon, SidebarIcon } from "./icons";
+import { disclosure, McpServers, useMcpNotice } from "./McpServers";
 import { ModelPicker } from "./ModelPicker";
 import { emptyConsent, McpConsentState } from "./mcpConsent";
 import type { Choice } from "./modelGrid";
@@ -75,6 +76,23 @@ export function App() {
   const [chats, setChats] = useState<Chat[]>([]);
   // null until the first successful chat bootstrap; older servers may omit the aliases.
   const [mcpServers, setMcpServers] = useState<string[] | null>(null);
+  const [newDisabled, setNewDisabled] = useState<string[]>([]);
+  const [mcpOpen, setMcpOpen] = useState(false);
+  const [mcpError, setMcpError] = useState<string | null>(null);
+  const mcpButton = useRef<HTMLButtonElement>(null);
+  const dismissMcp = useMcpNotice(mcpServers);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const settingsRevision = useRef(0);
+  // Preserve events received while a snapshot or settings response was in flight.
+  const mcpRevision = useRef(0);
+  const mcpUpdates = useRef(new Map<string, { revision: number; disabled: string[] }>());
+  const mergeMcp = useCallback(() => {
+    const revision = mcpRevision.current;
+    return (chat: Chat) => {
+      const update = mcpUpdates.current.get(chat.id);
+      return update && update.revision > revision ? { ...chat, mcp_disabled: update.disabled } : chat;
+    };
+  }, []);
   const bootstrapping = mcpServers === null;
   const mcpConfigured = useRef(false);
   const [chatId, setChatId] = useState<string | null>(idFromPath);
@@ -218,6 +236,9 @@ export function App() {
       setMessages([]);
       setReadyChat(null);
       setOpenChat(null);
+      setNewDisabled([]);
+      setMcpOpen(false);
+      setMcpError(null);
       showPreviews({});
       setNotice(null);
       closeSidebar();
@@ -234,6 +255,8 @@ export function App() {
       const epoch = connectionEpoch.current;
       const target = selection.current;
       try {
+        const revision = settingsRevision.current;
+        const merge = mergeMcp();
         const snapshot = await api.chat(id);
         if (current.current !== id || selection.current !== target) return null;
         if (snapshot.chat.archived_at_ms != null) {
@@ -245,7 +268,8 @@ export function App() {
           }
           if (mcpConfigured.current) void consent.refresh();
         }
-        setOpenChat(snapshot.chat);
+        // A read started before a settings write must not undo its response.
+        if (revision === settingsRevision.current) setOpenChat(merge(snapshot.chat));
         setMessages((list) => reconcile(snapshot.messages, list, id));
         showPreviews(snapshot.previews);
         if (connected.current && epoch === connectionEpoch.current) setReadyChat(id);
@@ -255,7 +279,7 @@ export function App() {
         return null;
       }
     },
-    [closeVoiceMode, consent, showPreviews],
+    [closeVoiceMode, consent, mergeMcp, showPreviews],
   );
 
   const refreshedConflicts = useRef(new Set<string>());
@@ -311,6 +335,7 @@ export function App() {
   );
 
   const refreshChats = useCallback(async () => {
+    const merge = mergeMcp();
     const { chats, mcp_servers } = await api.chats();
     if (!Array.isArray(chats) || (mcp_servers !== undefined && (!Array.isArray(mcp_servers) || mcp_servers.some((alias) => typeof alias !== "string")))) {
       throw new Error("Could not load chat settings.");
@@ -318,11 +343,11 @@ export function App() {
     const enabled = !!mcp_servers?.length;
     const newlyEnabled = enabled && !mcpConfigured.current;
     mcpConfigured.current = enabled;
-    setChats(chats);
+    setChats(chats.map(merge));
     setMcpServers(mcp_servers ?? []);
     // An existing chat may already be waiting for approval when this page opens.
     if (newlyEnabled) void consent.refresh(true, true);
-  }, [consent]);
+  }, [consent, mergeMcp]);
 
   const resync = useCallback(() => {
     connectionEpoch.current++;
@@ -419,6 +444,12 @@ export function App() {
         }
       } else if (event.type === "coding_status") {
         void refreshCodingStatus();
+      } else if (event.type === "mcp_servers") {
+        const { chat_id, mcp_disabled } = event;
+        mcpUpdates.current.set(chat_id, { revision: ++mcpRevision.current, disabled: mcp_disabled });
+        const update = (chat: Chat) => chat.id === chat_id ? { ...chat, mcp_disabled } : chat;
+        setChats((list) => list.map(update));
+        setOpenChat((chat) => chat && update(chat));
       } else if (event.type === "mcp_consent") {
         if (event.chat_id === current.current && typeof event.pending === "boolean") void consent.refresh(true, event.pending);
       } else {
@@ -452,7 +483,8 @@ export function App() {
     if (current.current) return current.current;
     const epoch = connectionEpoch.current;
     const target = selection.current;
-    const chat = await api.create(newChoice?.model ?? null, newChoice?.effort ?? null);
+    const merge = mergeMcp();
+    const chat = merge(await api.create(newChoice?.model ?? null, newChoice?.effort ?? null, newDisabled.length ? newDisabled : undefined));
     setChats((list) => [chat, ...list]);
     if (selection.current !== target || current.current) throw new Error("The active chat changed.");
     // A chat made while events are arriving starts empty and in step: there is no snapshot to wait for.
@@ -472,7 +504,7 @@ export function App() {
     spoken = false,
     { files = [], paths = [], binding = draftBinding.current }: { files?: File[]; paths?: string[]; binding?: { chatId: string | null; id: string | null } | null } = {},
   ): Promise<Reply | null> => {
-    if (bootstrapping || consent.view.blocked || (spoken && !voiceAllowed())) return null;
+    if (settingsPending || consent.view.blocked || (spoken && !voiceAllowed())) return null;
     const selected = selection.current;
     // VoiceLoop owns concurrent utterances and barge-in; do not serialize its sends.
     if (!spoken && sendLock.current) return null;
@@ -493,6 +525,7 @@ export function App() {
       setNotice({ text: "Reconnect and synchronize the conversation before sending this answer.", tone: "error" });
       return null;
     }
+    if (showMcpDisclosure) dismissMcp();
     const requestId = replay ? prior.requestId : crypto.randomUUID();
     if (binary) typedAttempt.current = { chatId: current.current, text, spoken, binding: target.id, requestId };
     if (!spoken) {
@@ -572,12 +605,14 @@ export function App() {
   };
 
   const startVoiceMode = async () => {
-    if (bootstrapping || consent.view.blocked || voiceOpen.current) return;
+    if (settingsPending || consent.view.blocked || voiceOpen.current) return;
     const selected = selection.current;
     stopSpeaking();
     setNotice(null);
     setVoiceReply(null);
+    if (showMcpDisclosure) dismissMcp();
     if (nativeApp) {
+      setSavingSettings(true);
       // The app talks in a chat that exists, so a new one is created before it starts.
       try {
         const id = await openedChat();
@@ -586,6 +621,8 @@ export function App() {
       } catch (error) {
         if (selection.current === selected) setNotice({ text: describe(error), tone: "error" });
         return;
+      } finally {
+        setSavingSettings(false);
       }
     }
     voiceOpen.current = true;
@@ -599,19 +636,24 @@ export function App() {
       remember(choice);
       return;
     }
-    if (consent.view.blocked) return;
+    if (consent.view.blocked || savingSettings) return;
+    setSavingSettings(true);
     const selected = selection.current;
     try {
-      const chat = await api.switchModel(chatId, model, effort);
+      const merge = mergeMcp();
+      const chat = merge(await api.switchModel(chatId, model, effort));
       remember(choice);
       if (current.current === chatId && selection.current === selected) {
         consent.select(chatId);
         if (mcpConfigured.current) void consent.refresh(true, true);
+        settingsRevision.current++;
         setOpenChat(chat);
       }
       setChats((list) => list.map((c) => (c.id === chat.id ? chat : c)));
     } catch (error) {
       setNotice({ text: describe(error), tone: "error" });
+    } finally {
+      setSavingSettings(false);
     }
   };
 
@@ -686,7 +728,38 @@ export function App() {
   const title = chats.find((c) => c.id === chatId)?.title ?? openChat?.title;
   const empty = !chatId && messages.length === 0;
   const archived = openChat?.archived_at_ms != null;
-  const showMcpDisclosure = !archived && !!mcpServers?.length;
+  const settingsPending = bootstrapping || savingSettings || (!!mcpServers?.length && !!chatId && !openChat);
+  const showMcp = !archived && !!mcpServers?.length && (!chatId || !!openChat);
+  const disabledServers = chatId ? openChat?.mcp_disabled ?? [] : newDisabled;
+  const enabledServers = mcpServers?.filter((alias) => !disabledServers.includes(alias)) ?? [];
+  const showMcpDisclosure = showMcp && enabledServers.length > 0 && !!dismissMcp;
+  const mcpBusy = settingsPending || running || sending || voiceMode || mcpView.blocked;
+  const toggleMcp = async (server: string, enabled: boolean) => {
+    if (mcpBusy || sendLock.current || consent.view.blocked || current.current !== chatId) return;
+    if (!chatId) {
+      setNewDisabled(enabled ? newDisabled.filter((alias) => alias !== server) : [...newDisabled, server]);
+      return;
+    }
+    setSavingSettings(true);
+    setMcpError(null);
+    try {
+      const merge = mergeMcp();
+      const chat = merge(await api.setMcpServer(chatId, server, enabled));
+      if (chat.id !== chatId) throw new Error("Could not verify MCP settings.");
+      if (current.current === chatId) {
+        settingsRevision.current++;
+        setOpenChat(chat);
+      }
+      setChats((list) => list.map((c) => c.id === chat.id ? chat : c));
+    } catch (error) {
+      if (current.current === chatId) {
+        setMcpError(describe(error));
+        await load(chatId);
+      }
+    } finally {
+      setSavingSettings(false);
+    }
+  };
   const checkMcp = !!chatId && !archived && ((!!mcpServers?.length && running) || mcpView.blocked || !!mcpView.attempt);
   useEffect(() => {
     if (!checkMcp) return;
@@ -698,7 +771,7 @@ export function App() {
     : mcpView.blocked ? "Review the MCP tool call before answering."
     : voiceMode ? (messages.some((m) => messageConfirmation(m)?.type === "widget" && messageConfirmation(m)?.state === "pending")
       ? "Answer naturally, use an option's position, or answer fields in the order presented. Leave voice mode to use the form." : "Say Yes or No, or leave voice mode to tap.")
-    : bootstrapping ? "Wait for chat settings to load."
+    : settingsPending ? "Wait for chat settings to load."
     : dictating ? "Finish dictation to use these buttons."
     : readyChat !== chatId || !connected.current ? "Reconnect and synchronize the conversation to answer."
     : messages.some((m) => m.role === "assistant" && m.status === "pending") || sending ? "Wait for the current reply before answering." : undefined;
@@ -762,6 +835,7 @@ export function App() {
   const work = (reply?.status === "pending" ? previews[reply.id]?.activity : reply?.activity) ?? [];
   const refresh = `${reply?.id}:${reply?.status}:${work.map((a) => a.state).join()}`;
   const openFile = (path: string) => {
+    setMcpOpen(false);
     setFile(path);
     setFilesOpen(true);
   };
@@ -783,6 +857,7 @@ export function App() {
         onClose={closeSidebar}
       />
       <main
+        inert={!persistentSidebar && showMcp && mcpOpen}
         className={`main ${empty ? "empty" : ""} ${dropping ? "dropping" : ""}`}
         onDragOver={(e) => {
           if (!takesFiles || !e.dataTransfer.types.includes("Files")) return;
@@ -824,14 +899,21 @@ export function App() {
           <ModelPicker
             models={models}
             value={choice}
-            disabled={running || archived || mcpView.blocked || (chatId !== null && !openChat)}
+            disabled={running || archived || savingSettings || mcpView.blocked || (chatId !== null && !openChat)}
             onChange={(model, effort) => void chooseModel(model, effort)}
           />
           <span className="topbar-title">{chatId ? (title ?? "New chat") : ""}</span>
+          {showMcp && (
+            <button ref={mcpButton} className={`icon-button mcp-button ${mcpOpen ? "active" : ""}`}
+              aria-expanded={mcpOpen} title="MCP servers for this chat"
+              onClick={() => { setFilesOpen(false); setMcpOpen(!mcpOpen); }}>
+              MCP {enabledServers.length}/{mcpServers.length}
+            </button>
+          )}
           {folder && (
             <button
               className={`icon-button ${filesOpen ? "active" : ""}`}
-              onClick={() => setFilesOpen(!filesOpen)}
+              onClick={() => { setMcpOpen(false); setFilesOpen(!filesOpen); }}
               aria-label="Files"
               aria-pressed={filesOpen}
               title="Files"
@@ -843,6 +925,12 @@ export function App() {
             <NewChatIcon />
           </button>
         </header>
+        {showMcpDisclosure && (
+          <div className="mcp-disclosure">
+            <span id="mcp-disclosure" role="note"><strong>MCP is on.</strong> {disclosure}</span>
+            <button className="icon-button" aria-label="Dismiss MCP notice" onClick={dismissMcp}>×</button>
+          </div>
+        )}
         {empty ? (
           <div className="welcome">
             <Logo size={76} />
@@ -855,7 +943,7 @@ export function App() {
             previews={previews}
             fileUrl={(path) => (openChat?.workspace && chatId ? api.fileUrl(chatId, path) : api.imageUrl(path))}
             onOpenFile={folder ? openFile : undefined}
-            onRetry={archived || bootstrapping || mcpView.blocked ? undefined : retry}
+            onRetry={archived || settingsPending || mcpView.blocked ? undefined : retry}
             onSpeak={voice && !voiceMode && !mcpView.blocked ? speak : undefined}
             speaking={speaking}
             onCodingReplyViewed={viewCodingReply}
@@ -888,12 +976,6 @@ export function App() {
               </button>
             </div>
           )}
-          {showMcpDisclosure && (
-            <p className="mcp-disclosure" id="mcp-disclosure" role="note">
-              <strong>MCP servers:</strong> {mcpServers.join(", ")}. Registered reads, including snapshots, can run without approval. Other calls require approval.
-              The Covalent server privately caches image previews. The model provider may receive untrusted tool metadata and results, including previews, now and in later turns.
-            </p>
-          )}
           {archived ? (
             <p className="archived-note">
               This chat is archived. Continue it in a terminal with <code>reagent --resume {chatId}</code>
@@ -917,7 +999,7 @@ export function App() {
             <Composer
               value={draft}
               running={running || sending}
-              sendDisabled={bootstrapping || mcpView.blocked}
+              sendDisabled={settingsPending || mcpView.blocked}
               descriptionId={showMcpDisclosure ? "mcp-disclosure" : undefined}
               focusKey={chatId ?? "new"}
               onChange={changeDraft}
@@ -936,6 +1018,13 @@ export function App() {
           <p className="footnote">Covalent runs on re:agent. Replies can be wrong, so check what matters.</p>
         </div>
       </main>
+      {showMcp && mcpOpen && (
+        <McpServers servers={mcpServers} disabled={disabledServers} busy={mcpBusy} error={mcpError}
+          onToggle={toggleMcp} onClose={() => {
+            setMcpOpen(false);
+            requestAnimationFrame(() => mcpButton.current?.focus());
+          }} />
+      )}
       {folder && filesOpen && (
         <Files
           chatId={folder}

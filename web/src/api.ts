@@ -13,6 +13,7 @@ export type Chat = {
   archived_at_ms: number | null;
   /** workspace names the chat's folder; chats made before folders have none. */
   workspace: string | null;
+  mcp_disabled?: string[];
 };
 
 /** Model is one offered model: Sol 6.2 is a family and a version. Its efforts are the
@@ -128,6 +129,7 @@ export type ServerEvent =
   | { type: "activity"; chat_id: string; message_id: string; activity: Action[] }
   | { type: "archived"; chat_id: string }
   | { type: "coding_status" }
+  | { type: "mcp_servers"; chat_id: string; mcp_disabled: string[] }
   | { type: "mcp_consent"; chat_id: string; pending: boolean }
   | { type: "lagged" };
 
@@ -237,8 +239,10 @@ export const api = {
     request<{ personalization: Personalization }>("PUT", "/api/personalization", fields).then(
       (d) => d.personalization,
     ),
-  create: (model: string | null, effort: string | null) =>
-    request<{ chat: Chat }>("POST", "/api/chats", { model, effort }).then((d) => d.chat),
+  create: (model: string | null, effort: string | null, mcp_disabled?: string[]) =>
+    request<{ chat: Chat }>("POST", "/api/chats", { model, effort, mcp_disabled }).then((d) => d.chat),
+  setMcpServer: (id: string, server: string, enabled: boolean) =>
+    request<{ chat: Chat }>("POST", `/api/chats/${id}/mcp-servers`, { server, enabled }).then((d) => d.chat),
   switchModel: (id: string, model: string, effort: string) =>
     request<{ chat: Chat }>("POST", `/api/chats/${id}/model`, { model, effort }).then((d) => d.chat),
   archive: (id: string) => request<object>("POST", `/api/chats/${id}/archive`),

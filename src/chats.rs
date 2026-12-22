@@ -136,8 +136,6 @@ impl Launch {
             max_tool_calls: MAX_TOOL_CALLS,
             origin: Some("covalent".into()),
             host_tools: crate::tools::declarations(&crate::tools::models(), claude_code_configured),
-            mcp_servers: self.mcp_servers.clone(),
-            mcp_image_results: !self.mcp_servers.is_empty(),
             ..SessionOptions::default()
         }
     }
@@ -158,6 +156,10 @@ pub enum Event {
     Title { chat_id: String, title: String },
     /// Archived removes a chat from every open sidebar.
     Archived { chat_id: String },
+    McpServers {
+        chat_id: String,
+        mcp_disabled: Vec<String>,
+    },
     /// McpConsent is an invalidation hint; only the consent endpoint returns review details.
     McpConsent { chat_id: String, pending: bool },
     /// CodingStatus tells clients to reload the sidebar's coding status snapshot.
@@ -391,6 +393,66 @@ impl Chats {
         &self.launch.mcp_servers
     }
 
+    fn selected_servers(&self, disabled: &[String]) -> Vec<String> {
+        self.mcp_servers()
+            .iter()
+            .filter(|name| !disabled.contains(name))
+            .cloned()
+            .collect()
+    }
+
+    pub fn chat_servers(&self, id: &str) -> Result<Vec<String>, Failure> {
+        if self.mcp_servers().is_empty() {
+            return Ok(vec![]);
+        }
+        let chat = self
+            .store
+            .lock()
+            .unwrap()
+            .chat(id)?
+            .ok_or_else(|| Failure::new(404, "not_found", "no such chat"))?;
+        Ok(self.selected_servers(&chat.mcp_disabled))
+    }
+
+    pub fn set_mcp_server(&self, id: &str, server: String, enabled: bool) -> Result<Chat, Failure> {
+        if !self.mcp_servers().contains(&server) {
+            return Err(Failure::new(400, "invalid_server", "Unknown MCP server."));
+        }
+        // Serialize with sends, model changes and archiving. A live opening keeps
+        // its original discovery and consent state until explicitly closed.
+        let gate = self.chat_gate(id);
+        let _admission = gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mut chat, messages) = self.get(id)?;
+        if chat.archived_at_ms.is_some() {
+            return Err(archived());
+        }
+        if messages.iter().any(|m| m.status == "pending") {
+            return Err(Failure::new(409, "busy", "Wait for the reply to finish."));
+        }
+        let was_enabled = !chat.mcp_disabled.contains(&server);
+        if was_enabled == enabled {
+            return Ok(chat);
+        }
+        if enabled {
+            chat.mcp_disabled.retain(|name| name != &server);
+        } else {
+            chat.mcp_disabled.push(server);
+        }
+        let opening = self.live.lock().unwrap().remove(id);
+        if let Some(opening) = opening {
+            opening.close()?;
+        }
+        self.store
+            .lock()
+            .unwrap()
+            .set_mcp_disabled(id, &chat.mcp_disabled)?;
+        let _ = self.events.send(Event::McpServers {
+            chat_id: id.into(),
+            mcp_disabled: chat.mcp_disabled.clone(),
+        });
+        Ok(chat)
+    }
+
     /// Get returns a chat and its messages.
     pub fn get(&self, chat_id: &str) -> Result<(Chat, Vec<Message>), Failure> {
         let store = self.store.lock().unwrap();
@@ -511,7 +573,29 @@ impl Chats {
 
     /// Create opens a new Session and records an untitled chat. A chosen catalog model runs at
     /// the effort chosen with it, or at its own default.
+    #[cfg(test)]
     pub fn create(&self, model: Option<&str>, effort: Option<&str>) -> Result<Chat, Failure> {
+        self.create_with_mcp(model, effort, vec![])
+    }
+
+    pub fn create_with_mcp(
+        &self,
+        model: Option<&str>,
+        effort: Option<&str>,
+        disabled: Vec<String>,
+    ) -> Result<Chat, Failure> {
+        if disabled.len() > self.mcp_servers().len()
+            || disabled
+                .iter()
+                .enumerate()
+                .any(|(i, name)| !self.mcp_servers().contains(name) || disabled[..i].contains(name))
+        {
+            return Err(Failure::new(
+                400,
+                "invalid_server",
+                "Invalid MCP selection.",
+            ));
+        }
         if let Some(model) = model {
             offered(model, effort)?;
         }
@@ -522,11 +606,14 @@ impl Chats {
         std::fs::create_dir_all(&workspace).map_err(|e| {
             Failure::new(500, "workspace", format!("create the chat's folder: {e}"))
         })?;
-        let options = self.launch.chat_options(chosen, workspace.clone());
+        let mut options = self.launch.chat_options(chosen, workspace.clone());
+        options.mcp_servers = self.selected_servers(&disabled);
+        let enabled = !options.mcp_servers.is_empty();
+        options.mcp_image_results = enabled;
         let tool_schema = chat_tool_schema(&options.host_tools);
         let opening = match session_api::open_session(options)
             .map_err(Failure::from)
-            .and_then(|api| LiveChat::new(api, !self.mcp_servers().is_empty()))
+            .and_then(|api| LiveChat::new(api, enabled))
         {
             Ok(opening) => opening,
             Err(error) => {
@@ -537,12 +624,15 @@ impl Chats {
         let snapshot = opening.api.get_snapshot()?;
         let id = snapshot.session.session_id;
         self.attach(&id, &opening.api, tool_schema);
-        let chat = self.store.lock().unwrap().create_chat(
+        let gate = self.chat_gate(&id);
+        let _admission = gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let chat = self.store.lock().unwrap().create_chat_with_mcp(
             &id,
             &snapshot.model,
             &snapshot.reasoning_effort,
             Some(&folder),
             now_ms(),
+            disabled,
         )?;
         self.live.lock().unwrap().insert(id, opening);
         Ok(chat)
@@ -557,6 +647,8 @@ impl Chats {
         effort: Option<&str>,
     ) -> Result<Chat, Failure> {
         offered(model, effort)?;
+        let gate = self.chat_gate(chat_id);
+        let _admission = gate.lock().unwrap_or_else(PoisonError::into_inner);
         let (chat, _) = self.get(chat_id)?;
         if chat.archived_at_ms.is_some() {
             return Err(archived());
@@ -1487,18 +1579,16 @@ impl Chats {
         }
         // Reuse the saved instructions and tool schema, including older session_start schemas.
         let saved = saved_host_tools(chat_id);
-        let api = session_api::resume_session_with_mcp_options(
-            chat_id,
-            self.mcp_servers(),
-            !self.mcp_servers().is_empty(),
-        )?;
+        let servers = self.chat_servers(chat_id)?;
+        let enabled = !servers.is_empty();
+        let api = session_api::resume_session_with_mcp_options(chat_id, &servers, enabled)?;
         // Resume now holds the checkpoint lease. Recovery may rewrite the checkpoint but
         // preserves host_tools. Unreadable or changed declarations cannot authorize mutations.
         let tool_schema = saved
             .filter(|before| saved_host_tools(chat_id).as_ref() == Some(before))
             .map_or(ChatToolSchema::Unknown, |tools| chat_tool_schema(&tools));
         self.attach(chat_id, &api, tool_schema);
-        let opening = LiveChat::new(api, !self.mcp_servers().is_empty())?;
+        let opening = LiveChat::new(api, enabled)?;
         let api = opening.api.clone();
         live.insert(chat_id.into(), opening);
         Ok(api)

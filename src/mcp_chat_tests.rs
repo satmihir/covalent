@@ -632,6 +632,14 @@ async fn selected_chat_requires_consent_for_each_call_and_opening() {
         StatusCode::UNAUTHORIZED
     );
 
+    // A settings change cannot displace the owner of a live review.
+    assert_eq!(
+        first
+            .set_mcp_server(&id, "alpha".into(), false)
+            .unwrap_err()
+            .status,
+        409
+    );
     let status_uri = format!("{uri}/status");
     let (status, headers, voice_status) =
         request_with(&first, &home, "GET", &status_uri, Value::Null, true, &[]).await;
@@ -977,6 +985,66 @@ async fn registered_read_sends_image_on_create_and_resume_without_review() {
     start_turn(&reopened, &id, "snapshot-reopened");
     finished(&reopened, &id, 2, "complete").await;
     reopened.test_session(&id).close().unwrap();
+}
+
+#[tokio::test]
+async fn server_selection_is_per_chat_and_replaces_live_access() {
+    let traffic = Traffic::default();
+    let Some(home) = isolated_with(
+        "mcp_chat_tests::server_selection_is_per_chat_and_replaces_live_access",
+        &traffic,
+        CallResponse::Snapshot,
+        false,
+    )
+    .await
+    else {
+        assert_one_dispatch(&traffic);
+        return;
+    };
+    let origin = env::var(ORIGIN).unwrap();
+    configure(
+        &home,
+        json!({"servers": {
+            "alpha": {"url": format!("{origin}/mcp/alpha"), "read_only_tools": [TOOL]},
+            "beta": {"url": format!("{origin}/mcp/beta")}
+        }}),
+    );
+    let first = chats(&home, &["alpha", "beta"]);
+    let (status, body) = request(
+        &first,
+        &home,
+        "POST",
+        "/api/chats",
+        json!({"mcp_disabled": ["alpha", "beta"]}),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let id = body["chat"]["id"].as_str().unwrap();
+    start_turn(&first, id, "disabled-new");
+    finished(&first, id, 1, "complete").await;
+    let other = first.create(None, None).unwrap().id;
+    let uri = format!("/api/chats/{id}/mcp-servers");
+    let enable = json!({"server": "alpha", "enabled": true});
+    let (status, body) = request(&first, &home, "POST", &uri, enable, true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["chat"]["mcp_disabled"], json!(["beta"]));
+    // The fixture probes beta first: no request may reach that server.
+    start_turn(&first, id, "snapshot-new");
+    finished(&first, id, 2, "complete").await;
+    assert!(first.set_mcp_server(id, "unknown".into(), true).is_err());
+    first.set_mcp_server(id, "alpha".into(), false).unwrap();
+    assert_eq!(first.chat_servers(&other).unwrap(), ["alpha", "beta"]);
+    start_turn(&first, id, "disabled-again");
+    finished(&first, id, 3, "complete").await;
+    first.test_session(id).close().unwrap();
+    first.test_session(&other).close().unwrap();
+    drop(first);
+
+    let reopened = chats(&home, &["alpha", "beta"]);
+    start_turn(&reopened, id, "disabled-reopened");
+    finished(&reopened, id, 4, "complete").await;
+    reopened.test_session(id).close().unwrap();
 }
 
 fn configure_fixture(home: &Path) {

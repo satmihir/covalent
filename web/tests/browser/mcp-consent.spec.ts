@@ -153,3 +153,21 @@ test.describe("native voice bridge", () => {
     expect(state.posts).toEqual([]);
   });
 });
+
+test("MCP server events update only the matching chat without a resync", async ({ page }) => {
+  const state = await fixture(page, null);
+  state.messages = [];
+  await page.goto(chatPath);
+  const button = page.getByRole("button", { name: /^MCP/ });
+  await expect(button).toHaveText("MCP 1/1");
+  const emit = (chat_id: string, mcp_disabled: string[]) => page.evaluate((event) =>
+    (window as FixtureWindow).mcpEvent?.(event), { type: "mcp_servers", chat_id, mcp_disabled });
+  await emit(chat.id, ["home"]);
+  await expect(button).toHaveText("MCP 0/1");
+  await emit("1111111111111111", []);
+  await button.click();
+  const home = page.getByRole("switch", { name: "home" });
+  await expect(home).not.toBeChecked();
+  await emit(chat.id, []);
+  await expect(home).toBeChecked();
+});

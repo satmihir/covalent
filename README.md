@@ -166,6 +166,12 @@ MCP is off by default. To enable it, configure named servers in
 chat threads, not titles or coding sessions. Unset the setting and restart to
 remove access; this does not erase earlier conversation history.
 
+Open **MCP** next to **Files** to turn individual servers off or back on for
+one chat, including before the first message. The count shows enabled servers
+out of those configured. New chats start with all configured servers enabled.
+Changes are saved with the chat across devices and apply to future calls, not
+results already in context. Wait until the reply finishes to change access.
+
 LAN servers must offer Streamable HTTP over verified HTTPS. Keep CA files and
 bearer credentials on the Covalent host. Run `covalent reagent mcp inspect home`
 under the same account and environment to check connectivity and list tools
