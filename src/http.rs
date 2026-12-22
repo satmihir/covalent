@@ -878,6 +878,7 @@ mod tests {
     include!("confirmation_http_tests.rs");
     include!("widget_http_tests.rs");
     include!("widget_voice_http_tests.rs");
+    include!("claude_5_6_http_tests.rs");
 
     const CHILD: &str = "COVALENT_TEST_CHILD";
 
@@ -889,7 +890,7 @@ mod tests {
         }
         let home = tempfile::tempdir().unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
+            .args(["--exact", name, "--nocapture", "--include-ignored"])
             .env(CHILD, "1")
             .env("HOME", home.path())
             .env("XDG_CACHE_HOME", home.path().join("cache"))

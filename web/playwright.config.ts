@@ -27,7 +27,7 @@ export default defineConfig({
   projects: [
     {
       name: "Laptop",
-      testMatch: ["**/browser/sidebar-toggle.spec.ts", "**/browser/sidebar-baseline.spec.ts", "**/browser/mcp-disclosure.spec.ts", "**/browser/mcp-consent.spec.ts"],
+      testMatch: ["**/browser/sidebar-toggle.spec.ts", "**/browser/sidebar-baseline.spec.ts", "**/browser/mcp-disclosure.spec.ts", "**/browser/mcp-consent.spec.ts", "**/browser/model-picker.spec.ts"],
       use: { viewport: { width: 1280, height: 800 } },
     },
     {

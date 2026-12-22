@@ -17,8 +17,9 @@ pub const BACKEND: &str = "claude-code";
 
 /// MODELS says what a Claude Code session can be started on, for the chat's model.
 pub const MODELS: &str =
-    "fable, opus, sonnet or haiku (each the newest of its family), or a full Claude model ID; \
-    efforts low, medium, high, xhigh or max";
+    "claude-opus-5-6 or claude-sonnet-5-6 (both support low, medium, high, xhigh and max); \
+    also fable, opus, sonnet or haiku (each the newest of its family), or another full Claude \
+    model ID with an effort it supports";
 
 /// A dispatched turn has this long to show up in the session's transcript before the state
 /// the CLI reports is taken to be about it rather than the turn before.
