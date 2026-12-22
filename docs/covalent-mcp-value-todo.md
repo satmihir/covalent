@@ -16,14 +16,14 @@ refer to "Where value leaks today" in the findings.
 - [x] re:agent: stable revisions. Bound to the opening and to the shown
       description and schema, survive catalog refresh, a call refreshes an
       aging catalog instead of failing stale (leak 2)
+- [x] Merged: [re-agent#343](https://github.com/satmihir/re-agent/pull/343)
+      and [covalent#33](https://github.com/satmihir/covalent/pull/33)
 
 ## Covalent
 
-- [ ] Owner: review and merge
-      [re-agent#343](https://github.com/satmihir/re-agent/pull/343) and
-      [covalent#33](https://github.com/satmihir/covalent/pull/33)  `<- ACTIVE`
-- [ ] Bump re:agent once that merges (skill: `bump-reagent`). In the same
-      change, document `description` in the README's MCP section
+- [ ] Owner: merge the pin bump to re:agent `2deb332` (stable revisions,
+      operator `description`, README note, 5.6 catalog test enabled), then
+      deploy (skill: `deploy`)  `<- ACTIVE`
 - [ ] Activity rows show alias and tool name, never arguments (leak 5)
 - [ ] Voice path through review: native approve sheet, or a spoken
       "needs your approval on screen" before going quiet (leak 4)

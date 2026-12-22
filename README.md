@@ -179,6 +179,18 @@ without invoking them. See the [LAN MCP plan](docs/covalent-mcp-plan.md) for a
 configuration example. Discovery can share untrusted tool metadata with the
 model provider.
 
+Tell the model what each server is for. Add a one-line `"description"`, for
+example `"description": "Cameras and the garage door at home"`, to a server in
+`mcp.json`. It is shown to the model next to the server's name in every chat
+that has the server on, including chats that already exist, the next time they
+open. It is at most 200 bytes and it is your own instruction to the model, so
+do not paste text from the server into it. Without one, the model has only the
+server's name to go on. Restart Covalent after editing `mcp.json`.
+
+Once a chat has looked up a tool, it can call that tool again in later turns
+without looking it up first, unless the server has changed the tool's
+description or inputs.
+
 Only register tools you trust to run without asking. For example, adding
 `"read_only_tools": ["list_cameras", "get_snapshot"]` to a server in `mcp.json`
 allows repeated reads, including new captures, without review. Names are exact,

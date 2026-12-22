@@ -1,6 +1,5 @@
 // Exercise the real re:agent catalog and session launch against a loopback Anthropic API.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a re:agent catalog with Claude 5.6; enable when bumping the pin"]
 async fn claude_5_6_catalog_and_session_launch() {
     use reagent::session_api::HostToolCall;
 
