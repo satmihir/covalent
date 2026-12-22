@@ -45,6 +45,7 @@ const CRASH_EXIT: i32 = 73;
 #[derive(Clone, Copy)]
 enum CallResponse {
     Success,
+    Snapshot,
     Hold,
     DropReply,
     Error,
@@ -275,10 +276,16 @@ async fn mcp(
                     |row| row.get(0),
                 )
                 .unwrap();
-            assert_eq!(armed, 1);
+            let registered_read = matches!(fixture.response, CallResponse::Snapshot);
+            assert_eq!(armed, u32::from(!registered_read));
             fs::write(fixture.home.join(DISPATCHED), "recorded").unwrap();
             match fixture.response {
                 CallResponse::Success => json!({"content": [{"type": "text", "text": "recorded"}]}),
+                CallResponse::Snapshot => json!({"content": [
+                    {"type": "text", "text": "snapshot"},
+                    // Synthetic 2x2 grayscale JPEG.
+                    {"type": "image", "mimeType": "image/jpeg", "data": "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAACAAIBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAABP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AO//Z"}
+                ]}),
                 CallResponse::Hold => std::future::pending::<Value>().await,
                 CallResponse::DropReply => {
                     let dropped = Err::<axum::body::Bytes, _>(std::io::Error::new(
@@ -344,6 +351,8 @@ async fn model(State(traffic): State<Traffic>, Json(request): Json<Value>) -> Re
         } else {
             let (phase, prior_rpc_count) = [
                 ("selected", 0),
+                ("snapshot-new", 0),
+                ("snapshot-reopened", 4),
                 ("repeat", 4),
                 ("resumed", 4),
                 ("cancel-after-dispatch", 0),
@@ -360,7 +369,19 @@ async fn model(State(traffic): State<Traffic>, Json(request): Json<Value>) -> Re
                 let output = input.iter().find(|item| {
                     item["type"] == "function_call_output" && item["call_id"] == id(name)
                 })?;
-                Some(serde_json::from_str(output["output"].as_str().unwrap()).unwrap())
+                let output = &output["output"];
+                let text = if phase.starts_with("snapshot-") && name == "invoke" {
+                    assert_eq!(output[0]["type"], "input_text");
+                    assert_eq!(output[1]["type"], "input_image");
+                    assert!(output[1]["image_url"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("data:image/png;base64,iVBORw0KGgo"));
+                    &output[0]["text"]
+                } else {
+                    output
+                };
+                Some(serde_json::from_str(text.as_str().unwrap()).unwrap())
             };
             let invoke = |name, revision: &str| {
                 call(
@@ -371,7 +392,9 @@ async fn model(State(traffic): State<Traffic>, Json(request): Json<Value>) -> Re
                 )
             };
             if let Some(outcome) = result("invoke") {
-                if phase == "selected" {
+                if phase.starts_with("snapshot-") {
+                    assert_eq!(outcome["data"]["text"], json!(["snapshot"]));
+                } else if phase == "selected" {
                     assert_eq!(outcome["code"], "ok", "{outcome}");
                     assert_eq!(outcome["effect"], "applied", "{outcome}");
                     assert_eq!(outcome["data"]["text"], json!(["recorded"]));
@@ -916,6 +939,44 @@ async fn invalid_selected_configuration_is_sanitized_on_create_and_resume() {
     }
     assert_eq!(invalid.list().unwrap().len(), 1);
     assert!(invalid.get(&id).unwrap().1.is_empty());
+}
+
+#[tokio::test]
+async fn registered_read_sends_image_on_create_and_resume_without_review() {
+    let traffic = Traffic::default();
+    let Some(home) = isolated_with(
+        "mcp_chat_tests::registered_read_sends_image_on_create_and_resume_without_review",
+        &traffic,
+        CallResponse::Snapshot,
+        false,
+    )
+    .await
+    else {
+        let traffic = traffic.lock().unwrap();
+        let calls = traffic
+            .iter()
+            .filter(|(_, rpc)| rpc["method"] == "tools/call");
+        assert_eq!(calls.count(), 2);
+        return;
+    };
+    let origin = env::var(ORIGIN).unwrap();
+    configure(
+        &home,
+        json!({"servers": {"alpha": {
+            "url": format!("{origin}/mcp/alpha"), "read_only_tools": [TOOL]
+        }}}),
+    );
+    let first = chats(&home, &["alpha"]);
+    let id = first.create(None, None).unwrap().id;
+    start_turn(&first, &id, "snapshot-new");
+    finished(&first, &id, 1, "complete").await;
+    first.test_session(&id).close().unwrap();
+    drop(first);
+
+    let reopened = chats(&home, &["alpha"]);
+    start_turn(&reopened, &id, "snapshot-reopened");
+    finished(&reopened, &id, 2, "complete").await;
+    reopened.test_session(&id).close().unwrap();
 }
 
 fn configure_fixture(home: &Path) {

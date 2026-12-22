@@ -1,7 +1,7 @@
 import { test, expect, existingChat } from "./fixtures";
 
 const aliases = ["home", "notes"];
-const disclosureText = "MCP servers: home, notes. Discovery shares untrusted tool metadata with the model provider. Tool calls require approval.";
+const disclosureText = "MCP servers: home, notes. Registered reads, including snapshots, can run without approval. Other calls require approval. The Covalent server privately caches image previews. The model provider may receive untrusted tool metadata and results, including previews, now and in later turns.";
 
 test("a new chat discloses MCP discovery before the first typed send", async ({ page }) => {
   let release!: () => void;

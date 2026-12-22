@@ -890,8 +890,8 @@ export function App() {
           )}
           {showMcpDisclosure && (
             <p className="mcp-disclosure" id="mcp-disclosure" role="note">
-              <strong>MCP servers:</strong> {mcpServers.join(", ")}. Discovery shares untrusted tool metadata with the model provider.
-              Tool calls require approval.
+              <strong>MCP servers:</strong> {mcpServers.join(", ")}. Registered reads, including snapshots, can run without approval. Other calls require approval.
+              The Covalent server privately caches image previews. The model provider may receive untrusted tool metadata and results, including previews, now and in later turns.
             </p>
           )}
           {archived ? (

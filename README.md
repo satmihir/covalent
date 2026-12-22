@@ -33,7 +33,7 @@ going, give it more to do, or stop it, without touching a keyboard.
 - **Keep it yours.** One program, one data folder, on your machine. Your chats
   and files stay there. Covalent sends what the model or voice needs to the
   provider you chose. If you opt in to [MCP tools](#lan-mcp-tools), tool
-  metadata can also reach the model provider.
+  metadata and results, including image previews, can also reach the model provider.
 
 ## Is it for you?
 
@@ -171,14 +171,25 @@ bearer credentials on the Covalent host. Run `covalent reagent mcp inspect home`
 under the same account and environment to check connectivity and list tools
 without invoking them. See the [LAN MCP plan](docs/covalent-mcp-plan.md) for a
 configuration example. Discovery can share untrusted tool metadata with the
-model provider. The chat shows the exact server, tool and arguments for each
-call. Choose **Deny** or **Allow once**; an identical repeat needs fresh approval.
+model provider.
+
+Only register tools you trust to run without asking. For example, adding
+`"read_only_tools": ["list_cameras", "get_snapshot"]` to a server in `mcp.json`
+allows repeated reads, including new captures, without review. Names are exact,
+case-sensitive and specific to that server. Server hints do not grant access.
+
+For other calls the chat shows the exact server, tool and arguments.
+Choose **Deny** or **Allow once**; an identical repeat needs fresh approval.
 Any signed-in device can decide. Typing or speaking an answer does not approve
 a call. Voice mode stops for review without cancelling the reply; start it again
 when you're ready. Unanswered requests expire after two minutes.
 
-Approved arguments go to the selected MCP server; tool metadata and results may
-reach the model provider. If a reply warns that the server may have acted,
+Tool arguments go to the selected MCP server. Results can reach the model
+provider. Covalent privately caches validated image previews on the server
+running Covalent and can send them to an image-capable model, including in
+later turns that retain the result. This does not require image generation.
+
+If a reply warns that the server may have acted,
 check the remote state before asking Covalent to try again. Covalent does not
 retry an uncertain call.
 
