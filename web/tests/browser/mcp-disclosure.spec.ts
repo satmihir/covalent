@@ -1,7 +1,7 @@
 import { test, expect, existingChat } from "./fixtures";
 
 const aliases = ["home", "notes"];
-const disclosureText = "MCP servers: home, notes. Registered reads, including snapshots, can run without approval. Other calls require approval. The Covalent server privately caches image previews. The model provider may receive untrusted tool metadata and results, including previews, now and in later turns.";
+const disclosureText = "MCP is on. Registered reads, including snapshots, can run without approval. Other calls require approval. The Covalent server privately caches image previews. The model provider may receive untrusted tool metadata and results, including previews, now and in later turns.";
 
 test("a new chat discloses MCP discovery before the first typed send", async ({ page }) => {
   let release!: () => void;
@@ -61,7 +61,9 @@ test.describe("native bridge simulation", () => {
     await expect(disclosure).toHaveText(disclosureText);
     await voice.click();
     await expect(page.locator(".voice-native")).toBeVisible();
-    await expect(disclosure).toBeVisible();
+    await expect(disclosure).toHaveCount(0);
+    await page.getByRole("button", { name: "MCP 2/2" }).click();
+    await expect(page.getByRole("switch", { name: "home" })).toBeDisabled();
   });
 });
 
@@ -77,6 +79,7 @@ test("disclosure is shown on an existing chat but not on an archived chat", asyn
   await page.goto(`/c/${archived.id}`);
   await expect(page.getByText("This chat is archived.", { exact: false })).toBeVisible();
   await expect(disclosure).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /^MCP/ })).toHaveCount(0);
 });
 
 for (const mcp_servers of [[], undefined]) {
@@ -86,5 +89,77 @@ for (const mcp_servers of [[], undefined]) {
     await page.getByRole("textbox", { name: "Message", exact: true }).fill("Hello");
     await expect(page.getByRole("button", { name: "Send message" })).toBeEnabled();
     await expect(page.getByRole("note")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: /^MCP/ })).toHaveCount(0);
   });
 }
+
+test("new chat sends disabled aliases on creation and remembers the notice after first use", async ({ page }) => {
+  const chat = { ...existingChat, mcp_disabled: ["home"] };
+  let created: unknown;
+  await page.route("**/api/chats", (route) => {
+    if (route.request().method() === "GET") return route.fulfill({ json: { chats: [], mcp_servers: aliases } });
+    created = route.request().postDataJSON();
+    return route.fulfill({ json: { chat } });
+  });
+  await page.route("**/api/chats/*/messages", (route) => route.fulfill({ status: 409, json: { message: "Try later" } }));
+  await page.route("**/api/chats/*/mcp-consent", (route) => route.fulfill({ json: { pending: null } }));
+  await page.goto("/");
+  const button = page.getByRole("button", { name: /^MCP/ });
+  await button.click();
+  await page.getByRole("switch", { name: "home" }).click();
+  await page.getByRole("button", { name: "Close MCP servers" }).click();
+  await expect(button).toHaveText("MCP 1/2");
+  await expect(page.getByRole("note")).toContainText("MCP is on.");
+  expect(created).toBeUndefined();
+  await page.getByRole("textbox", { name: "Message", exact: true }).fill("Hello");
+  await page.getByRole("button", { name: "Send message" }).click();
+  await expect(page.getByRole("alert")).toContainText("Try later");
+  expect(created).toMatchObject({ mcp_disabled: ["home"] });
+  await expect(button).toHaveText("MCP 1/2");
+  await page.goto("/");
+  await expect(button).toHaveText("MCP 2/2");
+  await expect(page.getByRole("note")).toHaveCount(0);
+  await button.click();
+  await expect(page.getByRole("complementary", { name: "MCP servers" })).toContainText(disclosureText.slice(disclosureText.indexOf("Registered")));
+});
+
+test("existing chat serializes changes, persists across reload, and recovers from rejection", async ({ page }) => {
+  let chat = { ...existingChat, mcp_disabled: ["notes"] };
+  let release!: () => void;
+  const saving = new Promise<void>((resolve) => { release = resolve; });
+  const writes: unknown[] = [];
+  await page.route("**/api/chats", (route) => route.fulfill({ json: { chats: [chat], mcp_servers: aliases } }));
+  await page.route(`**/api/chats/${chat.id}`, (route) => route.fulfill({ json: { chat, messages: [], previews: {} } }));
+  await page.route("**/api/chats/*/mcp-consent", (route) => route.fulfill({ json: { pending: null } }));
+  await page.route(`**/api/chats/${chat.id}/mcp-servers`, async (route) => {
+    writes.push(route.request().postDataJSON());
+    await saving;
+    if (writes.length > 1) return route.fulfill({ status: 409, json: { message: "Chat busy" } });
+    chat = { ...chat, mcp_disabled: [...aliases] };
+    await route.fulfill({ json: { chat } });
+  });
+  await page.goto(`/c/${chat.id}`);
+  const button = page.getByRole("button", { name: /^MCP/ });
+  const home = page.getByRole("switch", { name: "home" });
+  const notes = page.getByRole("switch", { name: "notes" });
+  await expect(button).toHaveText("MCP 1/2");
+  await page.getByRole("textbox", { name: "Message", exact: true }).fill("Draft");
+  await button.click();
+  await expect(notes).not.toBeChecked();
+  await home.click();
+  try {
+    await expect(notes).toBeDisabled();
+    await page.getByRole("button", { name: "Close MCP servers" }).click();
+    await expect(page.getByRole("button", { name: "Send message" })).toBeDisabled();
+  } finally { release(); }
+  await expect(button).toHaveText("MCP 0/2");
+  await expect(page.getByRole("button", { name: "Send message" })).toBeEnabled();
+  await page.reload();
+  await expect(button).toHaveText("MCP 0/2");
+  await button.click();
+  await notes.click();
+  await expect(page.getByRole("alert")).toHaveText("Chat busy");
+  await expect(notes).toBeEnabled();
+  await expect(notes).not.toBeChecked();
+  expect(writes).toEqual([{ server: "home", enabled: false }, { server: "notes", enabled: true }]);
+});

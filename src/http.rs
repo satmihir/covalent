@@ -75,6 +75,15 @@ pub fn router(
     );
     let consent = Router::new()
         .route(
+            "/api/chats/{id}/mcp-servers",
+            post(set_mcp_server)
+                .route_layer(DefaultBodyLimit::max(MCP_CONSENT_BODY))
+                .route_layer(middleware::from_fn_with_state(
+                    token.clone(),
+                    mcp_same_origin,
+                )),
+        )
+        .route(
             "/api/chats/{id}/mcp-consent",
             get(pending_mcp_call).merge(
                 post(resolve_mcp_call)
@@ -391,7 +400,37 @@ async fn set_personalization(
 /// Covalent's default, and without an effort the model's own.
 async fn create(State(chats): State<Arc<Chats>>, Json(body): Json<Value>) -> impl IntoResponse {
     blocking(move || {
-        let chat = chats.create(body["model"].as_str(), body["effort"].as_str())?;
+        let disabled = match body.get("mcp_disabled") {
+            None => vec![],
+            Some(value) => serde_json::from_value(value.clone()).map_err(|_| {
+                Failure::new(
+                    400,
+                    "invalid_server",
+                    "Expected a list of MCP server names.",
+                )
+            })?,
+        };
+        let chat =
+            chats.create_with_mcp(body["model"].as_str(), body["effort"].as_str(), disabled)?;
+        Ok(json!({ "chat": chat }))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpServerBody {
+    server: String,
+    enabled: bool,
+}
+
+async fn set_mcp_server(
+    State(chats): State<Arc<Chats>>,
+    Path(id): Path<String>,
+    Json(body): Json<McpServerBody>,
+) -> impl IntoResponse {
+    blocking(move || {
+        let chat = chats.set_mcp_server(&id, body.server, body.enabled)?;
         Ok(json!({ "chat": chat }))
     })
     .await
@@ -441,7 +480,7 @@ async fn mcp_consent_status(
 ) -> impl IntoResponse {
     blocking(move || {
         Ok(json!({
-            "enabled": !chats.mcp_servers().is_empty(),
+            "enabled": !chats.chat_servers(&id)?.is_empty(),
             "pending": chats.mcp_review_pending(&id),
         }))
     })
