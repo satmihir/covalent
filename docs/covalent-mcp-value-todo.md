@@ -18,12 +18,13 @@ refer to "Where value leaks today" in the findings.
       aging catalog instead of failing stale (leak 2)
 - [x] Merged: [re-agent#343](https://github.com/satmihir/re-agent/pull/343)
       and [covalent#33](https://github.com/satmihir/covalent/pull/33)
+- [x] Merged: [covalent#34](https://github.com/satmihir/covalent/pull/34),
+      Covalent builds on re:agent `2deb332`, README documents `description`
 
 ## Covalent
 
-- [ ] Owner: merge the pin bump to re:agent `2deb332` (stable revisions,
-      operator `description`, README note, 5.6 catalog test enabled), then
-      deploy (skill: `deploy`)  `<- ACTIVE`
+- [ ] Owner: deploy `main` at `8bdbacb` (skill: `deploy`). Until then the
+      running server has none of this  `<- ACTIVE`
 - [ ] Activity rows show alias and tool name, never arguments (leak 5)
 - [ ] Voice path through review: native approve sheet, or a spoken
       "needs your approval on screen" before going quiet (leak 4)
@@ -51,7 +52,7 @@ refer to "Where value leaks today" in the findings.
 - [ ] Inventory the live `mcp.json`: servers, tools, registered reads
 - [ ] Register every genuinely safe read in `read_only_tools`
 - [ ] Rename aliases for what they do
-- [ ] Write a `description` per server after the re:agent bump
+- [ ] Write a `description` per server (available once deployed)
 - [ ] Shape owned servers for this client: coarse tools, strong first 512
       bytes of description, compact text, one image per result
 - [ ] Decide: is voice the main MCP surface, or the chat thread?
