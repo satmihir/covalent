@@ -164,13 +164,13 @@ Ordered by how much I think each one costs in practice.
 
 ## Changes made
 
-Covalent, this branch:
+Covalent, merged in covalent#33:
 
 - `src/chats.rs` adds an MCP section to the instructions of new chats when
   the operator has selected servers. It names no server, because a chat's
   instructions are fixed at open and servers can be toggled later.
 
-re:agent, branch `claude/mcp-notes-and-stable-revisions`, not merged or pinned:
+re:agent, merged as `2deb332`:
 
 - **Operator description.** Optional `description` per server in `mcp.json`,
   one line, at most 200 bytes. Declared beside the alias in `mcp_list`, so it
@@ -186,3 +186,7 @@ re:agent, branch `claude/mcp-notes-and-stable-revisions`, not merged or pinned:
 
 What did not change: consent, the solo-call rule, the transport, result
 limits, and the rule that a new opening needs a new description.
+
+Covalent then moves its pin to `2deb332`, which is what makes the two re:agent
+changes take effect in chats. Until that is merged and deployed, the running
+server still has five-minute revisions and no server descriptions.
