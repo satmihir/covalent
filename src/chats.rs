@@ -137,6 +137,7 @@ impl Launch {
             origin: Some("covalent".into()),
             host_tools: crate::tools::declarations(&crate::tools::models(), claude_code_configured),
             mcp_servers: self.mcp_servers.clone(),
+            mcp_image_results: !self.mcp_servers.is_empty(),
             ..SessionOptions::default()
         }
     }
@@ -1486,7 +1487,11 @@ impl Chats {
         }
         // Reuse the saved instructions and tool schema, including older session_start schemas.
         let saved = saved_host_tools(chat_id);
-        let api = session_api::resume_session_with_mcp(chat_id, self.mcp_servers())?;
+        let api = session_api::resume_session_with_mcp_options(
+            chat_id,
+            self.mcp_servers(),
+            !self.mcp_servers().is_empty(),
+        )?;
         // Resume now holds the checkpoint lease. Recovery may rewrite the checkpoint but
         // preserves host_tools. Unreadable or changed declarations cannot authorize mutations.
         let tool_schema = saved
