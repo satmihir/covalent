@@ -50,13 +50,13 @@ Google hosts the MCP servers; the missing piece is a fresh token per request.
 - [x] reactor: moved to re:agent `b90d5ae`, merged:
       [reactor#4](https://github.com/satmihir/reactor/pull/4). Covalent's branch
       pins the merge and builds
-- [ ] Owner: review and merge
-      [covalent#38](https://github.com/satmihir/covalent/pull/38). covalent#36 says
-      a merge to `main` deploys to the desktop  `<- ACTIVE`
+- [x] Merged: [covalent#38](https://github.com/satmihir/covalent/pull/38), Google
+      sign-in, read only
 - [ ] Owner: confirm the Gmail policy as built: reads run without asking, Gmail
       off in every chat until turned on
 - [ ] Owner: Google Cloud project and OAuth client (steps in the README), then
-      sign in for real. Confirms the account is eligible and shows result sizes
+      sign in for real. Confirms the account is eligible and shows result
+      sizes  `<- ACTIVE`
 - [ ] Owner: read Google's agent terms (30-day cap on derived data) against
       Covalent keeping chat history
 - [ ] Bigger reads: lift or page the 32 KiB result cap for text (leak 6)

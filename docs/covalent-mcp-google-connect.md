@@ -1,7 +1,7 @@
 # Connecting a Google account to Covalent over MCP
 
-Status: re:agent half merged (re-agent#350). Covalent half built, read only, on
-branch `claude/gallant-thompson-aimlzb`. No real Google account has signed in
+Status: re:agent half merged (re-agent#350). Covalent half merged, read only
+(covalent#38). No real Google account has signed in
 yet.
 Written 2026-12-23. Checklist:
 [covalent-mcp-value-todo.md](covalent-mcp-value-todo.md). Background:
