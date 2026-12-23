@@ -43,7 +43,9 @@ Google hosts the MCP servers; the missing piece is a fresh token per request.
 - [x] re:agent, built on branch `claude/host-mcp-servers`: host-defined MCP
       servers with a token function, a tool allowlist and preapproved reads;
       401 reported apart from 403
-- [ ] Owner: review and merge that branch, then bump the pin  `<- ACTIVE`
+- [ ] Owner: review and merge
+      [re-agent#350](https://github.com/satmihir/re-agent/pull/350), then bump
+      the pin  `<- ACTIVE`
 - [ ] Owner: decide the Gmail read policy (recommended: reads preapproved,
       Gmail off in new chats)
 - [ ] Owner spike, no code: Cloud project, OAuth client, a one-hour
