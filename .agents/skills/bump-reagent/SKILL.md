@@ -5,16 +5,21 @@ description: Move Covalent to a newer re:agent commit. Use when a re:agent chang
 
 # Move the re:agent pin
 
-Covalent builds against one re:agent commit: the `rev` in `Cargo.toml`.
+Covalent builds against one re:agent commit: the `rev` in `Cargo.toml`. reactor,
+which runs its coding sessions, is pinned beside it and builds on re:agent too.
+**Both must name the same re:agent commit**, or two re:agents are built and
+Covalent does not compile. So reactor moves first: its `main` must already pin the
+re:agent commit you want.
 Everything re:agent merged since the old pin arrives with the new one, wanted or
 not, so read what is coming before moving it.
 
 ## 1. Pick the commit
 
-Use the commit at the head of re:agent's `main`:
+Use the commit at the head of reactor's `main`, and the re:agent commit its
+`Cargo.toml` pins:
 
 ```bash
-git ls-remote https://github.com/satmihir/re-agent refs/heads/main
+git ls-remote https://github.com/satmihir/reactor refs/heads/main
 ```
 
 Never pin a branch commit. It goes away when the branch is squashed or deleted,
@@ -39,7 +44,7 @@ is an OpenAI key.
 
 ## 3. Move it and test
 
-Edit `rev`, then run `cargo fmt --check` and `cargo test`, which also updates
+Edit both `rev`s, then run `cargo fmt --check` and `cargo test`, which also updates
 `Cargo.lock`. The picker test in `src/http.rs` names models and efforts; move it
 to the new facts if they changed. If anything under `web/` changed, also run
 `cd web && npm run typecheck && npm test && npm run build`.

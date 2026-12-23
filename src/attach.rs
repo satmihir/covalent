@@ -235,7 +235,7 @@ impl Attach {
         let queued = self
             .coding
             .send_from_view(&listed, request_id, text)
-            .map_err(failure)?;
+            .map_err(|e| failure(&e.code, e.message))?;
         Ok(json!({"queued": queued}))
     }
 
@@ -284,15 +284,15 @@ impl Attach {
                 if error.code == "unavailable" {
                     owner.take();
                 }
-                Err(failure(error))
+                Err(failure(error.code, error.message))
             }
         }
     }
 }
 
 /// Failure keeps re:agent's code and message, choosing only the HTTP status.
-fn failure(error: ApiError) -> Failure {
-    let status = match error.code {
+fn failure(code: &str, message: String) -> Failure {
+    let status = match code {
         "invalid_argument" => 400,
         "permission_denied" => 403,
         "not_found" => 404,
@@ -302,7 +302,7 @@ fn failure(error: ApiError) -> Failure {
         "unavailable" | "closed" => 503,
         _ => 500,
     };
-    Failure::new(status, error.code, error.message)
+    Failure::new(status, code, message)
 }
 
 impl Follower {
@@ -867,7 +867,7 @@ fn clip(text: &str) -> String {
 mod tests {
     use super::*;
     use crate::chats::{Chats, Launch};
-    use crate::coding::tests::{coding, eventually, isolated};
+    use crate::coding::tests::{coding, eventually, in_terminal, isolated};
     use axum::body::Body;
     use axum::http::{header, StatusCode};
     use axum::Router;
@@ -1108,8 +1108,7 @@ mod tests {
         assert!(coding.ended(&begun).is_some());
         let folder = root.join("elsewhere");
         std::fs::create_dir(&folder).unwrap();
-        let args = ["serve".into(), "--workspace".into(), folder.into()];
-        let terminal = coding.launch(&args, "terminal").unwrap();
+        let terminal = in_terminal(&folder);
         let chat = chats.create(None, None).unwrap().id;
         chats.send(&chat, "hello", "hello", false, &[]).unwrap();
         let mut chat_session = None;

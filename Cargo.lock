@@ -259,6 +259,7 @@ dependencies = [
  "base64 0.22.1",
  "futures-util",
  "http-body-util",
+ "reactor",
  "reagent",
  "reqwest",
  "rusqlite",
@@ -1176,6 +1177,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "caa0f4137e1c0a72f4c651489402276c8e8e1cf081f3b0ba156d2cbeef09e86a"
 dependencies = [
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "reactor"
+version = "0.1.0"
+source = "git+https://github.com/satmihir/reactor?rev=0d23f723a22c5da151a498db8e563a55fb2729c9#0d23f723a22c5da151a498db8e563a55fb2729c9"
+dependencies = [
+ "libc",
+ "reagent",
+ "rusqlite",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

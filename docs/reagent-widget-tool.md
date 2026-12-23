@@ -22,14 +22,13 @@ re:agent capabilities.
 
 Backend means execution runtime, not model provider: a Claude model running
 through embedded re:agent may use the tool; **Claude Code may not**. Backend-gated
-host declarations admit only `re:agent`. Native Claude Code is launched through
-`src/native_cli.rs`/`src/native_sessions.rs`, with no host-tool registration or
-MCP bridge. Titles remain tool-free. New chats get the declaration; existing
+host declarations admit only `re:agent`. Claude Code sessions are started through
+reactor (`src/coding.rs`), with no host tools. Titles remain tool-free. New chats get the declaration; existing
 Sessions retain their saved declarations on resume, as with `show_confirmation`.
 Create a new chat to use this tool rather than rewriting old checkpoints.
 
-**Detached coding Sessions are a separate boundary.** `Coding::launch`
-(`src/coding.rs`) runs `covalent reagent serve` in another process;
+**Detached coding Sessions are a separate boundary.** reactor
+(`src/coding.rs`) runs `covalent reactor-seat` in another process;
 `src/attach.rs` follows its Session socket. It does not install application host
 tools. This change enables embedded Covalent chat Sessions, not arbitrary CLI
 or detached coding Sessions. Extending that boundary would require an explicit,
