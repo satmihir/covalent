@@ -24,12 +24,38 @@ refer to "Where value leaks today" in the findings.
 ## Covalent
 
 - [ ] Owner: deploy `main` at `8bdbacb` (skill: `deploy`). Until then the
-      running server has none of this  `<- ACTIVE`
+      running server has none of this
 - [ ] Activity rows show alias and tool name, never arguments (leak 5)
 - [ ] Voice path through review: native approve sheet, or a spoken
       "needs your approval on screen" before going quiet (leak 4)
 - [ ] MCP panel shows each server's operator note (needs a re:agent API)
 - [ ] Milestone 4 of the MCP plan: live LAN verification (leak 9)
+
+## Google account connect
+
+Design: [covalent-mcp-google-connect.md](covalent-mcp-google-connect.md).
+Google hosts the MCP servers; the missing piece is a fresh token per request.
+
+- [x] Research: Google's endpoints, tools, scopes and sign-in, probed live;
+      what re:agent refuses or cuts; three routes compared
+- [ ] Owner: decide the route (recommended: Covalent signs in, re:agent
+      takes the token from its host) and the Gmail read policy (recommended:
+      reads preapproved, Gmail off in new chats)  `<- ACTIVE`
+- [ ] Owner spike, no code: Cloud project, OAuth client, a one-hour
+      `gmail.readonly` token in `bearer_env`, try it for an hour. Confirms
+      the account is eligible and shows real result sizes
+- [ ] Owner: read Google's agent terms (30-day cap on derived data) against
+      Covalent keeping chat history
+- [ ] re:agent: host-defined MCP servers with a token function, a tool
+      allowlist and preapproved reads; 401 reported apart from 403
+- [ ] Covalent backend: Google client settings, connect, callback, status,
+      disconnect and revoke, token store and refresh, built-in server list
+- [ ] Covalent UI: Connections screen, reconnect state, Google servers
+      grouped in the MCP panel, per-chat toggles as today
+- [ ] iOS: open Google sign-in outside the web view
+- [ ] Bigger reads: lift or page the 32 KiB result cap for text (leak 6)
+- [ ] Writes: drafts and calendar events through the review card
+- [ ] Later: any OAuth MCP server (metadata discovery, CIMD, registration)
 
 ## re:agent
 
