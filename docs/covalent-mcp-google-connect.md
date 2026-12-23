@@ -1,8 +1,8 @@
 # Connecting a Google account to Covalent over MCP
 
 Status: re:agent half merged (re-agent#350). Covalent half built, read only, on
-branch `claude/gallant-thompson-aimlzb`. It waits on `reactor` moving to the same
-re:agent commit. No real Google account has signed in yet.
+branch `claude/gallant-thompson-aimlzb`. No real Google account has signed in
+yet.
 Written 2026-12-23. Checklist:
 [covalent-mcp-value-todo.md](covalent-mcp-value-todo.md). Background:
 [covalent-mcp-value-analysis.md](covalent-mcp-value-analysis.md).

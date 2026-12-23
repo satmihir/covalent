@@ -47,10 +47,11 @@ Google hosts the MCP servers; the missing piece is a fresh token per request.
       store and refresh, seven read-only Google servers
 - [x] Covalent UI: Connections screen, reconnect state, per-chat toggles
 - [x] iOS: sign-in opens in Safari without an app change (not tried on a phone)
-- [ ] Owner: review and merge [reactor#4](https://github.com/satmihir/reactor/pull/4),
-      which moves its re:agent pin to `b90d5ae`, the commit Covalent now uses.
-      Tested locally, all pass. Covalent's branch does not build until this is
-      merged and Covalent's `reactor` pin moves to it  `<- ACTIVE`
+- [x] reactor: moved to re:agent `b90d5ae`, merged:
+      [reactor#4](https://github.com/satmihir/reactor/pull/4). Covalent's branch
+      pins the merge and builds
+- [ ] Open, review and merge the Covalent pull request. covalent#36 says a merge
+      to `main` deploys to the desktop  `<- ACTIVE`
 - [ ] Owner: confirm the Gmail policy as built: reads run without asking, Gmail
       off in every chat until turned on
 - [ ] Owner: Google Cloud project and OAuth client (steps in the README), then
