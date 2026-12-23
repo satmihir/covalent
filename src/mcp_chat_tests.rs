@@ -141,6 +141,14 @@ fn configure(home: &Path, config: Value) {
 }
 
 fn chats(home: &Path, aliases: &[&str]) -> Arc<Chats> {
+    chats_with(home, aliases, None)
+}
+
+fn chats_with(
+    home: &Path,
+    aliases: &[&str],
+    google: Option<Arc<crate::google::Google>>,
+) -> Arc<Chats> {
     Chats::new(
         Store::open(&home.join("covalent.db")).unwrap(),
         Launch {
@@ -152,6 +160,7 @@ fn chats(home: &Path, aliases: &[&str]) -> Arc<Chats> {
             data: home.into(),
             images: false,
             mcp_servers: aliases.iter().map(|s| (*s).into()).collect(),
+            google,
         },
     )
 }
@@ -342,7 +351,20 @@ async fn model(State(traffic): State<Traffic>, Json(request): Json<Value>) -> Re
             .unwrap()
             .to_string();
         assert!(tools.contains(&"session_list"), "missing chat host tools");
-        if user.contains("MCP fixture: disabled") {
+        if let Some((_, expected)) = user.split_once("MCP fixture: google [") {
+            let expected: Vec<_> = expected.split_once(']').unwrap().0.split(' ').collect();
+            let tools = request["tools"].as_array().unwrap();
+            let list = tools.iter().find(|tool| tool["name"] == "mcp_list");
+            let list = list.map(Value::to_string).unwrap_or_default();
+            for alias in ["alpha", "google-gmail", "google-calendar"] {
+                assert_eq!(
+                    list.contains(alias),
+                    expected.contains(&alias),
+                    "{alias}: {list}"
+                );
+            }
+            text(REPLY)
+        } else if user.contains("MCP fixture: disabled") {
             assert!(
                 mcp_tools.is_empty(),
                 "disabled chat saw MCP tools: {mcp_tools:?}"
@@ -1045,6 +1067,62 @@ async fn server_selection_is_per_chat_and_replaces_live_access() {
     start_turn(&reopened, id, "disabled-reopened");
     finished(&reopened, id, 4, "complete").await;
     reopened.test_session(id).close().unwrap();
+}
+
+#[tokio::test]
+async fn google_servers_reach_open_and_new_chats_but_mail_waits_to_be_turned_on() {
+    use crate::google::tests::{connected, signed_in};
+    let traffic = Traffic::default();
+    let Some(home) = isolated(
+        "mcp_chat_tests::google_servers_reach_open_and_new_chats_but_mail_waits_to_be_turned_on",
+        &traffic,
+    )
+    .await
+    else {
+        assert!(traffic.lock().unwrap().is_empty(), "reached an MCP server");
+        return;
+    };
+    let origin = env::var(ORIGIN).unwrap();
+    configure(
+        &home,
+        json!({"servers": {"alpha": {"url": format!("{origin}/mcp/alpha")}}}),
+    );
+    let google = connected(&home, &["google-calendar"]);
+    let chats = chats_with(&home, &["alpha"], Some(google));
+    let id = chats.create(None, None).unwrap().id;
+    let turn = |id: &str, n: usize, servers: &str| {
+        start_turn(&chats, id, &format!("google [{servers}] {id} {n}"));
+    };
+    turn(&id, 1, "alpha google-calendar");
+    finished(&chats, &id, 1, "complete").await;
+
+    // Mail is added while the chat is open: it stays off there until the user turns it on.
+    let both = || signed_in(&["google-gmail", "google-calendar"]);
+    chats.connect_google(both()).unwrap();
+    turn(&id, 2, "alpha google-calendar");
+    finished(&chats, &id, 2, "complete").await;
+    chats
+        .set_mcp_server(&id, "google-gmail".into(), true)
+        .unwrap();
+    turn(&id, 3, "alpha google-gmail google-calendar");
+    finished(&chats, &id, 3, "complete").await;
+
+    // A new chat starts without mail, unless its creator says otherwise.
+    let new = chats.create(None, None).unwrap();
+    assert_eq!(new.mcp_disabled, ["google-gmail"]);
+    turn(&new.id, 1, "alpha google-calendar");
+    finished(&chats, &new.id, 1, "complete").await;
+    let chosen = chats.create_with_mcp(None, None, Some(vec![])).unwrap();
+    turn(&chosen.id, 1, "alpha google-gmail google-calendar");
+    finished(&chats, &chosen.id, 1, "complete").await;
+
+    // Connecting less takes a server away from an open chat with its next message.
+    chats.connect_google(signed_in(&["google-gmail"])).unwrap();
+    turn(&id, 4, "alpha google-gmail");
+    finished(&chats, &id, 4, "complete").await;
+    for id in [&id, &new.id, &chosen.id] {
+        chats.test_session(id).close().unwrap();
+    }
 }
 
 fn configure_fixture(home: &Path) {

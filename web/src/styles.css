@@ -1651,12 +1651,14 @@ button {
 
 .personalization-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
 }
 
 .personalization-actions button {
   padding: 8px 16px;
+  white-space: nowrap;
   border: 1px solid var(--border);
   border-radius: 999px;
   background: transparent;
@@ -1672,6 +1674,43 @@ button {
 .personalization-actions .primary:disabled {
   opacity: 0.5;
   cursor: default;
+}
+
+.connections-address {
+  display: block;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--bg);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.connections-services {
+  margin: 0 0 14px;
+  padding: 0;
+  border: 0;
+}
+
+.connections-services legend {
+  padding: 0;
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.connections-services label {
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+  min-height: 36px;
+  margin: 0;
+  font-weight: 400;
+}
+
+.connections-services input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--accent);
 }
 
 /* Model picker */

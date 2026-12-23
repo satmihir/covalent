@@ -18,17 +18,50 @@ refer to "Where value leaks today" in the findings.
       aging catalog instead of failing stale (leak 2)
 - [x] Merged: [re-agent#343](https://github.com/satmihir/re-agent/pull/343)
       and [covalent#33](https://github.com/satmihir/covalent/pull/33)
+- [x] Merged: [covalent#34](https://github.com/satmihir/covalent/pull/34),
+      Covalent builds on re:agent `2deb332`, README documents `description`
 
 ## Covalent
 
-- [ ] Owner: merge the pin bump to re:agent `2deb332` (stable revisions,
-      operator `description`, README note, 5.6 catalog test enabled), then
-      deploy (skill: `deploy`)  `<- ACTIVE`
+- [ ] Owner: check that the running server has `main`. covalent#36 says a merge
+      now deploys by itself, through home-deploy
 - [ ] Activity rows show alias and tool name, never arguments (leak 5)
 - [ ] Voice path through review: native approve sheet, or a spoken
       "needs your approval on screen" before going quiet (leak 4)
 - [ ] MCP panel shows each server's operator note (needs a re:agent API)
 - [ ] Milestone 4 of the MCP plan: live LAN verification (leak 9)
+
+## Google account connect
+
+Design: [covalent-mcp-google-connect.md](covalent-mcp-google-connect.md).
+Google hosts the MCP servers; the missing piece is a fresh token per request.
+
+- [x] Research: Google's endpoints, tools, scopes and sign-in, probed live;
+      what re:agent refuses or cuts; three routes compared
+- [x] Owner picked the route: Covalent signs in, re:agent takes the token
+      from its host
+- [x] re:agent: host-defined MCP servers with a token function, a tool
+      allowlist and preapproved reads; 401 reported apart from 403. Merged:
+      [re-agent#350](https://github.com/satmihir/re-agent/pull/350)
+- [x] Covalent backend: sign-in, callback, status, disconnect and revoke, token
+      store and refresh, seven read-only Google servers
+- [x] Covalent UI: Connections screen, reconnect state, per-chat toggles
+- [x] iOS: sign-in opens in Safari without an app change (not tried on a phone)
+- [x] reactor: moved to re:agent `b90d5ae`, merged:
+      [reactor#4](https://github.com/satmihir/reactor/pull/4). Covalent's branch
+      pins the merge and builds
+- [ ] Owner: review and merge
+      [covalent#38](https://github.com/satmihir/covalent/pull/38). covalent#36 says
+      a merge to `main` deploys to the desktop  `<- ACTIVE`
+- [ ] Owner: confirm the Gmail policy as built: reads run without asking, Gmail
+      off in every chat until turned on
+- [ ] Owner: Google Cloud project and OAuth client (steps in the README), then
+      sign in for real. Confirms the account is eligible and shows result sizes
+- [ ] Owner: read Google's agent terms (30-day cap on derived data) against
+      Covalent keeping chat history
+- [ ] Bigger reads: lift or page the 32 KiB result cap for text (leak 6)
+- [ ] Writes: drafts and calendar events through the review card
+- [ ] Later: any OAuth MCP server (metadata discovery, CIMD, registration)
 
 ## re:agent
 
@@ -51,7 +84,7 @@ refer to "Where value leaks today" in the findings.
 - [ ] Inventory the live `mcp.json`: servers, tools, registered reads
 - [ ] Register every genuinely safe read in `read_only_tools`
 - [ ] Rename aliases for what they do
-- [ ] Write a `description` per server after the re:agent bump
+- [ ] Write a `description` per server (available once deployed)
 - [ ] Shape owned servers for this client: coarse tools, strong first 512
       bytes of description, compact text, one image per result
 - [ ] Decide: is voice the main MCP surface, or the chat thread?
