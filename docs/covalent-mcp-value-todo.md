@@ -70,9 +70,16 @@ Google hosts the MCP servers; the missing piece is a fresh token per request.
       business server (`/post-purchase`) needs OAuth, and its docs reportedly
       ask for an active Tracking or Returns plan, so it waits on "any OAuth MCP
       server" above
-- [ ] Owner: pick a stand-in. Parcels (`parcelsapp.com/mcp`) reportedly needs no
-      key; Ship24 (`api.ship24.com/mcp`) takes a key through `bearer_env`.
-      Neither has been tried with re:agent
+- [x] Parcels (`https://parcelsapp.com/mcp`) tried live on 2026-12-23: no login,
+      three tools, plain text results. A Covalent chat with a scripted model
+      looked up a made-up number and got a clear "no data" answer. Not tried
+      with a real number
+- [ ] Owner: add Parcels to the live `mcp.json` and `COVALENT_MCP_SERVERS`, then
+      restart. Its free tier allows one new live number per hour per client;
+      cached results are free. If that pinches, Ship24 (`api.ship24.com/mcp`)
+      takes a key through `bearer_env`; its plans and tools are unchecked
+- [ ] A tool that only failed to find something, from a server registered as
+      read only, still shows as "may have changed remote state" in the chat
 
 ## re:agent
 
