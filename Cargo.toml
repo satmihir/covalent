@@ -6,7 +6,7 @@ license = "Apache-2.0"
 
 [dependencies]
 reagent = { git = "https://github.com/satmihir/re-agent", rev = "2deb332d196105ae4af4789e11eb5f0cc25c7505" }
-reactor = { git = "https://github.com/satmihir/reactor", rev = "0d23f723a22c5da151a498db8e563a55fb2729c9" }
+reactor = { git = "https://github.com/satmihir/reactor", rev = "075d47fc711035b30b7c1c2ac35a14357d975485" }
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 tokio-stream = { version = "0.1", features = ["sync"] }

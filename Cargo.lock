@@ -1182,7 +1182,7 @@ dependencies = [
 [[package]]
 name = "reactor"
 version = "0.1.0"
-source = "git+https://github.com/satmihir/reactor?rev=0d23f723a22c5da151a498db8e563a55fb2729c9#0d23f723a22c5da151a498db8e563a55fb2729c9"
+source = "git+https://github.com/satmihir/reactor?rev=075d47fc711035b30b7c1c2ac35a14357d975485#075d47fc711035b30b7c1c2ac35a14357d975485"
 dependencies = [
  "libc",
  "reagent",
