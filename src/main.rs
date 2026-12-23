@@ -5,6 +5,7 @@ mod chats;
 mod coding;
 mod confirmation;
 mod files;
+mod google;
 mod http;
 #[cfg(test)]
 mod mcp_chat_tests;
@@ -100,6 +101,21 @@ fn mcp_servers(value: &str) -> Result<Vec<String>, &'static str> {
     Ok(servers)
 }
 
+/// Google_client reads the OAuth client the owner registered with Google, which is both
+/// variables or neither.
+fn google_client(
+    id: Option<String>,
+    secret: Option<String>,
+) -> Result<Option<google::Client>, &'static str> {
+    match (id, secret) {
+        (Some(id), Some(secret)) => Ok(Some(google::Client { id, secret })),
+        (None, None) => Ok(None),
+        _ => {
+            Err("set both COVALENT_GOOGLE_CLIENT_ID and COVALENT_GOOGLE_CLIENT_SECRET, or neither")
+        }
+    }
+}
+
 async fn serve() -> Result<(), String> {
     let selection = match std::env::var("COVALENT_MCP_SERVERS") {
         Ok(value) => mcp_servers(&value)?,
@@ -113,6 +129,12 @@ async fn serve() -> Result<(), String> {
     let store =
         store::Store::open(&data.join("covalent.db")).map_err(|e| format!("open store: {e}"))?;
     let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let google = google_client(
+        env("COVALENT_GOOGLE_CLIENT_ID"),
+        env("COVALENT_GOOGLE_CLIENT_SECRET"),
+    )?
+    .map(|client| google::Google::open(&data, client))
+    .transpose()?;
     let launch = chats::Launch {
         model: env("COVALENT_MODEL").or_else(default_model),
         effort: env("COVALENT_EFFORT"),
@@ -121,6 +143,7 @@ async fn serve() -> Result<(), String> {
         scripted: None,
         data: data.clone(),
         mcp_servers: selection,
+        google,
         // Images are made with the OpenAI key, as voice is; without it chats make none.
         images: env("OPENAI_API_KEY").is_some(),
     };
@@ -162,7 +185,16 @@ async fn serve() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::mcp_servers;
+    use super::{google_client, mcp_servers};
+
+    #[test]
+    fn a_google_client_needs_both_its_id_and_its_secret() {
+        let some = || Some("set".to_owned());
+        assert!(google_client(None, None).unwrap().is_none());
+        assert!(google_client(some(), some()).unwrap().is_some());
+        assert!(google_client(some(), None).is_err());
+        assert!(google_client(None, some()).is_err());
+    }
 
     #[test]
     fn mcp_selection_is_opt_in_and_accepts_only_unique_aliases() {

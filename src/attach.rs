@@ -889,6 +889,7 @@ mod tests {
             data: coding.data.clone(),
             images: false,
             mcp_servers: Vec::new(),
+            google: None,
         };
         let store = crate::store::Store::open(&root.join("covalent.db")).unwrap();
         let chats = Chats::with_coding(store, launch, coding.clone());

@@ -2,13 +2,14 @@ use crate::activity::Action;
 use crate::coding::{Begun, ChatToolSchema, Ended};
 use crate::confirmation::{self, Source as AnswerSource, Target, Value as AnswerValue};
 use crate::files::Attachment;
+use crate::google::{Google, Signed};
 use crate::personalization::{Personalization, CLEARED, MESSAGE};
 use crate::store::{Chat, Image, Message, NoticeContext, Store};
 use reagent::session_api::{
     self, ApiError, CommandState, EntryCursor, EventCursor, EventKind, HistoryMode, HostTool,
-    McpApprovalRef, McpConsentApi, McpConsentReceipt, McpConsentRequest, McpDecision, PlanMode,
-    PreviewCursor, PreviewPage, ReasoningEffort, RunKind, RunRef, RunState, SessionApi,
-    SessionChange, SessionOptions, SessionSnapshot,
+    McpApprovalRef, McpConsentApi, McpConsentReceipt, McpConsentRequest, McpDecision,
+    McpHostServer, PlanMode, PreviewCursor, PreviewPage, ReasoningEffort, RunKind, RunRef,
+    RunState, SessionApi, SessionChange, SessionOptions, SessionSnapshot,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -94,11 +95,44 @@ pub struct Launch {
     pub data: PathBuf,
     /// Named MCP endpoints selected for regular chat openings only.
     pub mcp_servers: Vec<String>,
+    /// google adds the Google servers the user connected, when a Google client is set up.
+    pub google: Option<Arc<Google>>,
     /// images lets new chats create pictures, which needs the OpenAI key.
     pub images: bool,
 }
 
 impl Launch {
+    /// Servers names every MCP server a chat can have: the operator's, then Google's. An
+    /// operator's own server keeps a name both use.
+    fn servers(&self) -> Vec<String> {
+        let mut servers = self.mcp_servers.clone();
+        let google = self.google.iter().flat_map(|google| google.aliases());
+        servers.extend(google.filter(|alias| !self.mcp_servers.contains(alias)));
+        servers
+    }
+
+    /// Host_servers is what re:agent needs to reach Google's servers among `servers`.
+    fn host_servers(&self, servers: &[String]) -> Vec<McpHostServer> {
+        let theirs: Vec<_> = servers
+            .iter()
+            .filter(|name| !self.mcp_servers.contains(name))
+            .cloned()
+            .collect();
+        self.google
+            .as_ref()
+            .map(|google| google.servers(&theirs))
+            .unwrap_or_default()
+    }
+
+    /// Named_servers are the operator's own servers among `servers`.
+    fn named_servers(&self, servers: &[String]) -> Vec<String> {
+        servers
+            .iter()
+            .filter(|name| self.mcp_servers.contains(name))
+            .cloned()
+            .collect()
+    }
+
     /// Title_options returns the settings of a throwaway Session that writes a chat's title.
     pub fn title_options(&self) -> SessionOptions {
         SessionOptions {
@@ -131,7 +165,7 @@ impl Launch {
             instructions.push_str(IMAGES);
         }
         instructions.push_str(crate::tools::CODING);
-        if !self.mcp_servers.is_empty() {
+        if !self.servers().is_empty() {
             instructions.push_str(MCP);
         }
         instructions.push_str(confirmation::PROMPT);
@@ -175,6 +209,8 @@ pub enum Event {
         chat_id: String,
         mcp_disabled: Vec<String>,
     },
+    /// Connections tells clients that the servers chats can have changed.
+    Connections,
     /// McpConsent is an invalidation hint; only the consent endpoint returns review details.
     McpConsent { chat_id: String, pending: bool },
     /// CodingStatus tells clients to reload the sidebar's coding status snapshot.
@@ -302,6 +338,14 @@ fn mcp_consent_failure(error: ApiError) -> Failure {
     }
 }
 
+pub fn no_google() -> Failure {
+    Failure::new(
+        409,
+        "not_configured",
+        "Covalent has no Google client. Set COVALENT_GOOGLE_CLIENT_ID and COVALENT_GOOGLE_CLIENT_SECRET.",
+    )
+}
+
 #[derive(Hash, PartialEq, Eq)]
 enum SendKey {
     Chat(String),
@@ -311,15 +355,21 @@ enum SendKey {
 /// The guard belongs to the opening, not to a browser connection or a persisted chat.
 struct LiveChat {
     mcp_consent: Option<McpConsentApi>,
+    /// servers are the MCP servers this opening was given.
+    servers: Vec<String>,
     api: SessionApi,
 }
 
 impl LiveChat {
-    fn new(api: SessionApi, mcp_enabled: bool) -> Result<Self, Failure> {
-        let mcp_consent = mcp_enabled
+    fn new(api: SessionApi, servers: Vec<String>) -> Result<Self, Failure> {
+        let mcp_consent = (!servers.is_empty())
             .then(|| api.register_mcp_consent())
             .transpose()?;
-        Ok(Self { mcp_consent, api })
+        Ok(Self {
+            mcp_consent,
+            servers,
+            api,
+        })
     }
 
     fn close(self) -> Result<(), ApiError> {
@@ -403,16 +453,51 @@ impl Chats {
         Ok(self.store.lock().unwrap().chats()?)
     }
 
-    /// Operator-selected aliases for the chat bootstrap, never endpoints or credentials.
-    pub fn mcp_servers(&self) -> &[String] {
-        &self.launch.mcp_servers
+    /// Aliases for the chat bootstrap, never endpoints or credentials.
+    pub fn mcp_servers(&self) -> Vec<String> {
+        self.launch.servers()
+    }
+
+    /// Mcp_opt_in names the servers that are off in a new chat until the user turns them on.
+    pub fn mcp_opt_in(&self) -> Vec<String> {
+        let google = self.launch.google.iter().flat_map(|google| google.opt_in());
+        google
+            .filter(|alias| !self.launch.mcp_servers.contains(alias))
+            .collect()
+    }
+
+    /// Google is the user's Google sign-in, when a Google client is set up.
+    pub fn google(&self) -> Option<&Arc<Google>> {
+        self.launch.google.as_ref()
+    }
+
+    /// Connect_google puts a finished sign-in's servers in reach of chats. A server that opts
+    /// in is first turned off in every chat there already is.
+    pub fn connect_google(&self, signed: Signed) -> Result<(), Failure> {
+        let google = self.google().ok_or_else(no_google)?;
+        google.adopt(signed, |opt_in| {
+            let store = self.store.lock().unwrap();
+            for alias in opt_in {
+                store.disable_everywhere(&alias)?;
+            }
+            Ok(())
+        })?;
+        let _ = self.events.send(Event::Connections);
+        Ok(())
+    }
+
+    /// Disconnect_google forgets the sign-in and reports whether Google revoked it too. An
+    /// open chat's servers stop answering at once, as their tokens come from the sign-in.
+    pub fn disconnect_google(&self) -> Result<bool, Failure> {
+        let revoked = self.google().ok_or_else(no_google)?.disconnect();
+        let _ = self.events.send(Event::Connections);
+        revoked
     }
 
     fn selected_servers(&self, disabled: &[String]) -> Vec<String> {
         self.mcp_servers()
-            .iter()
+            .into_iter()
             .filter(|name| !disabled.contains(name))
-            .cloned()
             .collect()
     }
 
@@ -590,20 +675,22 @@ impl Chats {
     /// the effort chosen with it, or at its own default.
     #[cfg(test)]
     pub fn create(&self, model: Option<&str>, effort: Option<&str>) -> Result<Chat, Failure> {
-        self.create_with_mcp(model, effort, vec![])
+        self.create_with_mcp(model, effort, None)
     }
 
     pub fn create_with_mcp(
         &self,
         model: Option<&str>,
         effort: Option<&str>,
-        disabled: Vec<String>,
+        disabled: Option<Vec<String>>,
     ) -> Result<Chat, Failure> {
-        if disabled.len() > self.mcp_servers().len()
+        let disabled = disabled.unwrap_or_else(|| self.mcp_opt_in());
+        let known = self.mcp_servers();
+        if disabled.len() > known.len()
             || disabled
                 .iter()
                 .enumerate()
-                .any(|(i, name)| !self.mcp_servers().contains(name) || disabled[..i].contains(name))
+                .any(|(i, name)| !known.contains(name) || disabled[..i].contains(name))
         {
             return Err(Failure::new(
                 400,
@@ -622,13 +709,14 @@ impl Chats {
             Failure::new(500, "workspace", format!("create the chat's folder: {e}"))
         })?;
         let mut options = self.launch.chat_options(chosen, workspace.clone());
-        options.mcp_servers = self.selected_servers(&disabled);
-        let enabled = !options.mcp_servers.is_empty();
-        options.mcp_image_results = enabled;
+        let servers = self.selected_servers(&disabled);
+        options.mcp_servers = self.launch.named_servers(&servers);
+        options.mcp_host_servers = self.launch.host_servers(&servers);
+        options.mcp_image_results = !servers.is_empty();
         let tool_schema = chat_tool_schema(&options.host_tools);
         let opening = match session_api::open_session(options)
             .map_err(Failure::from)
-            .and_then(|api| LiveChat::new(api, enabled))
+            .and_then(|api| LiveChat::new(api, servers))
         {
             Ok(opening) => opening,
             Err(error) => {
@@ -1063,6 +1151,9 @@ impl Chats {
         }
         let attached = self.attached(&chat, attachments)?;
         let first = messages.is_empty();
+        if !messages.iter().any(|m| m.status == "pending") {
+            self.close_outdated(chat_id)?;
+        }
         let mut api = self.session(chat_id)?;
         let snapshot = api.get_snapshot()?;
         if spoken && snapshot.mcp_consent_pending {
@@ -1595,18 +1686,40 @@ impl Chats {
         // Reuse the saved instructions and tool schema, including older session_start schemas.
         let saved = saved_host_tools(chat_id);
         let servers = self.chat_servers(chat_id)?;
-        let enabled = !servers.is_empty();
-        let api = session_api::resume_session_with_mcp_options(chat_id, &servers, enabled)?;
+        let api = session_api::resume_session_with_host_mcp(
+            chat_id,
+            &self.launch.named_servers(&servers),
+            &self.launch.host_servers(&servers),
+            !servers.is_empty(),
+        )?;
         // Resume now holds the checkpoint lease. Recovery may rewrite the checkpoint but
         // preserves host_tools. Unreadable or changed declarations cannot authorize mutations.
         let tool_schema = saved
             .filter(|before| saved_host_tools(chat_id).as_ref() == Some(before))
             .map_or(ChatToolSchema::Unknown, |tools| chat_tool_schema(&tools));
         self.attach(chat_id, &api, tool_schema);
-        let opening = LiveChat::new(api, enabled)?;
+        let opening = LiveChat::new(api, servers)?;
         let api = opening.api.clone();
         live.insert(chat_id.into(), opening);
         Ok(api)
+    }
+
+    /// Close_outdated closes an idle chat's opening if its servers are no longer the ones it
+    /// was opened with, because the user connected or disconnected Google since. The caller
+    /// holds the chat's gate, and the next use opens it again.
+    fn close_outdated(&self, chat_id: &str) -> Result<(), Failure> {
+        let servers = self.chat_servers(chat_id)?;
+        let opening = {
+            let mut live = self.live.lock().unwrap();
+            match live.get(chat_id) {
+                Some(opening) if opening.servers != servers => live.remove(chat_id),
+                _ => None,
+            }
+        };
+        if let Some(opening) = opening {
+            opening.close()?;
+        }
+        Ok(())
     }
 
     /// Attach makes Covalent answer this chat's coding tool calls.
@@ -2497,6 +2610,7 @@ mod tests {
             data: PathBuf::new(),
             images: false,
             mcp_servers: servers.iter().map(|name| (*name).to_owned()).collect(),
+            google: None,
         };
         let instructions = |launch: &Launch| launch.chat_options(None, PathBuf::new()).instructions;
         let plain = instructions(&launch(&[])).unwrap();
@@ -2540,6 +2654,7 @@ mod tests {
                     data: dir.path().to_owned(),
                     images: false,
                     mcp_servers: Vec::new(),
+                    google: None,
                 },
             )
         };
@@ -2712,6 +2827,7 @@ mod tests {
             data: dir.clone(),
             images: false,
             mcp_servers: Vec::new(),
+            google: None,
         };
         let checkpoint = |id: &str| -> Value {
             let path = reagent::checkpoint::directory(id)
@@ -2909,6 +3025,7 @@ mod tests {
             data: coding.data.clone(),
             images: false,
             mcp_servers: Vec::new(),
+            google: None,
         };
         let legacy_workspace = root.join("ship-it");
         std::fs::create_dir(&legacy_workspace).unwrap();

@@ -34,6 +34,7 @@ mod confirmation_admission {
                 scripted: Some(script),
                 images: false,
                 mcp_servers: Vec::new(),
+                google: None,
             },
         );
         let chat = chats.create(None, None).unwrap();

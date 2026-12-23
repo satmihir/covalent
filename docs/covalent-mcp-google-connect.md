@@ -1,6 +1,8 @@
 # Connecting a Google account to Covalent over MCP
 
-Status: re:agent half built, not merged. Covalent half not started.
+Status: re:agent half merged (re-agent#350). Covalent half built, read only, on
+branch `claude/gallant-thompson-aimlzb`. It waits on `reactor` moving to the same
+re:agent commit. No real Google account has signed in yet.
 Written 2026-12-23. Checklist:
 [covalent-mcp-value-todo.md](covalent-mcp-value-todo.md). Background:
 [covalent-mcp-value-analysis.md](covalent-mcp-value-analysis.md).
@@ -116,7 +118,7 @@ need a browser flow and a token store of its own. Not worth it now.
 
 ## The re:agent half, as built
 
-On re:agent branch `claude/host-mcp-servers`. Covalent uses it like this:
+Merged as re-agent#350. Covalent uses it like this:
 
 - `SessionOptions.mcp_host_servers` when a chat opens, and
   `resume_session_with_host_mcp` when it reopens. Both take `McpHostServer`:
@@ -136,7 +138,35 @@ On re:agent branch `claude/host-mcp-servers`. Covalent uses it like this:
 All nine Google servers were listed through re:agent's own client on
 2026-12-23, without credentials. No signed-in call has been made.
 
+## The Covalent half, as built
+
+- `src/google.rs`: the list of services, sign-in, token refresh, revoke. Seven
+  services: Gmail, Calendar, Drive, Docs, Sheets, Slides, Tasks. Each is its own
+  server (`google-gmail` and so on) with one read scope and a fixed list of read
+  tools. All of them were checked against Google's per-tool scope metadata: no
+  write tool accepts any of the scopes.
+- `GET /api/connections`, `POST` and `DELETE /api/connections/google`, and the
+  callback. The callback takes no Covalent cookie, because the iPhone app signs
+  in in Safari. A random, single-use, ten-minute `state` authorizes it.
+- The iOS app needed no change: it already opens other sites in Safari.
+- Policy choice 2 below: Gmail is off in new chats, and connecting it turns it
+  off in every chat that already exists. Reconnecting keeps each chat's choice.
+- An open chat gets a changed set of servers with its next message.
+- `resource` is not sent to Google.
+
+Left out on purpose: writes, Google Chat (as far as we know it needs a Workspace
+account), cross-product search (it would reach Gmail with Gmail off),
+`download_file_content` (encoded bytes) and slide thumbnails (a link the chat
+cannot open).
+
+Checked: a fake Google for every path, the real page in a browser, and Google's
+live token endpoint with a made-up client. Not checked: a real sign-in, a real
+signed-in tool call, the installed iPhone app.
+
 ## Design for B
+
+What follows is the plan as first written. Where it differs, the section above
+is what was built.
 
 Owner setup, once: a Google Cloud project, the MCP APIs enabled, one OAuth
 client of type "Web application" whose redirect address is

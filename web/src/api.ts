@@ -36,6 +36,24 @@ export type Personalization = {
   about: string;
 };
 
+/** GoogleConnection is the Google account chats can use, if any. */
+export type GoogleConnection = {
+  /** configured is false until the server has a Google client to sign in with. */
+  configured: boolean;
+  /** expired means Google ended the sign-in, so only a new one helps. */
+  state: "disconnected" | "connected" | "expired";
+  email: string | null;
+  services: {
+    alias: string;
+    label: string;
+    connected: boolean;
+    /** opt_in services are off in a chat until turned on there. */
+    opt_in: boolean;
+  }[];
+  /** redirect is the address to register with Google. */
+  redirect: string;
+};
+
 /** CodingStatus is a sidebar snapshot of nonarchived chats that have had coding sessions.
  * Membership persists when idle, even when a session ended without a saved reply. */
 export type CodingStatus = Record<string, { active: boolean; reply_ids: string[] }>;
@@ -129,6 +147,8 @@ export type ServerEvent =
   | { type: "activity"; chat_id: string; message_id: string; activity: Action[] }
   | { type: "archived"; chat_id: string }
   | { type: "coding_status" }
+  /** connections says the servers chats can have changed. */
+  | { type: "connections" }
   | { type: "mcp_servers"; chat_id: string; mcp_disabled: string[] }
   | { type: "mcp_consent"; chat_id: string; pending: boolean }
   | { type: "lagged" };
@@ -219,7 +239,7 @@ async function request<T>(method: string, path: string, body?: unknown, options?
 }
 
 export const api = {
-  chats: () => request<{ chats: Chat[]; mcp_servers?: string[] }>("GET", "/api/chats"),
+  chats: () => request<{ chats: Chat[]; mcp_servers?: string[]; mcp_opt_in?: string[] }>("GET", "/api/chats"),
   chat: (id: string) =>
     request<{ chat: Chat; messages: Message[]; previews: Record<string, Preview> }>("GET", `/api/chats/${id}`),
   mcpConsent: (id: string, signal: AbortSignal) =>
@@ -239,6 +259,12 @@ export const api = {
     request<{ personalization: Personalization }>("PUT", "/api/personalization", fields).then(
       (d) => d.personalization,
     ),
+  connections: () => request<{ google: GoogleConnection }>("GET", "/api/connections").then((d) => d.google),
+  /** connectGoogle starts a sign-in and returns the Google page to open. */
+  connectGoogle: (services: string[]) =>
+    request<{ url: string }>("POST", "/api/connections/google", { services }).then((d) => d.url),
+  /** disconnectGoogle reports whether Google ended its side too. */
+  disconnectGoogle: () => request<{ revoked: boolean }>("DELETE", "/api/connections/google").then((d) => d.revoked),
   create: (model: string | null, effort: string | null, mcp_disabled?: string[]) =>
     request<{ chat: Chat }>("POST", "/api/chats", { model, effort, mcp_disabled }).then((d) => d.chat),
   setMcpServer: (id: string, server: string, enabled: boolean) =>

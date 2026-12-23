@@ -1,5 +1,5 @@
 import { test as base, expect, type Page, type TestInfo } from "@playwright/test";
-import type { Chat, Message, Personalization } from "../../src/api";
+import type { Chat, GoogleConnection, Message, Personalization } from "../../src/api";
 
 export const existingChat: Chat = {
   id: "0123456789abcdef",
@@ -22,6 +22,19 @@ const messages: Message[] = [{
   created_at_ms: existingChat.created_at_ms,
   sources: [], images: [], activity: [], attachments: [],
 }];
+
+/** A Google client is set up and nothing is connected yet. */
+export const google: GoogleConnection = {
+  configured: true,
+  state: "disconnected",
+  email: null,
+  services: [
+    { alias: "google-gmail", label: "Gmail", connected: false, opt_in: true },
+    { alias: "google-calendar", label: "Calendar", connected: false, opt_in: false },
+    { alias: "google-drive", label: "Drive", connected: false, opt_in: false },
+  ],
+  redirect: "https://covalent.example/api/connections/google/callback",
+};
 
 type Options = { emptyChats: boolean; nativeBridge: boolean };
 
@@ -60,6 +73,7 @@ export const test = base.extend<Options>({
         default: "test-model", default_effort: "medium",
       };
       else if (method === "GET" && path === "/api/voice") body = { available: false };
+      else if (method === "GET" && path === "/api/connections") body = { google };
       else if (method === "GET" && path === "/api/personalization") body = { personalization };
       else if (method === "PUT" && path === "/api/personalization") {
         personalization = request.postDataJSON();

@@ -278,6 +278,16 @@ impl Store {
         })
     }
 
+    /// Disable_everywhere turns one server off in every chat that has it on.
+    pub fn disable_everywhere(&self, alias: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE chats SET mcp_disabled = json_insert(mcp_disabled, '$[#]', ?1)
+             WHERE NOT EXISTS (SELECT 1 FROM json_each(mcp_disabled) WHERE value = ?1)",
+            [alias],
+        )?;
+        Ok(())
+    }
+
     pub fn set_mcp_disabled(&self, id: &str, disabled: &[String]) -> rusqlite::Result<()> {
         self.conn.execute(
             "UPDATE chats SET mcp_disabled = ?2 WHERE id = ?1",

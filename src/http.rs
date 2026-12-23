@@ -5,7 +5,7 @@ use crate::personalization::Personalization;
 use crate::speech::{self, Voice};
 use axum::body::{Body, Bytes};
 use axum::extract::ws::WebSocketUpgrade;
-use axum::extract::{DefaultBodyLimit, FromRef, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRef, Path, Query, Request, State};
 use axum::http::{header, uri::Authority, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -98,9 +98,26 @@ pub fn router(
             "/api/chats/{id}/mcp-consent/status",
             get(mcp_consent_status),
         )
+        .route("/api/connections", get(connections))
+        .route(
+            "/api/connections/google",
+            post(connect_google)
+                .delete(disconnect_google)
+                .route_layer(DefaultBodyLimit::max(MCP_CONSENT_BODY))
+                .route_layer(middleware::from_fn_with_state(
+                    token.clone(),
+                    mcp_same_origin,
+                )),
+        )
         .layer(admission.clone())
         .layer(locality.clone())
         // Also mark host, auth, method and extractor rejections as uncacheable.
+        .layer(middleware::from_fn(no_store));
+    // Google sends back whichever browser signed in, which for the iPhone app is Safari, where
+    // Covalent may have no cookie. The sign-in's one-time state admits it instead.
+    let callback = Router::new()
+        .route(crate::google::CALLBACK, get(google_callback))
+        .layer(locality.clone())
         .layer(middleware::from_fn(no_store));
     Router::new()
         .route("/api/voice", get(voice_available))
@@ -146,6 +163,7 @@ pub fn router(
         .layer(admission)
         .layer(locality)
         .merge(consent)
+        .merge(callback)
         .with_state(App {
             attach: Attach::new(chats.coding().clone()),
             chats,
@@ -361,7 +379,14 @@ where
 }
 
 async fn list(State(chats): State<Arc<Chats>>) -> impl IntoResponse {
-    blocking(move || Ok(json!({"chats": chats.list()?, "mcp_servers": chats.mcp_servers()}))).await
+    blocking(move || {
+        Ok(json!({
+            "chats": chats.list()?,
+            "mcp_servers": chats.mcp_servers(),
+            "mcp_opt_in": chats.mcp_opt_in(),
+        }))
+    })
+    .await
 }
 
 async fn coding_status(State(chats): State<Arc<Chats>>) -> impl IntoResponse {
@@ -401,14 +426,14 @@ async fn set_personalization(
 async fn create(State(chats): State<Arc<Chats>>, Json(body): Json<Value>) -> impl IntoResponse {
     blocking(move || {
         let disabled = match body.get("mcp_disabled") {
-            None => vec![],
-            Some(value) => serde_json::from_value(value.clone()).map_err(|_| {
+            None => None,
+            Some(value) => Some(serde_json::from_value(value.clone()).map_err(|_| {
                 Failure::new(
                     400,
                     "invalid_server",
                     "Expected a list of MCP server names.",
                 )
-            })?,
+            })?),
         };
         let chat =
             chats.create_with_mcp(body["model"].as_str(), body["effort"].as_str(), disabled)?;
@@ -470,6 +495,89 @@ async fn chat(State(chats): State<Arc<Chats>>, Path(id): Path<String>) -> impl I
         Ok(json!({"chat": chat, "messages": messages, "previews": previews}))
     })
     .await
+}
+
+/// Google_redirect is the address to register with Google for the name this request used,
+/// which `local` has already accepted.
+fn google_redirect(headers: &HeaderMap) -> String {
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    let host = host.unwrap_or("localhost");
+    // As in check_mcp_origin: this machine is reached over HTTP, every other name over HTTPS.
+    let scheme = if known(host, &[]) { "http" } else { "https" };
+    format!("{scheme}://{host}{}", crate::google::CALLBACK)
+}
+
+async fn connections(State(chats): State<Arc<Chats>>, headers: HeaderMap) -> Json<Value> {
+    let redirect = google_redirect(&headers);
+    Json(json!({"google": crate::google::status(chats.google(), &redirect)}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GoogleBody {
+    services: Vec<String>,
+}
+
+/// Connect_google starts a sign-in and answers with the Google page to open.
+async fn connect_google(
+    State(chats): State<Arc<Chats>>,
+    headers: HeaderMap,
+    Json(body): Json<GoogleBody>,
+) -> Result<Json<Value>, Failure> {
+    let google = chats.google().ok_or_else(crate::chats::no_google)?;
+    let url = google.begin(body.services, google_redirect(&headers))?;
+    Ok(Json(json!({ "url": url })))
+}
+
+async fn disconnect_google(State(chats): State<Arc<Chats>>) -> impl IntoResponse {
+    blocking(move || Ok(json!({"revoked": chats.disconnect_google()?}))).await
+}
+
+#[derive(Deserialize)]
+struct GoogleAnswer {
+    #[serde(default)]
+    state: String,
+    code: Option<String>,
+    error: Option<String>,
+}
+
+/// Google_callback finishes a sign-in in the browser it happened in and says how it went.
+async fn google_callback(
+    State(chats): State<Arc<Chats>>,
+    Query(answer): Query<GoogleAnswer>,
+) -> Response {
+    let finished = tokio::task::spawn_blocking(move || {
+        let Some(code) = answer.code else {
+            return Err(match answer.error.as_deref() {
+                Some("access_denied") => "The sign-in was cancelled.".to_owned(),
+                Some(error) => match crate::google::code(error) {
+                    Some(error) => format!("Google refused the sign-in ({error})."),
+                    None => "Google refused the sign-in.".into(),
+                },
+                None => "Google's answer was incomplete.".into(),
+            });
+        };
+        let google = chats
+            .google()
+            .ok_or_else(|| crate::chats::no_google().message)?;
+        let signed = google.finish(&answer.state, &code)?;
+        chats.connect_google(signed).map_err(|e| e.message)
+    })
+    .await
+    .unwrap_or_else(|_| Err("Covalent could not finish the sign-in.".into()));
+    let page = |title, text: &str| Html(access::notice(title, text));
+    match finished {
+        Ok(()) => page(
+            "Google is connected",
+            "Chats can use it now. If you came from the iPhone app, close this page and go back to it.",
+        )
+        .into_response(),
+        Err(why) => (
+            StatusCode::BAD_REQUEST,
+            page("Google is not connected", &why),
+        )
+            .into_response(),
+    }
 }
 
 // Native voice can run while the WebView is suspended. It only needs the status,
@@ -973,6 +1081,7 @@ mod tests {
             data: dir.into(),
             images: false,
             mcp_servers: Vec::new(),
+            google: None,
         }
     }
 

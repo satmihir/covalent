@@ -87,7 +87,7 @@ impl Token {
 }
 
 /// Fresh is 32 random bytes from the system, as 43 characters.
-fn fresh() -> Result<String, String> {
+pub(crate) fn fresh() -> Result<String, String> {
     let mut bytes = [0u8; 32];
     File::open("/dev/urandom")
         .and_then(|mut file| file.read_exact(&mut bytes))
@@ -103,6 +103,30 @@ pub fn page(wrong: bool) -> String {
     } else {
         ""
     };
+    shell(&format!(
+        r#"<form method="post" action="/login">
+  <label for="token">Access token</label>
+  <input id="token" name="token" type="password" autocomplete="current-password" autofocus required>
+  <button>Sign in</button>
+</form>
+{wrong}
+<p><small>Run <code>covalent token</code> on the machine Covalent runs on to see it.</small></p>
+"#
+    ))
+}
+
+/// Notice is a page that says one thing, for a browser that may not be signed in.
+pub fn notice(title: &str, text: &str) -> String {
+    let plain = |text: &str| text.replace('&', "&amp;").replace('<', "&lt;");
+    shell(&format!(
+        "<p><strong>{}</strong></p>\n<p>{}</p>\n<p><a href=\"/\">Open Covalent</a></p>\n",
+        plain(title),
+        plain(text)
+    ))
+}
+
+/// Shell is the look the pages outside the app share.
+fn shell(body: &str) -> String {
     format!(
         r#"<!doctype html>
 <html lang="en">
@@ -132,14 +156,7 @@ pub fn page(wrong: bool) -> String {
 </style>
 {LOGO}
 <h1>Covalent</h1>
-<form method="post" action="/login">
-  <label for="token">Access token</label>
-  <input id="token" name="token" type="password" autocomplete="current-password" autofocus required>
-  <button>Sign in</button>
-</form>
-{wrong}
-<p><small>Run <code>covalent token</code> on the machine Covalent runs on to see it.</small></p>
-</html>
+{body}</html>
 "#
     )
 }

@@ -155,6 +155,7 @@ cd web && npm run dev
 | `COVALENT_CLAUDE_CODE` | `claude` on the `PATH` | The Claude Code program that [Claude Code sessions](#claude-code) run. |
 | `COVALENT_HOSTS` | none | Extra host names to answer to, separated by commas, such as a Tailscale name. |
 | `COVALENT_MCP_SERVERS` | unset | Comma-separated re:agent MCP server aliases for discovery in regular chat threads. |
+| `COVALENT_GOOGLE_CLIENT_ID`, `COVALENT_GOOGLE_CLIENT_SECRET` | unset | The Google client that [Google account](#google-account) sign-in uses. Set both or neither. |
 
 re:agent's own settings, such as `REAGENT_OPENAI_BASE_URL`, apply as usual.
 Sessions are saved in re:agent's session store with the origin label
@@ -215,6 +216,43 @@ If a reply warns that the server may have acted,
 check the remote state before asking Covalent to try again. Covalent does not
 retry an uncertain call.
 
+### Google account
+
+Chats can read your Gmail, Calendar, Drive, Docs, Sheets, Slides and Tasks
+through the MCP servers Google runs. Access is read only: the sign-in asks for
+read scopes alone, so Google refuses anything that would change your data.
+
+Google needs to know which app is asking, so set up a client of your own once:
+
+1. In [Google Cloud](https://console.cloud.google.com/), make a project and
+   turn on the MCP API of each product you want.
+2. Set up its consent screen. Reports say sign-ins of an "External" app in
+   "Testing" end after seven days; publishing the app avoids that. Google then
+   warns that the app is unverified, which for your own client is expected.
+3. Create an OAuth client of type **Web application**. Its redirect address is
+   shown under **Connections** in Covalent's sidebar. It depends on the name you
+   open Covalent by, so register one for each name you will sign in from.
+4. Set `COVALENT_GOOGLE_CLIENT_ID` and `COVALENT_GOOGLE_CLIENT_SECRET` where
+   Covalent starts, and restart it.
+
+Then open **Connections**, pick what chats can read, and choose **Connect
+Google**. In the iPhone app this opens Safari; go back to the app when it says
+Google is connected.
+
+Each product is a server in the chat's **MCP** panel, where you can turn it off
+for one chat. Gmail is the other way round: it is off in every chat, old and
+new, until you turn it on there. Anyone can send you mail, and chats can search
+the web, so a message could try to talk a chat into putting private text in a
+search. Turn Gmail on in chats where you want it, and off when you are done.
+
+Reads run without asking. What they return goes to the model you are talking to
+and stays in the chat's history. Long documents and threads are cut at 32 KiB.
+
+Covalent keeps the sign-in in `google.json` in its data folder, readable only by
+its own account, and never sends it to the browser or the model. Coding sessions
+run as that account too, so they could read the file. **Disconnect** deletes it
+and asks Google to revoke it.
+
 ## Signing in
 
 Covalent makes a random access token the first time it starts and keeps it in
@@ -227,7 +265,10 @@ its data folder as `token`, readable only by you. Print it with:
 A browser asks for it once and then remembers for a year, in a cookie the page's
 scripts cannot read. Any other client sends it with each request as
 `Authorization: Bearer <token>`. Every request needs it, including ones from
-this machine: behind a proxy, every request looks like one of those.
+this machine: behind a proxy, every request looks like one of those. The one
+exception is the page Google sends you back to after a
+[Google sign-in](#google-account), which needs the one-time code Covalent gave
+that sign-in instead.
 
 The token is the whole of Covalent's access control. There are no accounts, and
 anyone who has it can read and use every chat, its files, and the coding
