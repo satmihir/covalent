@@ -8,9 +8,6 @@ mod files;
 mod http;
 #[cfg(test)]
 mod mcp_chat_tests;
-mod native_cli;
-mod native_sessions;
-mod native_transcript;
 mod personalization;
 mod repos;
 mod speakable;
@@ -24,12 +21,20 @@ mod widget_voice;
 use std::path::PathBuf;
 
 fn main() {
-    // `covalent reagent ARGS` is re:agent's own command line, so a coding Session runs in a
-    // process of its own from this same binary and outlives a restart of the server.
+    // `covalent reagent ARGS` is re:agent's own command line, for signing in and inspecting.
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "reagent") {
         reagent::terminal::install_panic_hook();
         std::process::exit(reagent::cli::main_os(args[1..].to_vec()));
+    }
+    // `covalent reactor-seat` serves one coding session, in a process of its own from this
+    // same binary that outlives a restart of the server.
+    if args.first().is_some_and(|arg| arg == "reactor-seat") {
+        let args: Vec<String> = args[1..]
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        std::process::exit(reactor::seat::main(&args));
     }
     // `covalent token` prints the access token a new device signs in with.
     if args.first().is_some_and(|arg| arg == "token") {
@@ -141,7 +146,13 @@ async fn serve() -> Result<(), String> {
                 .collect()
         })
         .unwrap_or_default();
-    let app = http::router(chats::Chats::new(store, launch), voice, &web, &hosts, token);
+    let chats = chats::Chats::new(store, launch);
+    // Coding sessions that went on without the server are followed again from here. Chats work
+    // without them, so a failure is only said.
+    if let Err(error) = chats.coding().reactor() {
+        eprintln!("covalent: {error}");
+    }
+    let app = http::router(chats, voice, &web, &hosts, token);
     // No graceful shutdown: open event streams never finish, and re:agent has already saved
     // every accepted step, so Ctrl-C ending the process loses nothing a restart cannot report.
     axum::serve(listener, app)

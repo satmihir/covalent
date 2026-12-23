@@ -30,7 +30,7 @@ ssh HOST 'cd ~/src/covalent && git pull --ff-only && ~/.cargo/bin/cargo build --
 The page is built last, right before the restart: new page code served by the
 old server can come up blank. A restart cuts off any reply being written, which
 the chat then shows as interrupted, so say when you are about to restart.
-Coding sessions run as `covalent reagent serve` processes of their own and keep
+Coding sessions run as `covalent reactor-seat` processes of their own and keep
 working through it, on the binary they started with; the next one started uses
 the new build.
 

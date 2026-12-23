@@ -136,9 +136,7 @@ impl Launch {
         }
         instructions.push_str(confirmation::PROMPT);
         instructions.push_str(crate::widget::PROMPT);
-        // An absolute setting opts in. Do not run the CLI just to describe a tool.
-        let claude_code_configured = std::env::var_os("COVALENT_CLAUDE_CODE")
-            .is_some_and(|path| std::path::Path::new(&path).is_absolute());
+        let claude_code = crate::coding::claude_code().is_some();
         SessionOptions {
             workspace,
             model,
@@ -152,7 +150,7 @@ impl Launch {
             max_steps: MAX_STEPS,
             max_tool_calls: MAX_TOOL_CALLS,
             origin: Some("covalent".into()),
-            host_tools: crate::tools::declarations(&crate::tools::models(), claude_code_configured),
+            host_tools: crate::tools::declarations(&crate::tools::models(), claude_code),
             ..SessionOptions::default()
         }
     }
@@ -2383,7 +2381,7 @@ fn chat_tool_schema(tools: &[HostTool]) -> ChatToolSchema {
                 })
                 && backend["type"] == "string"
                 && backend["enum"].as_array().is_some_and(|values| {
-                    matches!(values.as_slice(), [value] if value == crate::native_sessions::BACKEND)
+                    matches!(values.as_slice(), [value] if value == crate::coding::CLAUDE_CODE)
                 }) => ChatToolSchema::Native,
         _ => ChatToolSchema::Unknown,
     }
@@ -2692,23 +2690,19 @@ mod tests {
 
     #[test]
     fn new_and_resumed_chats_keep_their_own_coding_tool_schema() {
-        use crate::coding::{tests::isolated, Coding};
-        use crate::native_sessions::tests::Fixture;
+        use crate::coding::tests::{claude_calls, coding, isolated};
         let Some(root) =
             isolated("chats::tests::new_and_resumed_chats_keep_their_own_coding_tool_schema")
         else {
             return;
         };
-        // This test runs alone in the child process. Advertise configuration, but never run
-        // the production CLI; the injected fixture below owns every native command.
-        std::env::set_var("COVALENT_CLAUDE_CODE", root.join("not-installed"));
-        let fake = Fixture::new();
-        let native = fake.native();
-        fake.write("trusted", "");
-        let start = fake.start(&native).unwrap();
+        let coding = coding(&root);
+        let (start, _) = coding
+            .start_claude("me/proj", "ship-it", "HOLD_ME", "", "", &Default::default())
+            .unwrap();
         let native_id = start["session_id"].as_str().unwrap();
-        assert_eq!(fake.calls(), "launch\n");
-        let dir = fake.data.clone();
+        let native_state = || coding.status(native_id).unwrap()["state"].clone();
+        let dir = coding.data.clone();
         let launch = Launch {
             model: Some("gpt-6-sol".into()),
             effort: Some("low".into()),
@@ -2788,11 +2782,7 @@ mod tests {
         let old_id = old.get_snapshot().unwrap().session.session_id;
         old.close().unwrap();
         let store = Store::open(&dir.join("covalent.db")).unwrap();
-        let chats = Chats::with_coding(
-            store,
-            launch,
-            Coding::with_native_fixture(dir, native.clone()),
-        );
+        let chats = Chats::with_coding(store, launch, coding.clone());
         let reopened = chats.session(&old_id).unwrap();
         // This local control writes a fresh checkpoint from the resumed configuration.
         apply(
@@ -2821,17 +2811,14 @@ mod tests {
         );
         assert!(!stop.ok, "{stop:?}");
         assert_eq!(stop.code.bytes, b"host_tool_failed");
-        assert!(
-            String::from_utf8_lossy(&stop.message.bytes).contains("there is no re:agent session")
-        );
+        assert!(String::from_utf8_lossy(&stop.message.bytes).contains("there is no coding session"));
         // Native has the same branch name. For the legacy chat it does not make that name
         // ambiguous, and the existing re:agent stop routing remains available.
         let stop = call_coding_tool(&reopened, "STOP_TEST_SESSION ship-it", "session_stop");
         assert!(stop.ok, "{stop:?}");
         let data: Value = serde_json::from_slice(&stop.data.bytes).unwrap();
         assert_eq!(data["note"], "it was not working");
-        assert_eq!(fake.calls(), "launch\n");
-        assert_eq!(fake.row(&native).phase, crate::store::NativePhase::Bound);
+        assert_eq!(native_state(), "working");
         reopened.close().unwrap();
 
         let new_id = chats.create(None, None).unwrap().id;
@@ -2848,7 +2835,7 @@ mod tests {
         assert!(start["description"]
             .as_str()
             .unwrap()
-            .contains("launch still checks"));
+            .contains("was installed when"));
         assert!(saved["instructions"]
             .as_str()
             .unwrap()
@@ -2891,15 +2878,14 @@ mod tests {
         let data: Value = serde_json::from_slice(&stop.data.bytes).unwrap();
         assert_eq!(data["session_id"], native_id);
         assert_eq!(data["state"], "stopped");
-        assert_eq!(fake.calls(), "launch\nstop\n");
-        assert_eq!(fake.row(&native).phase, crate::store::NativePhase::Stopped);
+        assert_eq!(native_state(), "stopped");
+        assert_eq!(claude_calls(&root), ["start"]);
         reopened.close().unwrap();
     }
 
     #[test]
     fn resumed_unknown_schema_cannot_stop_either_same_named_session() {
-        use crate::coding::tests::{eventually, isolated};
-        use crate::native_sessions::tests::Fixture;
+        use crate::coding::tests::{coding, eventually, isolated};
         use reagent::session_socket::{self, Request};
         use std::time::Duration;
 
@@ -2908,18 +2894,19 @@ mod tests {
         else {
             return;
         };
-        let fake = Fixture::new();
-        let native = fake.native();
-        fake.write("trusted", "");
-        let started = fake.start(&native).unwrap();
+        let coding = coding(&root);
+        let (started, _) = coding
+            .start_claude("me/proj", "ship-it", "HOLD_ME", "", "", &Default::default())
+            .unwrap();
         let native_id = started["session_id"].as_str().unwrap();
+        let native_state = || coding.status(native_id).unwrap()["state"].clone();
         let launch = Launch {
             model: Some("gpt-6-sol".into()),
             effort: Some("low".into()),
             title_model: None,
             title_effort: None,
             scripted: None,
-            data: fake.data.clone(),
+            data: coding.data.clone(),
             images: false,
             mcp_servers: Vec::new(),
         };
@@ -2985,9 +2972,8 @@ mod tests {
         );
         original.close().unwrap();
 
-        let store = Store::open(&fake.data.join("covalent.db")).unwrap();
-        let coding = crate::coding::Coding::with_native_fixture(fake.data.clone(), native.clone());
-        let chats = Chats::with_coding(store, launch, coding);
+        let store = Store::open(&coding.data.join("covalent.db")).unwrap();
+        let chats = Chats::with_coding(store, launch, coding.clone());
         let resumed = chats.session(&chat_id).unwrap();
         for target in ["ship-it", legacy_id, native_id] {
             let outcome = call_coding_tool(
@@ -3005,8 +2991,7 @@ mod tests {
             assert!(message.contains("use a new chat"), "{message}");
         }
         assert!(working(), "the re:agent run must not be stopped");
-        assert_eq!(fake.row(&native).phase, crate::store::NativePhase::Bound);
-        assert_eq!(fake.calls(), "launch\n");
+        assert_eq!(native_state(), "working");
 
         let listed = call_coding_tool(&resumed, "LIST_TEST_SESSIONS", "session_list");
         assert!(listed.ok, "{listed:?}");
@@ -3022,7 +3007,6 @@ mod tests {
             let outcome = call_coding_tool(&resumed, &format!("{command} {native_id}"), tool);
             assert!(!outcome.ok, "{outcome:?}");
         }
-        assert_eq!(fake.calls(), "launch\n");
         assert!(resumed.read_entries(None, 100).unwrap().entries.iter().any(|entry| matches!(
             &entry.content, session_api::EntryContent::User { text, .. } if text.bytes == b"Before reopening"
         )));
@@ -3036,6 +3020,7 @@ mod tests {
         // Keep the run live through all assertions. End the mock SSE stream normally
         // so teardown does not depend on cancelling a request that is still streaming.
         std::fs::write(release_hold, []).unwrap();
+        coding.stop(native_id).unwrap();
         socket_result
             .recv_timeout(Duration::from_secs(5))
             .expect("legacy session socket did not shut down after releasing its model")
