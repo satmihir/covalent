@@ -1,18 +1,15 @@
-use crate::native_sessions::Native;
 use crate::repos;
-use crate::store::NativeSession;
+use reactor::{Harness, Labels, Permissions, Reactor, Spec, Workspace};
 use reagent::session_api::{
-    read_saved_entries, saved_sessions, BlockView, CommandInfo, ContentBytes, EntryContent,
-    EntryView, RunInfo, RunKind, RunRef, RunState, SavedSession, SessionSnapshot,
+    read_saved_entries, saved_sessions, BlockView, ContentBytes, EntryContent, EntryView, RunKind,
+    RunRef, RunState, SavedEntryPage, SavedSession, SessionRef, SessionSnapshot,
 };
 use reagent::session_socket::{call, Request};
 use serde_json::{json, Value};
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{atomic::AtomicBool, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// LISTED bounds how many Sessions a list names, so it can be read aloud.
@@ -41,35 +38,48 @@ pub(crate) const VIEW_NOTE: &str =
     work there. Push and open a pull request only when the message asks for one, and never \
     merge.";
 
-/// BACKEND names re:agent Sessions in tool data, as Claude Code's say `claude-code`.
+/// BACKEND names re:agent Sessions in tool data, as Claude Code's say `CLAUDE_CODE`.
 pub(crate) const BACKEND: &str = "re:agent";
+pub(crate) const CLAUDE_CODE: &str = "claude-code";
 
-/// Coding starts and reaches coding Sessions: re:agent Sessions working in worktrees, each in
-/// a process of its own, run by `launcher` (this binary's `reagent` mode).
-#[derive(Clone, Debug)]
+/// CLAUDE_MODEL is what a Claude Code session runs unless the user names a model: the newest
+/// Opus. Its effort is then Claude Code's own default for the model.
+pub(crate) const CLAUDE_MODEL: &str = "opus";
+
+/// UNWATCHED is how long a coding turn goes on with no Covalent running, so that stopping
+/// Covalent for a while, or the machine it is updated on being slow, ends no work.
+const UNWATCHED: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Coding starts and reaches coding sessions, of re:agent or Claude Code, through reactor: each
+/// works in a worktree Covalent makes, in a seat process of its own (this binary's
+/// `reactor-seat` mode) that outlives Covalent. reactor starts, resumes, stops and follows
+/// them; Covalent names them and tells its chats about them.
+#[derive(Clone)]
 pub struct Coding {
-    /// data is Covalent's data folder, holding `repos/`, `worktrees/` and `coding-logs/`.
+    /// data is Covalent's data folder, holding `repos/`, `worktrees/` and `reactor/`.
     pub data: PathBuf,
-    /// launcher is the program and leading arguments that run re:agent's command line.
-    pub launcher: Vec<OsString>,
-    /// idle_exit is how long a coding Session's process stays with nothing to do, such as `10m`.
-    pub idle_exit: String,
-    native: Native,
+    config: reactor::Config,
+    /// reactor is opened by the first call that needs it, and stays open.
+    reactor: Arc<Mutex<Option<Reactor>>>,
     chat_schema: ChatToolSchema,
 }
 
 /// The coding tool contract that was verified for this chat opening.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChatToolSchema {
+    /// Legacy chats were told only of re:agent sessions.
     Legacy,
+    /// Native chats can also start and reach Claude Code sessions.
     Native,
     Unknown,
 }
 
-/// Begun is a Run that a tool started in a coding Session, for its chat to watch.
+/// Begun is a Run that a tool started in a coding session, for its chat to watch.
 #[derive(Clone, Debug)]
 pub struct Begun {
     pub name: String,
+    pub backend: &'static str,
+    /// run names the agent's own session, and as its instance reactor's ID for that session.
     pub run: RunRef,
 }
 
@@ -78,8 +88,6 @@ pub enum Outcome {
     Completed,
     Failed,
     Unknown,
-    /// The session is waiting on something only the user can answer.
-    NeedsInput,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -118,42 +126,70 @@ impl Ended {
     }
 }
 
-/// Listed is one coding Session as the tools name it.
+/// Listed is one coding session as the tools name it.
 pub(crate) struct Listed {
     pub(crate) saved: SavedSession,
-    /// name is the worktree's branch for Sessions Covalent started, else the folder's name.
+    pub(crate) backend: &'static str,
+    /// name is the worktree's branch for sessions Covalent started, else the folder's name.
     pub(crate) name: String,
-    /// repo is `owner/name` for Sessions Covalent started, else empty.
+    /// repo is `owner/name` for sessions Covalent started, else empty.
     pub(crate) repo: String,
     pub(crate) state: &'static str,
+    /// seat is reactor's ID for a Claude Code session, whose history reactor keeps.
+    seat: Option<String>,
+    /// old_id is the ID chats knew a Claude Code session by before reactor ran it.
+    old_id: Option<String>,
 }
 
 impl Listed {
+    fn has_id(&self, which: &str) -> bool {
+        self.saved.session_id == which || self.old_id.as_deref() == Some(which)
+    }
+
     fn matches(&self, which: &str) -> bool {
         self.name == which
             || (!self.repo.is_empty() && format!("{}/{}", self.repo, self.name) == which)
-            || self.saved.session_id == which
+            || self.has_id(which)
+    }
+
+    /// Page reads the session's history, ending before Entry `before`.
+    fn page(&self, coding: &Coding, before: Option<u64>) -> Result<SavedEntryPage, String> {
+        match &self.seat {
+            Some(seat) => coding.reactor()?.read(seat, before).map_err(|e| e.message),
+            None => read_saved_entries(&self.saved.session_id, before, 100).map_err(|e| e.message),
+        }
     }
 }
 
+/// Claude_code is the Claude Code program: `COVALENT_CLAUDE_CODE`, or `claude` on the PATH.
+pub(crate) fn claude_code() -> Option<PathBuf> {
+    if let Some(named) = std::env::var_os("COVALENT_CLAUDE_CODE").filter(|v| !v.is_empty()) {
+        return Some(named.into());
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join("claude"))
+        .find(|program| program.is_file())
+}
+
 impl Coding {
-    /// New runs coding Sessions with this same binary.
+    /// New runs coding sessions with this same binary. Nothing is opened or made yet.
     pub fn new(data: PathBuf) -> Self {
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("covalent"));
-        Self {
-            native: Native::new(data.clone()),
-            chat_schema: ChatToolSchema::Native,
-            data,
-            launcher: vec![exe.into(), "reagent".into()],
-            idle_exit: "10m".into(),
-        }
+        Self::with_seat(data, vec![exe.into(), "reactor-seat".into()])
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_native_fixture(data: PathBuf, native: Native) -> Self {
+    /// With_seat runs coding sessions' processes with `seat`.
+    fn with_seat(data: PathBuf, seat: Vec<OsString>) -> Self {
+        let mut config = reactor::Config::new(data.join("reactor"), seat);
+        config.unwatched_limit = UNWATCHED;
+        if let Some(program) = claude_code() {
+            config.claude.program = program.into();
+        }
         Self {
-            native,
-            ..Self::new(data)
+            data,
+            config,
+            reactor: Arc::default(),
+            chat_schema: ChatToolSchema::Native,
         }
     }
 
@@ -165,8 +201,84 @@ impl Coding {
         }
     }
 
-    fn native(&self) -> Option<&Native> {
-        (self.chat_schema == ChatToolSchema::Native).then_some(&self.native)
+    /// Reactor is the open reactor. The server opens it as it starts, so that sessions which
+    /// went on without it are followed again at once.
+    pub fn reactor(&self) -> Result<Reactor, String> {
+        let mut held = self.reactor.lock().unwrap();
+        if let Some(reactor) = &*held {
+            return Ok(reactor.clone());
+        }
+        let reactor = Reactor::open(self.config.clone())
+            .map_err(|e| format!("Covalent cannot run coding sessions: {}", e.message))?;
+        self.adopt_old_claude(&reactor);
+        *held = Some(reactor.clone());
+        Ok(reactor)
+    }
+
+    /// Adopt_old_claude hands reactor the Claude Code sessions Covalent ran itself before it
+    /// had reactor, as `claude --bg`, once each. One that still has a process is left for the
+    /// next start: two processes must not write one session.
+    fn adopt_old_claude(&self, reactor: &Reactor) {
+        let old = match old_claude(&self.data.join("covalent.db")) {
+            Ok(old) => old,
+            // A store that never had such sessions has no table of them.
+            Err(_) => return,
+        };
+        let known = reactor.list(&Labels::new()).unwrap_or_default();
+        let old: Vec<_> = old
+            .into_iter()
+            .filter(|(id, ..)| !known.iter().any(|s| s.labels.get("old_id") == Some(id)))
+            .collect();
+        if old.is_empty() {
+            return;
+        }
+        let running = match running_claude(&self.config.claude.program) {
+            Ok(running) => running,
+            Err(e) => {
+                eprintln!("covalent: earlier Claude Code sessions are not carried over yet: {e}");
+                return;
+            }
+        };
+        for (id, cli_id, worktree, model, effort) in old {
+            if running.contains(&cli_id) || !Path::new(&worktree).is_dir() {
+                continue;
+            }
+            let mut spec = self.spec(Harness::ClaudeCode, worktree.into(), model, effort);
+            spec.labels.insert("old_id".into(), id.clone());
+            if let Err(e) = reactor.adopt(spec, &cli_id) {
+                eprintln!("covalent: carry over Claude Code session {id}: {e}");
+            }
+        }
+    }
+
+    /// Spec is how every coding session runs: it writes, runs commands and may use agents. It
+    /// is not sandboxed. Claude Code may search the web, as it does by itself.
+    fn spec(
+        &self,
+        harness: Harness,
+        workspace: PathBuf,
+        model: String,
+        effort: Option<String>,
+    ) -> Spec {
+        let backend = match harness {
+            Harness::Reagent => BACKEND,
+            Harness::ClaudeCode => CLAUDE_CODE,
+        };
+        Spec {
+            harness,
+            workspace: Workspace::Existing(workspace),
+            model,
+            effort: effort.filter(|e| !e.is_empty()),
+            instructions: None,
+            permissions: Permissions {
+                read_only: false,
+                commands: true,
+                web_search: harness == Harness::ClaudeCode,
+                agents: true,
+            },
+            host_tools: vec![],
+            labels: Labels::from([("backend".into(), backend.into())]),
+        }
     }
 
     fn require_session_mutations(&self) -> Result<(), String> {
@@ -176,50 +288,37 @@ impl Coding {
         Ok(())
     }
 
-    /// List names the newest coding Sessions on this machine, working ones first, including
-    /// those started in a terminal; Covalent's own chats are left out.
+    /// List names the newest coding sessions on this machine, working ones first, including
+    /// re:agent ones started in a terminal; Covalent's own chats are left out.
     pub fn list(&self) -> Result<Value, String> {
         let mut sessions = self.sessions()?;
-        sessions.sort_by_key(|s| s.state != "working");
-        // Leave room for both backends without shrinking the legacy list when there are no
-        // native sessions. Each backend can fill space the other backend doesn't need.
-        let (mut rows, native_count) = if let Some(native) = self.native() {
-            let native_limit = LISTED - sessions.len().min(LISTED / 2);
-            native.list(native_limit)?
-        } else {
-            (Vec::new(), 0)
-        };
-        rows.extend(
-            sessions
-                .iter()
-                .take(LISTED.saturating_sub(rows.len()))
-                .map(|s| {
-                    json!({
-                        "name": s.name,
-                        "backend": "re:agent",
-                        "session_id": s.saved.session_id,
-                        "repo": s.repo,
-                        "folder": s.saved.workspace,
-                        "state": s.state,
-                        "model": s.saved.model,
-                        "last_saved": ago(s.saved.modified_at_ms),
-                        "first_message": s.saved.first_message,
-                    })
-                }),
-        );
-        Ok(
-            json!({"sessions": rows, "more": (sessions.len() + native_count).saturating_sub(LISTED)}),
-        )
+        sessions.sort_by_key(|s| (s.state != "working", u64::MAX - s.saved.modified_at_ms));
+        let more = sessions.len().saturating_sub(LISTED);
+        let rows: Vec<Value> = sessions
+            .iter()
+            .take(LISTED)
+            .map(|s| {
+                json!({
+                    "name": s.name,
+                    "backend": s.backend,
+                    "session_id": s.saved.session_id,
+                    "repo": s.repo,
+                    "folder": s.saved.workspace,
+                    "state": s.state,
+                    "model": s.saved.model,
+                    "last_saved": ago(s.saved.modified_at_ms),
+                    "first_message": s.saved.first_message,
+                })
+            })
+            .collect();
+        Ok(json!({"sessions": rows, "more": more}))
     }
 
-    /// Status describes one coding Session: its state, its latest reply, its recent tool
+    /// Status describes one coding session: its state, its latest reply, its recent tool
     /// calls, and what git says about its worktree.
     pub fn status(&self, which: &str) -> Result<Value, String> {
-        if let Some((native, session)) = self.find_native(which)? {
-            return native.status(&session);
-        }
         let s = self.find(which)?;
-        let page = read_saved_entries(&s.saved.session_id, None, 100).map_err(|e| e.message)?;
+        let page = s.page(self, None)?;
         let reply = page.entries.iter().rev().find_map(|e| assistant_text(e));
         let calls: Vec<String> = page
             .entries
@@ -232,14 +331,18 @@ impl Coding {
             .rev()
             .collect();
         let usage = &s.saved.usage;
-        Ok(json!({
+        let failure = (s.state == "failed").then(|| match s.saved.blocked.as_str() {
+            "" => format!("{}: {}", s.saved.last_status, s.saved.last_reason),
+            blocked => format!("{blocked}: {}", s.saved.last_reason),
+        });
+        let mut status = json!({
             "name": s.name,
-            "backend": BACKEND,
+            "backend": s.backend,
             "session_id": s.saved.session_id,
             "repo": s.repo,
             "folder": s.saved.workspace,
             "state": s.state,
-            "failure": (s.state == "failed").then(|| format!("{}: {}", s.saved.blocked, s.saved.last_reason)),
+            "failure": failure,
             "model": s.saved.model,
             "effort": s.saved.reasoning_effort,
             "last_saved": ago(s.saved.modified_at_ms),
@@ -247,20 +350,28 @@ impl Coding {
             "last_reply": reply.map(|r| clip(&r, REPLY)),
             "recent_tool_calls": calls,
             "git": repos::facts(Path::new(&s.saved.workspace)),
-        }))
+        });
+        if s.old_id.is_some() {
+            status["note"] = json!("Work from before Covalent moved this session to reactor is not in this status or session_read. The agent remembers it: use session_ask.");
+        }
+        // Only one process may write a Claude Code session, so not while its own runs.
+        if s.backend == CLAUDE_CODE && !s.saved.open {
+            status["open_in_terminal"] = json!(format!(
+                "cd '{}' && claude --resume {}",
+                s.saved.workspace, s.saved.session_id
+            ));
+        }
+        Ok(status)
     }
 
-    /// Read pages back through a Session's history, newest last, from `before` when given.
+    /// Read pages back through a session's history, newest last, from `before` when given.
     pub fn read(&self, which: &str, before: Option<u64>) -> Result<Value, String> {
-        if let Some((native, session)) = self.find_native(which)? {
-            return native.read(&session, before);
-        }
         let s = self.find(which)?;
-        let page = read_saved_entries(&s.saved.session_id, before, 30).map_err(|e| e.message)?;
+        let page = s.page(self, before)?;
         let mut lines: Vec<String> = Vec::new();
         let mut size = 0;
         let mut first = page.start + page.entries.len() as u64;
-        for entry in page.entries.iter().rev() {
+        for entry in page.entries.iter().rev().take(30) {
             let line = describe(entry);
             if line.is_empty() {
                 first = entry.index;
@@ -276,7 +387,7 @@ impl Coding {
         lines.reverse();
         Ok(json!({
             "name": s.name,
-            "backend": BACKEND,
+            "backend": s.backend,
             "session_id": s.saved.session_id,
             "repo": s.repo,
             "history": lines,
@@ -284,29 +395,8 @@ impl Coding {
         }))
     }
 
-    /// Start_native starts a Claude Code session on `task` in a new worktree of `repo`.
-    pub fn start_native(
-        &self,
-        repo: &str,
-        name: &str,
-        task: &str,
-        model: &str,
-        effort: &str,
-        cancelled: &AtomicBool,
-    ) -> Result<(Value, Begun), String> {
-        self.require_session_mutations()?;
-        let native = self.native().ok_or(
-            "This chat's coding tools do not support Claude Code; use a new chat for that backend",
-        )?;
-        session_name(name)?;
-        if task.trim().is_empty() {
-            return Err("the task is empty".into());
-        }
-        native.start(repo, name, task, model, effort, cancelled)
-    }
-
-    /// Start makes a worktree on a new branch `name` in `repo`, starts a Session there with
-    /// the resolved CLI settings, and gives it `task`.
+    /// Start makes a worktree on a new branch `name` in `repo`, starts a re:agent Session there
+    /// with the resolved CLI settings, and gives it `task`.
     pub fn start(
         &self,
         repo: &str,
@@ -318,58 +408,127 @@ impl Coding {
         self.require_session_mutations()?;
         session_name(name)?;
         let (model, effort) = resolve(model, effort)?;
+        self.begin(
+            Harness::Reagent,
+            (repo, name, task),
+            model,
+            effort,
+            &AtomicBool::new(false),
+        )
+    }
+
+    /// Start_claude is `start` for Claude Code, with the user's `model` and `effort` or the
+    /// defaults where those are empty.
+    pub fn start_claude(
+        &self,
+        repo: &str,
+        name: &str,
+        task: &str,
+        model: &str,
+        effort: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<(Value, Begun), String> {
+        self.require_session_mutations()?;
+        if self.chat_schema != ChatToolSchema::Native {
+            return Err("This chat's coding tools do not support Claude Code; use a new chat for that backend".into());
+        }
+        session_name(name)?;
+        if claude_code().is_none() {
+            return Err("Claude Code is not installed where Covalent runs: there is no `claude` on its PATH, and COVALENT_CLAUDE_CODE is not set".into());
+        }
+        let model = if model.is_empty() {
+            CLAUDE_MODEL
+        } else {
+            model
+        };
+        self.begin(
+            Harness::ClaudeCode,
+            (repo, name, task),
+            model.into(),
+            effort.into(),
+            cancelled,
+        )
+    }
+
+    fn begin(
+        &self,
+        harness: Harness,
+        (repo, name, task): (&str, &str, &str),
+        model: String,
+        effort: String,
+        cancelled: &AtomicBool,
+    ) -> Result<(Value, Begun), String> {
         if task.trim().is_empty() {
             return Err("the task is empty".into());
         }
+        repos::repo(repo)?;
+        let reactor = self.reactor()?;
         let worktree = repos::add_worktree(&self.data, repo, name)?;
-        let args: Vec<OsString> = vec![
-            "serve".into(),
-            "--workspace".into(),
-            worktree.clone().into(),
-            "--model".into(),
-            model.as_str().into(),
-            "--reasoning-effort".into(),
-            effort.as_str().into(),
-        ];
-        let started = self
-            .launch(&args, &format!("{}-{name}", repo.replace('/', "-")))
-            .and_then(|id| self.send_to(&id, task, NOTE).map(|run| (id, run)));
-        let (id, run) = match started {
-            Ok(started) => started,
+        // The agent program names its folder by its real path, and sessions are found by it.
+        let folder = worktree.canonicalize().unwrap_or(worktree);
+        let spec = self.spec(harness, folder, model.clone(), Some(effort.clone()));
+        let started = if cancelled.load(Ordering::Acquire) {
+            Err("the reply was stopped before the session started".into())
+        } else {
+            reactor.start(spec).map_err(|e| e.message)
+        };
+        let started = started.and_then(|seat| {
+            self.send_to(&reactor, &seat, name, task).map_err(|e| {
+                let _ = reactor.retire(&seat, false);
+                e
+            })
+        });
+        let begun = match started {
+            Ok(begun) => begun,
             Err(e) => {
                 repos::remove_worktree(&self.data, repo, name);
                 return Err(e);
             }
         };
-        let begun = Begun {
-            name: name.into(),
-            run,
+        let id = &begun.run.session.session_id;
+        let effort = if effort.is_empty() {
+            "default"
+        } else {
+            &effort
         };
-        let data = json!({"name": name, "backend": BACKEND, "repo": repo, "session_id": id, "model": model, "effort": effort, "branch": name, "state": "working"});
+        let data = json!({"name": name, "backend": begun.backend, "repo": repo, "session_id": id, "model": model, "effort": effort, "branch": name, "state": "working"});
         Ok((data, begun))
     }
 
-    /// Send gives a coding Session a new message, starting its process if it has none. A
+    /// Send gives a coding session a new message, starting its process if it has none. A
     /// message sent while it works waits for the Run in progress.
-    pub fn send(
-        &self,
-        which: &str,
-        message: &str,
-        cancelled: &AtomicBool,
-    ) -> Result<(Value, Begun), String> {
+    pub fn send(&self, which: &str, message: &str) -> Result<(Value, Begun), String> {
         self.require_session_mutations()?;
-        if let Some((native, session)) = self.find_native(which)? {
-            return native.send(&session, message, cancelled);
-        }
         let s = self.find(which)?;
-        self.serve(&s)?;
-        let run = self.send_to(&s.saved.session_id, message, NOTE)?;
-        let begun = Begun {
-            name: s.name.clone(),
-            run,
-        };
-        let data = json!({"name": s.name, "backend": BACKEND, "session_id": s.saved.session_id, "state": "working"});
+        let (reactor, seat) = self.reach(&s).map_err(|e| e.message)?;
+        let begun = self.send_to(&reactor, &seat, &s.name, message)?;
+        let data = json!({"name": s.name, "backend": s.backend, "session_id": s.saved.session_id, "state": "working"});
         Ok((data, begun))
+    }
+
+    fn send_to(
+        &self,
+        reactor: &Reactor,
+        seat: &str,
+        name: &str,
+        text: &str,
+    ) -> Result<Begun, String> {
+        let run_id = reactor
+            .send(seat, text, Some(NOTE))
+            .map_err(|e| e.message)?;
+        let info = reactor.status(seat).map_err(|e| e.message)?;
+        let claude = info.labels.get("backend").is_some_and(|b| b == CLAUDE_CODE);
+        Ok(Begun {
+            name: name.into(),
+            backend: if claude { CLAUDE_CODE } else { BACKEND },
+            run: RunRef {
+                session: SessionRef {
+                    session_id: info.agent_session.unwrap_or_default(),
+                    instance_id: seat.into(),
+                },
+                run_id,
+            },
+        })
     }
 
     /// Send_from_view gives an attachable Session a message the user typed while watching it,
@@ -379,23 +538,46 @@ impl Coding {
         s: &Listed,
         request_id: &str,
         text: &str,
-    ) -> Result<bool, reagent::session_api::ApiError> {
-        let unavailable = |message: String| reagent::session_api::ApiError {
-            code: "unavailable",
+    ) -> Result<bool, reactor::Error> {
+        let (reactor, seat) = self.reach(s)?;
+        let queued = reactor.status(&seat)?.state == reactor::State::Working;
+        reactor.send_once(&seat, request_id, text, Some(VIEW_NOTE))?;
+        Ok(queued)
+    }
+
+    /// Reach returns reactor and its ID for a session, which it takes over first if the session
+    /// was started without it: by an earlier Covalent, or in a terminal.
+    fn reach(&self, s: &Listed) -> Result<(Reactor, String), reactor::Error> {
+        let unavailable = |message: String| reactor::Error {
+            code: "unavailable".into(),
             message,
         };
-        self.serve(s).map_err(unavailable)?;
+        let reactor = self.reactor().map_err(unavailable)?;
+        if let Some(seat) = &s.seat {
+            return Ok((reactor, seat.clone()));
+        }
         let id = &s.saved.session_id;
-        let queued = call::<SessionSnapshot>(id, &Request::GetSnapshot)?
-            .active_conversation_run
-            .is_some();
-        let request = Request::SendMessage {
-            request_id: request_id.into(),
-            text: text.into(),
-            note: Some(VIEW_NOTE.into()),
-        };
-        call::<CommandInfo>(id, &request)?;
-        Ok(queued)
+        let known = reactor.list(&Labels::new())?;
+        if let Some(known) = known
+            .into_iter()
+            .find(|k| k.agent_session.as_deref() == Some(id))
+        {
+            return Ok((reactor, known.id));
+        }
+        let spec = self.spec(
+            Harness::Reagent,
+            PathBuf::from(&s.saved.workspace),
+            s.saved.model.clone(),
+            Some(s.saved.reasoning_effort.clone()),
+        );
+        match reactor.adopt(spec, id) {
+            Ok(seat) => Ok((reactor, seat)),
+            Err(e) if e.code == "busy" => Err(unavailable(format!(
+                "{} is open somewhere else, such as a terminal, so it cannot be reached from here",
+                s.name
+            ))),
+            Err(e) => Err(e),
+        }
     }
 
     /// Attachable finds the Session with exactly this ID if Covalent launched it here with
@@ -411,81 +593,101 @@ impl Coding {
         (!listed.repo.is_empty()).then_some(listed)
     }
 
-    /// Ask puts a question to a coding Session's model about its own work, without tools and
+    /// Ask puts a question to a coding session's model about its own work, without tools and
     /// without interrupting it, and returns the answer.
     pub fn ask(&self, which: &str, question: &str) -> Result<Value, String> {
         self.require_session_mutations()?;
-        if let Some((native, session)) = self.find_native(which)? {
-            return native.ask(&session, question);
-        }
         let s = self.find(which)?;
-        self.serve(&s)?;
-        let id = &s.saved.session_id;
-        let request = Request::Ask {
-            request_id: reagent::types::new_id(),
-            question: question.into(),
-        };
-        let run = call::<CommandInfo>(id, &request)
-            .map_err(|e| e.message)?
-            .run
-            .ok_or("the question was admitted without a Run")?;
-        let info = call::<RunInfo>(id, &Request::WaitRun { run }).map_err(|e| e.message)?;
-        let result = info.result.ok_or("the question ended without an answer")?;
-        if result.status != "completed" {
-            return Err(format!(
-                "the question ended with {}: {}",
-                result.status, result.reason
-            ));
-        }
-        Ok(json!({"name": s.name, "answer": String::from_utf8_lossy(&result.reply)}))
+        let (reactor, seat) = self.reach(&s).map_err(|e| e.message)?;
+        let answer = reactor
+            .ask(&seat, question)
+            .map_err(|e| format!("the question ended with {}: {}", e.code, e.message))?;
+        Ok(json!({"name": s.name, "answer": answer}))
     }
 
-    /// Stop cancels the Run a coding Session is working on and waits until it has stopped.
-    pub fn stop(&self, which: &str, cancelled: &AtomicBool) -> Result<Value, String> {
+    /// Stop cancels what a coding session is working on, and what waits behind it, and returns
+    /// once its process has ended. The next message starts it again.
+    pub fn stop(&self, which: &str) -> Result<Value, String> {
         self.require_session_mutations()?;
-        if let Some((native, session)) = self.find_native(which)? {
-            return native.stop(&session, cancelled);
-        }
         let s = self.find(which)?;
         let id = &s.saved.session_id;
-        let Ok(snapshot) = call::<SessionSnapshot>(id, &Request::GetSnapshot) else {
-            return Ok(json!({"name": s.name, "state": s.state, "note": "it was not working"}));
-        };
-        let runs: Vec<_> = snapshot
-            .live_runs
-            .into_iter()
-            .filter(|r| r.kind == RunKind::Conversation && r.state != RunState::Terminal)
-            .map(|r| r.run)
-            .collect();
-        for run in &runs {
-            call::<RunInfo>(id, &Request::CancelRun { run: run.clone() }).map_err(|e| e.message)?;
+        if s.state != "working" {
+            return Ok(
+                json!({"name": s.name, "session_id": id, "state": s.state, "note": "it was not working"}),
+            );
         }
-        let mut unknown = false;
-        for run in runs {
-            let info = call::<RunInfo>(id, &Request::WaitRun { run }).map_err(|e| e.message)?;
-            unknown |= info
-                .result
-                .is_some_and(|r| r.reason.contains("effects are unknown"));
-        }
-        Ok(json!({"name": s.name, "state": "stopped", "effects_unknown": unknown}))
+        let (reactor, seat) = self.reach(&s).map_err(|e| e.message)?;
+        reactor.stop(&seat).map_err(|e| e.message)?;
+        let unknown = reactor
+            .saved(&seat)
+            .ok()
+            .flatten()
+            .is_none_or(|saved| saved.last_reason.contains("effects are unknown"));
+        Ok(
+            json!({"name": s.name, "session_id": id, "state": "stopped", "effects_unknown": unknown}),
+        )
     }
 
-    /// Sessions reads every saved Session that is not a Covalent chat.
+    /// Sessions reads every coding session this chat may know of.
     fn sessions(&self) -> Result<Vec<Listed>, String> {
         let saved = saved_sessions().map_err(|e| e.message)?;
-        Ok(saved.into_iter().filter_map(|s| self.listed(s)).collect())
+        let mut sessions: Vec<Listed> = saved.into_iter().filter_map(|s| self.listed(s)).collect();
+        if self.chat_schema == ChatToolSchema::Native {
+            sessions.extend(self.claude_sessions()?);
+        }
+        Ok(sessions)
     }
 
-    /// Listed names a saved Session, or is None for a Covalent chat.
+    fn claude_sessions(&self) -> Result<Vec<Listed>, String> {
+        let reactor = self.reactor()?;
+        let labels = Labels::from([("backend".into(), CLAUDE_CODE.into())]);
+        let mut sessions = Vec::new();
+        for info in reactor.list(&labels).map_err(|e| e.message)? {
+            // A session whose start failed was never used, and its worktree is gone.
+            if info.state == reactor::State::Retired {
+                continue;
+            }
+            let Some(saved) = reactor.saved(&info.id).map_err(|e| e.message)? else {
+                continue;
+            };
+            let (name, repo) = self.named(&saved.workspace);
+            sessions.push(Listed {
+                state: claude_state(&saved),
+                backend: CLAUDE_CODE,
+                name,
+                repo,
+                saved,
+                seat: Some(info.id),
+                old_id: info.labels.get("old_id").cloned(),
+            });
+        }
+        Ok(sessions)
+    }
+
+    /// Listed names a saved re:agent Session, or is None for a Covalent chat.
     fn listed(&self, saved: SavedSession) -> Option<Listed> {
         if saved.origin == "covalent" {
             return None;
         }
-        // re:agent saves canonical paths, so a symlinked data folder is compared as it resolves.
+        let (name, repo) = self.named(&saved.workspace);
+        Some(Listed {
+            state: state(&saved),
+            backend: BACKEND,
+            name,
+            repo,
+            saved,
+            seat: None,
+            old_id: None,
+        })
+    }
+
+    /// Named reads a session's name and repository from the folder it works in.
+    fn named(&self, workspace: &str) -> (String, String) {
+        // Agents save canonical paths, so a symlinked data folder is compared as it resolves.
         let area = self.data.join("worktrees");
         let area = std::fs::canonicalize(&area).unwrap_or(area);
-        let folder = PathBuf::from(&saved.workspace);
-        let (name, repo) = match folder.strip_prefix(&area).ok().map(parts) {
+        let folder = Path::new(workspace);
+        match folder.strip_prefix(&area).ok().map(parts) {
             Some(Some((owner, repo, name))) => (name, format!("{owner}/{repo}")),
             _ => (
                 folder
@@ -494,42 +696,10 @@ impl Coding {
                     .unwrap_or_default(),
                 String::new(),
             ),
-        };
-        let state = state(&saved);
-        Some(Listed {
-            saved,
-            name,
-            repo,
-            state,
-        })
+        }
     }
 
-    /// Exact stable IDs win. Names must be unique across both backends.
-    fn find_native(&self, which: &str) -> Result<Option<(&Native, NativeSession)>, String> {
-        let Some(backend) = self.native() else {
-            return Ok(None);
-        };
-        let which = which.trim();
-        let mut native = backend.find(which)?;
-        if native.is_empty() {
-            return Ok(None);
-        }
-        if let Some(i) = native.iter().position(|s| s.id == which) {
-            return Ok(Some((backend, native.swap_remove(i))));
-        }
-        let legacy = self.sessions()?;
-        if legacy.iter().any(|s| s.saved.session_id == which) {
-            return Ok(None);
-        }
-        if native.len() == 1 && !legacy.iter().any(|s| s.matches(which)) {
-            return Ok(native.pop().map(|session| (backend, session)));
-        }
-        Err(format!(
-            "Several sessions match {which}; use the exact session_id from session_list"
-        ))
-    }
-
-    /// Find picks one re:agent Session by its name, `repo/name`, or Session ID.
+    /// Find picks one session by its name, `repo/name`, or session ID. An exact ID wins.
     fn find(&self, which: &str) -> Result<Listed, String> {
         let which = which.trim();
         let mut found: Vec<Listed> = self
@@ -537,22 +707,23 @@ impl Coding {
             .into_iter()
             .filter(|s| s.matches(which))
             .collect();
-        if let Some(i) = found.iter().position(|s| s.saved.session_id == which) {
+        if let Some(i) = found.iter().position(|s| s.has_id(which)) {
             return Ok(found.swap_remove(i));
         }
         match found.len() {
             0 => Err(format!(
-                "there is no re:agent session named {which}; session_list names them"
+                "there is no coding session named {which}; session_list names them"
             )),
             1 => Ok(found.into_iter().next().unwrap()),
-            // Only the Session ID tells apart Sessions started outside Covalent in like-named folders.
+            // Only the session ID tells apart sessions started outside Covalent in like-named folders.
             _ => Err(format!(
                 "several sessions are named {which}; give one's session ID instead: {}",
                 found
                     .iter()
                     .map(|s| format!(
-                        "{} (in {}, saved {})",
+                        "{} ({} in {}, saved {})",
                         s.saved.session_id,
+                        s.backend,
                         s.saved.workspace,
                         ago(s.saved.modified_at_ms)
                     ))
@@ -562,136 +733,90 @@ impl Coding {
         }
     }
 
-    /// Serve makes sure a Session has a process listening, starting one if it has none.
-    fn serve(&self, s: &Listed) -> Result<(), String> {
-        let id = &s.saved.session_id;
-        if call::<SessionSnapshot>(id, &Request::GetSnapshot).is_ok() {
-            return Ok(());
-        }
-        if s.saved.open {
-            return Err(format!(
-                "{} is open somewhere else, such as a terminal, so it cannot be reached from here",
-                s.name
-            ));
-        }
-        let args: Vec<OsString> = vec!["serve".into(), "--resume".into(), id.into()];
-        self.launch(&args, id).map(|_| ())
-    }
-
-    /// Launch starts a detached re:agent process with `args` and returns the Session ID it
-    /// names once it listens. Its stderr is kept in `coding-logs/<log>.log`.
-    pub(crate) fn launch(&self, args: &[OsString], log: &str) -> Result<String, String> {
-        let logs = self.data.join("coding-logs");
-        std::fs::create_dir_all(&logs).map_err(|e| format!("make {}: {e}", logs.display()))?;
-        let path = logs.join(format!("{log}.log"));
-        let stderr = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|e| format!("open {}: {e}", path.display()))?;
-        let mut child = Command::new(&self.launcher[0])
-            .args(&self.launcher[1..])
-            .args(args)
-            .args(["--idle-exit", &self.idle_exit])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(stderr)
-            // Its own process group, so a signal meant for Covalent does not reach it.
-            .process_group(0)
-            .spawn()
-            .map_err(|e| format!("start re:agent: {e}"))?;
-        let stdout = child.stdout.take().unwrap();
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            // The ready line is the first that parses; anything printed before it is skipped.
-            let ready = BufReader::new(stdout)
-                .lines()
-                .map_while(Result::ok)
-                .find_map(|line| {
-                    let value: Value = serde_json::from_str(&line).ok()?;
-                    value["session_id"].as_str().map(str::to_owned)
-                });
-            let _ = tx.send(ready);
-        });
-        let ready = rx.recv_timeout(Duration::from_secs(60));
-        // The process outlives this call; a thread reaps it when it exits.
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-        match ready {
-            Ok(Some(id)) => Ok(id),
-            _ => Err(format!(
-                "re:agent did not start; its log is {}: {}",
-                path.display(),
-                last_line(&path)
-            )),
-        }
-    }
-
-    fn send_to(&self, id: &str, text: &str, note: &str) -> Result<RunRef, String> {
-        let request = Request::SendMessage {
-            request_id: reagent::types::new_id(),
-            text: text.into(),
-            note: Some(note.into()),
-        };
-        call::<CommandInfo>(id, &request)
-            .map_err(|e| e.message)?
-            .run
-            .ok_or_else(|| "the message was admitted without a Run".into())
-    }
-
     /// Ended waits until a turn that a tool started ends, and says how, as a chat's notice
     /// should. A turn the user stopped needs no notice.
     pub fn ended(&self, begun: &Begun) -> Option<Ended> {
-        let session = &begun.run.session.session_id;
-        if session.starts_with("native-") {
-            return self.native.ended(session, begun.run.run_id.parse().ok()?);
-        }
-        let run = Request::WaitRun {
-            run: begun.run.clone(),
+        let end = self.reactor().and_then(|reactor| {
+            reactor
+                .wait(&begun.run.session.instance_id, &begun.run.run_id)
+                .map_err(|e| e.message)
+        });
+        let name = &begun.name;
+        let agent = match begun.backend {
+            CLAUDE_CODE => "Claude Code",
+            other => other,
         };
-        describe_end(begun, call::<RunInfo>(session, &run).ok())
+        let (outcome, text) = match end {
+            Ok(end) => match end.status.as_str() {
+                "cancelled" => return None,
+                "completed" => return Some(Ended::reported(agent, name, &end.reply)),
+                "lost" | "unknown" => (
+                    Outcome::Unknown,
+                    format!("{agent} session {name} stopped answering before its task ended"),
+                ),
+                "rate_limited" => (
+                    Outcome::Failed,
+                    format!(
+                        "{agent} session {name} hit the plan's limit: {}",
+                        end.reason
+                    ),
+                ),
+                status => (
+                    Outcome::Failed,
+                    format!("{agent} session {name} ended with {status}: {}", end.reason),
+                ),
+            },
+            Err(e) => (
+                Outcome::Unknown,
+                format!("{agent} session {name} can no longer be observed: {e}"),
+            ),
+        };
+        Some(Ended {
+            outcome,
+            text,
+            reply: None,
+        })
     }
 }
 
-fn describe_end(begun: &Begun, info: Option<RunInfo>) -> Option<Ended> {
-    let ended = info
-        .filter(|info| {
-            info.run == begun.run
-                && info.kind == RunKind::Conversation
-                && info.state == RunState::Terminal
-        })
-        .and_then(|info| info.result);
-    let name = &begun.name;
-    let (outcome, text) = match ended {
-        Some(r) if r.status == "cancelled" => return None,
-        Some(r) if r.status == "completed" => {
-            return Some(Ended::reported(
-                BACKEND,
-                name,
-                &String::from_utf8_lossy(&r.reply),
-            ));
-        }
-        Some(r) => (
-            Outcome::Failed,
-            format!(
-                "re:agent session {name} ended with {}: {}",
-                r.status, r.reason
-            ),
-        ),
-        None => (
-            Outcome::Unknown,
-            format!("re:agent session {name} stopped answering before its task ended"),
-        ),
-    };
-    Some(Ended {
-        outcome,
-        text,
-        reply: None,
-    })
+/// OldClaude is a Claude Code session as Covalent recorded it before reactor: Covalent's ID,
+/// Claude Code's, the worktree, the model and the effort.
+type OldClaude = (String, String, String, String, Option<String>);
+
+/// Old_claude reads the Claude Code sessions Covalent ran itself, from the table it kept.
+fn old_claude(store: &Path) -> rusqlite::Result<Vec<OldClaude>> {
+    let store =
+        rusqlite::Connection::open_with_flags(store, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut rows = store.prepare(
+        "SELECT id, cli_id, worktree, coalesce(model, ?1), effort FROM native_sessions
+         WHERE length(cli_id) = 36 AND worktree IS NOT NULL ORDER BY rowid",
+    )?;
+    let rows = rows.query_map([CLAUDE_MODEL], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    })?;
+    rows.collect()
 }
 
-/// State says what a saved Session is doing in one word.
+/// Running_claude names the Claude Code sessions that have a process now, from the CLI's list.
+fn running_claude(program: &std::ffi::OsStr) -> Result<Vec<String>, String> {
+    let program = program.to_string_lossy();
+    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
+    let listed = repos::run(
+        &program,
+        &["agents", "--json"],
+        &home,
+        Duration::from_secs(20),
+    )?;
+    let listed: Vec<Value> =
+        serde_json::from_str(&listed).map_err(|e| format!("claude agents --json: {e}"))?;
+    Ok(listed
+        .iter()
+        .filter(|row| row["pid"].as_u64().is_some())
+        .filter_map(|row| row["sessionId"].as_str().map(str::to_owned))
+        .collect())
+}
+
+/// State says what a saved re:agent Session is doing in one word.
 fn state(s: &SavedSession) -> &'static str {
     let mid_run = matches!(s.phase.as_str(), "model" | "accepted" | "tool");
     let live = s.open
@@ -714,6 +839,17 @@ fn state(s: &SavedSession) -> &'static str {
         return "stopped";
     }
     "waiting"
+}
+
+/// Claude_state says what a Claude Code session is doing, in the same words.
+fn claude_state(s: &SavedSession) -> &'static str {
+    match (s.phase.as_str(), s.last_status.as_str()) {
+        ("tool", _) if s.open => "working",
+        ("tool", _) => "interrupted",
+        (_, "failed" | "rate_limited") => "failed",
+        (_, "cancelled") => "stopped",
+        _ => "waiting",
+    }
 }
 
 /// Parts reads `<owner>/<repo>/<session>` from a path inside the worktree area.
@@ -822,12 +958,14 @@ fn describe(entry: &EntryView) -> String {
         EntryContent::User {
             text: t, source, ..
         } => {
-            let who = if text(source).is_empty() {
-                "user"
-            } else {
-                "harness"
+            // A Claude Code seat names reactor as the source of the user's own messages, and
+            // keeps Covalent's note in their text.
+            let who = match text(source).as_str() {
+                "" | "reactor" => "user",
+                _ => "harness",
             };
-            format!("{who}: {}", clip(&text(t), 1500))
+            let said = text(t).replace(NOTE, "").replace(VIEW_NOTE, "");
+            format!("{who}: {}", clip(said.trim_end(), 1500))
         }
         EntryContent::Assistant { .. } => {
             let mut parts: Vec<String> = assistant_text(entry)
@@ -878,28 +1016,44 @@ fn ago(ms: u64) -> String {
     }
 }
 
-fn last_line(path: &Path) -> String {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| {
-            text.lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .map(str::to_owned)
-        })
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
     use std::time::Instant;
 
     const CHILD: &str = "COVALENT_CODING_TEST_ROOT";
+
+    /// CLAUDE stands in for the Claude Code program: it says "Done." to every message, or works
+    /// on one naming HOLD_ME until it is interrupted. It logs its launches in `claude-calls`
+    /// beside itself, and lists the sessions in `claude-agents`.
+    const CLAUDE: &str = r#"#!/bin/sh
+root=$(dirname "$0")
+case "$*" in
+  *--version*) echo '2.1.357 (Claude Code)'; exit;;
+  'agents --json') cat "$root/claude-agents" 2>/dev/null || echo '[]'; exit;;
+  *--no-session-persistence*)
+    echo '{"type":"result","is_error":false,"result":"Still working on it.","modelUsage":{}}'; exit;;
+  *--resume*) echo resume >> "$root/claude-calls";;
+  *) echo start >> "$root/claude-calls";;
+esac
+while IFS= read -r line; do
+  case "$line" in
+    *'"interrupt"'*)
+      id=$(printf '%s' "$line" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$id"'"}}'
+      echo '{"type":"result","subtype":"error_during_execution","is_error":true}';;
+    *'"type":"user"'*)
+      echo '{"type":"system","subtype":"init","model":"claude-opus-test"}'
+      case "$line" in *HOLD_ME*) continue;; esac
+      echo '{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m","role":"assistant","model":"claude-opus-test","content":[{"type":"text","text":"Done."}],"usage":{"input_tokens":5,"output_tokens":3}}}'
+      echo '{"type":"result","subtype":"success","is_error":false,"result":"Done.","modelUsage":{}}';;
+  esac
+done
+"#;
 
     #[test]
     fn notice_keeps_the_next_step_and_the_original_reply_separate() {
@@ -925,6 +1079,57 @@ pub(crate) mod tests {
             return;
         }
         std::process::exit(reagent::cli::main_os(args));
+    }
+
+    /// Seat is how these tests run a coding session's process, as `covalent reactor-seat` does.
+    #[test]
+    fn seat() {
+        // A seat that serves a session has no arguments of its own after the `--`.
+        let mut args = std::env::args().skip_while(|arg| arg != "--");
+        if args.next().is_some() {
+            std::process::exit(reactor::seat::main(&args.collect::<Vec<_>>()));
+        }
+    }
+
+    /// This_test is the test binary as a program that runs only `test`, with the arguments
+    /// that follow.
+    fn this_test(test: &str) -> Vec<OsString> {
+        let exe = std::env::current_exe().unwrap();
+        let args = ["--exact", test, "--nocapture", "-q", "--"];
+        [exe.into()]
+            .into_iter()
+            .chain(args.map(OsString::from))
+            .collect()
+    }
+
+    /// In_terminal starts a re:agent Session in `folder` as a user would without Covalent, and
+    /// returns its ID. Its process exits after two idle seconds.
+    pub(crate) fn in_terminal(folder: &Path) -> String {
+        let program = this_test("coding::tests::reagent");
+        let mut child = Command::new(&program[0])
+            .args(&program[1..])
+            .args(["serve", "--idle-exit", "2s", "--workspace"])
+            .arg(folder)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The ready line is the first that parses; the test harness prints before it.
+        let id = BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .map_while(Result::ok)
+            .find_map(|line| {
+                let ready: Value = serde_json::from_str(&line).ok()?;
+                ready["session_id"].as_str().map(str::to_owned)
+            });
+        std::thread::spawn(move || child.wait());
+        id.expect("re:agent did not start")
+    }
+
+    /// Claude_calls are the launches of the stand-in Claude Code, `start` or `resume` each.
+    pub(crate) fn claude_calls(root: &Path) -> Vec<String> {
+        let calls = std::fs::read_to_string(root.join("claude-calls")).unwrap_or_default();
+        calls.lines().map(str::to_owned).collect()
     }
 
     fn read_request(stream: &mut TcpStream) -> String {
@@ -1096,6 +1301,7 @@ pub(crate) mod tests {
             .env("OPENAI_API_KEY", "offline-coding-fixture")
             .env("REAGENT_OPENAI_BASE_URL", &endpoint)
             .env("REAGENT_OPENAI_AUTH", "key")
+            .env("COVALENT_CLAUDE_CODE", root.path().join("claude"))
             .env_remove("API_PROXY_URL")
             .env("GIT_CONFIG_GLOBAL", root.path().join("gitconfig"))
             .output()
@@ -1113,46 +1319,6 @@ pub(crate) mod tests {
 
     fn git(dir: &Path, args: &[&str]) {
         repos::run("git", args, dir, Duration::from_secs(30)).unwrap();
-    }
-
-    #[test]
-    fn a_claude_code_session_that_never_started_takes_no_message_or_question() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("covalent.db");
-        crate::store::Store::open(&db).unwrap();
-        let registry = crate::store::NativeStore::open(&db).unwrap();
-        for (id, label, repo) in [
-            ("native-demo", "covalent-a", "me/repo"),
-            ("native-other", "covalent-b", "other/repo"),
-        ] {
-            registry
-                .reserve(id, label, repo, "ship", &[0; 32], "opus", "high")
-                .unwrap();
-        }
-        let coding = Coding::new(dir.path().into());
-        let go = AtomicBool::new(false);
-        for which in ["native-demo", "me/repo/ship"] {
-            assert!(coding
-                .ask(which, "progress?")
-                .unwrap_err()
-                .contains("has not started"));
-            let Err(message) = coding.send(which, "continue", &go) else {
-                panic!("a session that never started took a message")
-            };
-            assert!(message.contains("is preparing"), "{message}");
-        }
-        assert!(coding
-            .ask("ship", "progress?")
-            .unwrap_err()
-            .contains("exact session_id"));
-        let listed = coding.list().unwrap();
-        let native = listed["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|row| row["backend"] == "claude-code")
-            .count();
-        assert_eq!(native, 2);
     }
 
     /// Coding keeps its area in `root/data`, where `me/proj` is already cloned from a local
@@ -1177,23 +1343,12 @@ pub(crate) mod tests {
             root,
             &["clone", "-q", "origin.git", clone.to_str().unwrap()],
         );
-        let exe = std::env::current_exe().unwrap();
-        Coding {
-            native: Native::new(data.clone()),
-            chat_schema: ChatToolSchema::Native,
-            data,
-            launcher: [
-                exe.as_os_str(),
-                "--exact".as_ref(),
-                "coding::tests::reagent".as_ref(),
-                "--nocapture".as_ref(),
-                "-q".as_ref(),
-                "--".as_ref(),
-            ]
-            .map(OsString::from)
-            .into(),
-            idle_exit: "2s".into(),
-        }
+        let claude = root.join("claude");
+        std::fs::write(&claude, CLAUDE).unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut coding = Coding::with_seat(root.join("data"), this_test("coding::tests::seat"));
+        coding.config.idle_exit = Duration::from_secs(2);
+        coding
     }
 
     pub(crate) fn eventually(what: &str, mut done: impl FnMut() -> bool) {
@@ -1299,7 +1454,7 @@ pub(crate) mod tests {
         assert!(active[&b].active);
         assert!(!active[&a].active);
         assert_eq!(active[&b].reply_ids, [both[1].clone()]);
-        coding.stop("fix-it", &AtomicBool::new(false)).unwrap();
+        coding.stop("fix-it").unwrap();
         eventually("the stopped watch to clear", || {
             !chats.coding_status().unwrap()[&b].active
         });
@@ -1370,10 +1525,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(asked["answer"], "Still working on it.");
 
-        assert_eq!(
-            coding.stop("fix-it", &AtomicBool::new(false)).unwrap()["state"],
-            "stopped"
-        );
+        assert_eq!(coding.stop("fix-it").unwrap()["state"], "stopped");
         assert_eq!(coding.ended(&begun), None, "a stopped Run needs no notice");
         let stopped = coding.status("fix-it").unwrap();
         assert_eq!(stopped["state"], "stopped");
@@ -1382,9 +1534,7 @@ pub(crate) mod tests {
         assert_eq!(stopped["git"]["pushed"], false);
         assert_eq!(stopped["git"]["commits_ahead_of_default_branch"], 0);
 
-        let (_, follow_up) = coding
-            .send("fix-it", "FOLLOW_UP: carry on", &AtomicBool::new(false))
-            .unwrap();
+        let (_, follow_up) = coding.send("fix-it", "FOLLOW_UP: carry on").unwrap();
         assert_eq!(
             coding.ended(&follow_up),
             Some(Ended {
@@ -1418,9 +1568,7 @@ pub(crate) mod tests {
         };
         eventually("the idle process to exit", || !open());
         assert_eq!(coding.status("fix-it").unwrap()["state"], "waiting");
-        coding
-            .send("fix-it", "FOLLOW_UP: once more", &AtomicBool::new(false))
-            .unwrap();
+        coding.send("fix-it", "FOLLOW_UP: once more").unwrap();
         eventually("the resumed session to answer", || {
             let page = read_saved_entries(&id, None, 100).unwrap();
             page.entries
@@ -1430,13 +1578,11 @@ pub(crate) mod tests {
                 == 2
         });
         eventually("the resumed process to exit", || !open());
-        assert!(
-            coding.stop("fix-it", &AtomicBool::new(false)).unwrap()["note"] == "it was not working"
-        );
+        assert!(coding.stop("fix-it").unwrap()["note"] == "it was not working");
         assert!(coding
             .status("nothing")
             .unwrap_err()
-            .contains("no re:agent session named"));
+            .contains("no coding session named"));
     }
 
     #[test]
@@ -1452,8 +1598,7 @@ pub(crate) mod tests {
             .map(|parent| {
                 let folder = root.join(parent).join("re-agent");
                 std::fs::create_dir_all(&folder).unwrap();
-                let args: Vec<OsString> = vec!["serve".into(), "--workspace".into(), folder.into()];
-                coding.launch(&args, parent).unwrap()
+                in_terminal(&folder)
             })
             .into();
 
@@ -1483,5 +1628,139 @@ pub(crate) mod tests {
                 .iter()
                 .all(|s| !ids.contains(&s.session_id) || !s.open)
         });
+    }
+
+    #[test]
+    fn a_claude_code_session_works_answers_stops_and_resumes_as_a_reagent_one_does() {
+        let Some(root) = isolated(
+            "coding::tests::a_claude_code_session_works_answers_stops_and_resumes_as_a_reagent_one_does",
+        ) else {
+            return;
+        };
+        let coding = coding(&root);
+        let go = AtomicBool::new(false);
+        let refused = coding.start_claude("me/proj", "ship", "x", "", "", &AtomicBool::new(true));
+        assert!(refused.unwrap_err().contains("stopped before"));
+        let (started, begun) = coding
+            .start_claude("me/proj", "ship", "HOLD_ME please", "", "", &go)
+            .unwrap();
+        assert_eq!(started["backend"], "claude-code");
+        assert_eq!(started["model"], "opus");
+        assert_eq!(started["effort"], "default");
+        let id = started["session_id"].as_str().unwrap();
+        assert_eq!(begun.run.session.session_id, id);
+        eventually("the session to work", || {
+            coding.status("ship").unwrap()["state"] == "working"
+        });
+        assert!(coding.status("ship").unwrap()["open_in_terminal"].is_null());
+        assert_eq!(coding.list().unwrap()["sessions"][0]["session_id"], id);
+        assert_eq!(
+            coding.ask("ship", "what is left?").unwrap()["answer"],
+            "Still working on it."
+        );
+        assert_eq!(coding.stop("ship").unwrap()["state"], "stopped");
+        assert_eq!(coding.ended(&begun), None, "a stopped Run needs no notice");
+        assert_eq!(coding.status(id).unwrap()["state"], "stopped");
+
+        let (_, next) = coding.send("me/proj/ship", "carry on").unwrap();
+        let ended = coding.ended(&next).unwrap();
+        assert_eq!(ended.text, "Claude Code session ship reports: Done.");
+        eventually("the idle process to exit", || {
+            coding.status("ship").unwrap()["open_in_terminal"]
+                .as_str()
+                .is_some_and(|c| c.ends_with(&format!("claude --resume {id}")))
+        });
+        let status = coding.status("ship").unwrap();
+        assert_eq!(status["state"], "waiting");
+        assert_eq!(status["last_reply"], "Done.");
+        let history = coding.read("ship", None).unwrap();
+        let lines = history["history"].as_array().unwrap();
+        assert!(lines.iter().any(|l| l == "user: carry on"), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "assistant: Done."), "{lines:?}");
+        assert_eq!(claude_calls(&root), ["start", "resume"]);
+    }
+
+    #[test]
+    fn sessions_from_before_reactor_are_carried_over_once_and_go_on() {
+        let Some(root) =
+            isolated("coding::tests::sessions_from_before_reactor_are_carried_over_once_and_go_on")
+        else {
+            return;
+        };
+        let first = coding(&root);
+        let (idle, busy) = (
+            "11111111-1111-4111-8111-111111111111",
+            "22222222-2222-4222-8222-222222222222",
+        );
+        let store = rusqlite::Connection::open(first.data.join("covalent.db")).unwrap();
+        store
+            .execute_batch(
+                "CREATE TABLE native_sessions (id TEXT, cli_id TEXT, worktree TEXT, model TEXT, effort TEXT)",
+            )
+            .unwrap();
+        for (old, id, name) in [("native-1", idle, "idle"), ("native-2", busy, "busy")] {
+            let worktree = repos::add_worktree(&first.data, "me/proj", name).unwrap();
+            store
+                .execute(
+                    "INSERT INTO native_sessions VALUES (?1, ?2, ?3, NULL, 'high')",
+                    [old, id, worktree.canonicalize().unwrap().to_str().unwrap()],
+                )
+                .unwrap();
+        }
+        // One of them still has a process of its own, so it must wait.
+        let running = json!([{"sessionId": busy, "pid": 25}, {"sessionId": idle}]);
+        std::fs::write(root.join("claude-agents"), running.to_string()).unwrap();
+        let names = |coding: &Coding| {
+            let listed = coding.list().unwrap();
+            let rows = listed["sessions"].as_array().unwrap();
+            let mut names: Vec<String> = rows.iter().map(|r| r["name"].to_string()).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(&first), ["\"idle\""]);
+        // Chats remember the ID it had.
+        let status = first.status("native-1").unwrap();
+        assert_eq!(status["session_id"], idle);
+        assert_eq!(status["effort"], "high");
+        assert!(status["note"].as_str().unwrap().contains("before"));
+        let (_, begun) = first.send("native-1", "carry on").unwrap();
+        assert!(first.ended(&begun).unwrap().reply.is_some());
+        assert_eq!(claude_calls(&root), ["resume"]);
+
+        std::fs::write(root.join("claude-agents"), "[]").unwrap();
+        // What the next start of Covalent does.
+        first.adopt_old_claude(&first.reactor().unwrap());
+        assert_eq!(names(&first), ["\"busy\"", "\"idle\""]);
+        eventually("the idle process to exit", || {
+            !first.find("idle").unwrap().saved.open
+        });
+    }
+
+    #[test]
+    fn a_reagent_session_started_without_reactor_takes_messages_once_its_process_ends() {
+        let Some(root) = isolated(
+            "coding::tests::a_reagent_session_started_without_reactor_takes_messages_once_its_process_ends",
+        ) else {
+            return;
+        };
+        let coding = coding(&root);
+        let folder = root.join("elsewhere");
+        std::fs::create_dir(&folder).unwrap();
+        let id = in_terminal(&folder);
+        let refused = coding.send(&id, "hello").unwrap_err();
+        assert!(refused.contains("open somewhere else"), "{refused}");
+        // Listing sessions asks a working process what it does, which would keep it awake.
+        let open = || {
+            let saved = saved_sessions().unwrap();
+            saved.iter().any(|s| s.session_id == id && s.open)
+        };
+        eventually("the terminal's process to exit", || !open());
+        let (sent, begun) = coding.send(&id, "hello").unwrap();
+        assert_eq!(sent["session_id"], id);
+        assert_eq!(
+            coding.ended(&begun).unwrap().reply.as_deref(),
+            Some("Done.")
+        );
+        eventually("the idle process to exit", || !open());
     }
 }
