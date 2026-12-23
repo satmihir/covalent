@@ -433,9 +433,6 @@ impl Coding {
             return Err("This chat's coding tools do not support Claude Code; use a new chat for that backend".into());
         }
         session_name(name)?;
-        if claude_code().is_none() {
-            return Err("Claude Code is not installed where Covalent runs: there is no `claude` on its PATH, and COVALENT_CLAUDE_CODE is not set".into());
-        }
         let model = if model.is_empty() {
             CLAUDE_MODEL
         } else {
@@ -462,6 +459,9 @@ impl Coding {
             return Err("the task is empty".into());
         }
         repos::repo(repo)?;
+        if harness == Harness::ClaudeCode && claude_code().is_none() {
+            return Err("Claude Code is not installed where Covalent runs: there is no `claude` on its PATH, and COVALENT_CLAUDE_CODE is not set".into());
+        }
         let reactor = self.reactor()?;
         let worktree = repos::add_worktree(&self.data, repo, name)?;
         // The agent program names its folder by its real path, and sessions are found by it.
