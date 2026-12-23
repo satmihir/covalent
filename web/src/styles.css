@@ -1896,6 +1896,14 @@ button {
   display: none;
 }
 
+/* The bar runs the whole width of the page, so the panels beside the chat leave it the same
+   room: otherwise it hides the sidebar's foot and the end of a file. */
+
+.app:has(.voice-native) .sidebar,
+.app:has(.voice-native) .files {
+  padding-bottom: 76px;
+}
+
 /* iOS zooms the page into a focused field whose text is under 16px, and stays zoomed. */
 
 @media (hover: none) {
@@ -1970,6 +1978,19 @@ button {
 
   .bubble {
     max-width: 88%;
+  }
+}
+
+/* Between a phone and a desktop, such as an unfolded iPhone Duo, the sidebar, the chat and a
+   side panel do not all fit: the panel lies over the chat's right side instead of squeezing it. */
+
+@media (min-width: 769px) and (max-width: 1100px) {
+  .files {
+    position: fixed;
+    inset: 0 0 0 auto;
+    z-index: 20;
+    max-width: 100%;
+    box-shadow: -12px 0 32px rgba(0, 0, 0, 0.12);
   }
 }
 
