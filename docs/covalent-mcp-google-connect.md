@@ -1,6 +1,7 @@
 # Connecting a Google account to Covalent over MCP
 
-Status: design, nothing built. Written 2026-12-23. Checklist:
+Status: re:agent half built, not merged. Covalent half not started.
+Written 2026-12-23. Checklist:
 [covalent-mcp-value-todo.md](covalent-mcp-value-todo.md). Background:
 [covalent-mcp-value-analysis.md](covalent-mcp-value-analysis.md).
 
@@ -112,6 +113,28 @@ Same split as consent: the host owns the person, re:agent owns the protocol.
 
 **C. OAuth inside re:agent.** The CLI would get it too, but re:agent would
 need a browser flow and a token store of its own. Not worth it now.
+
+## The re:agent half, as built
+
+On re:agent branch `claude/host-mcp-servers`. Covalent uses it like this:
+
+- `SessionOptions.mcp_host_servers` when a chat opens, and
+  `resume_session_with_host_mcp` when it reopens. Both take `McpHostServer`:
+  `alias`, `url`, `description`, `tools` (the only ones offered),
+  `read_only_tools` (run without review) and `token`.
+- `McpTokenSource::new(|rejected| ...)` returns the current access token. It
+  runs before every discovery and every call, so Covalent must cache. It may
+  block for up to 15 seconds. `rejected` is the token Google just refused with
+  HTTP 401: drop that one from the cache and refresh. An `Err` is shown to the
+  model and nothing is sent, so write it for the user: "Google sign-in
+  expired. Reconnect it in Settings."
+- A tool call answered with HTTP 401 has code `mcp_unauthorized` and no
+  effect, and the reply continues. HTTP 403 is still `mcp_auth`, and still
+  counts as an uncertain outcome when it answers a call, which stops the reply.
+- A changed token does not cost the model a new description.
+
+All nine Google servers were listed through re:agent's own client on
+2026-12-23, without credentials. No signed-in call has been made.
 
 ## Design for B
 

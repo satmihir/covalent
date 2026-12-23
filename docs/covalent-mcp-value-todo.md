@@ -38,16 +38,19 @@ Google hosts the MCP servers; the missing piece is a fresh token per request.
 
 - [x] Research: Google's endpoints, tools, scopes and sign-in, probed live;
       what re:agent refuses or cuts; three routes compared
-- [ ] Owner: decide the route (recommended: Covalent signs in, re:agent
-      takes the token from its host) and the Gmail read policy (recommended:
-      reads preapproved, Gmail off in new chats)  `<- ACTIVE`
+- [x] Owner picked the route: Covalent signs in, re:agent takes the token
+      from its host
+- [x] re:agent, built on branch `claude/host-mcp-servers`: host-defined MCP
+      servers with a token function, a tool allowlist and preapproved reads;
+      401 reported apart from 403
+- [ ] Owner: review and merge that branch, then bump the pin  `<- ACTIVE`
+- [ ] Owner: decide the Gmail read policy (recommended: reads preapproved,
+      Gmail off in new chats)
 - [ ] Owner spike, no code: Cloud project, OAuth client, a one-hour
       `gmail.readonly` token in `bearer_env`, try it for an hour. Confirms
       the account is eligible and shows real result sizes
 - [ ] Owner: read Google's agent terms (30-day cap on derived data) against
       Covalent keeping chat history
-- [ ] re:agent: host-defined MCP servers with a token function, a tool
-      allowlist and preapproved reads; 401 reported apart from 403
 - [ ] Covalent backend: Google client settings, connect, callback, status,
       disconnect and revoke, token store and refresh, built-in server list
 - [ ] Covalent UI: Connections screen, reconnect state, Google servers
