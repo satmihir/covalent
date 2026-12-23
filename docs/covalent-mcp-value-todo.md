@@ -63,6 +63,17 @@ Google hosts the MCP servers; the missing piece is a fresh token per request.
 - [ ] Writes: drafts and calendar events through the review card
 - [ ] Later: any OAuth MCP server (metadata discovery, CIMD, registration)
 
+## Package tracking
+
+- [x] AfterShip checked live on 2026-12-23. The free, no-login server that
+      directories list (`mcp.aftership.com/tracking/public`) answers 404. The
+      business server (`/post-purchase`) needs OAuth, and its docs reportedly
+      ask for an active Tracking or Returns plan, so it waits on "any OAuth MCP
+      server" above
+- [ ] Owner: pick a stand-in. Parcels (`parcelsapp.com/mcp`) reportedly needs no
+      key; Ship24 (`api.ship24.com/mcp`) takes a key through `bearer_env`.
+      Neither has been tried with re:agent
+
 ## re:agent
 
 - [ ] Low priority, unrelated: one `agents::context` test fails in the cloud
