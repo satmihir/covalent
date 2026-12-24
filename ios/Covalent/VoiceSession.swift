@@ -8,11 +8,7 @@ import Observation
 /// locked or another app in front.
 @MainActor @Observable
 final class VoiceSession {
-    enum Status {
-        case off, starting, listening, transcribing, thinking, speaking, paused
-    }
-
-    private(set) var status = Status.off {
+    private(set) var status = VoiceSessionStatus.off {
         didSet {
             // A reply's echo can be as loud in the microphone as the user, so loudness cannot
             // tell them apart. While a reply plays the microphone is muted, and iOS, which

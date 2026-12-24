@@ -366,10 +366,15 @@ progress finish as text. Pauses are found in the browser by a speech detector
 serves itself under `/vad/`; voice mode loads them the first time it opens.
 Use headphones if the reply's sound makes it stop itself.
 
-While voice mode is open it keeps the screen on, where the browser allows it,
-so a phone does not lock mid-conversation. If the microphone is taken away (the
-phone locks anyway, another app comes to the front, or a call comes in), voice
-mode pauses and says so; tap the circle to start it again.
+The native iPhone app keeps the screen on during an active voice conversation
+in the foreground, including quiet gaps. Ending voice mode restores normal
+Auto-Lock. You can still lock the phone manually, and background voice behavior
+is unchanged.
+
+In a browser, voice mode keeps the screen on where the browser allows it. If
+the microphone is taken away (the phone locks anyway, another app comes to the
+front, or a call comes in), voice mode pauses and says so; tap the circle to
+start it again.
 
 Voice sends recordings, and the text of each reply read aloud, to OpenAI, also
 in chats whose model is Claude. It is billed to the API key, apart from any
