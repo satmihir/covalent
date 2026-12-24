@@ -462,6 +462,18 @@ impl Store {
         .collect()
     }
 
+    /// Replying returns the ID of the reply a chat is writing now, if it is writing one.
+    pub fn replying(&self, chat_id: &str) -> rusqlite::Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT id FROM messages WHERE chat_id = ?1 AND role = 'assistant' AND status = 'pending'
+                 ORDER BY rowid LIMIT 1",
+                [chat_id],
+                |row| row.get(0),
+            )
+            .optional()
+    }
+
     /// Message returns one message by ID.
     pub fn message(&self, id: &str) -> rusqlite::Result<Option<Message>> {
         find_message(&self.conn, id)

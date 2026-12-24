@@ -74,6 +74,7 @@ fn declarations_for_backend(backend: &str, models: &str, claude_code: bool) -> V
         },
         tool("show_confirmation", true, "Ask one ordinary Yes/No question with all context the user must agree to. Do not use to start or stop a coding session. Do not use for requested follow-ups on an existing, already-approved coding session. This does not request or grant tool permissions. After success, finish with exactly the returned fallback_text and wait for the user's next message.",
             json!({"prompt":{"type":"string"}}), &["prompt"]),
+        crate::memory::tool(),
         tool("repo_find", true, "Find GitHub repositories by part of their name: Covalent's clones first, then the user's own repositories (private ones too), then public ones. Says which are cloned.",
             json!({"query":{"type":"string","description":"Part of the repository's name, or owner/name."}}), &["query"]),
         tool("repo_clone", false, "Clone a GitHub repository into Covalent's area, if it is not there already. session_start clones by itself, so this is only for cloning ahead.",

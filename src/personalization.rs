@@ -33,6 +33,17 @@ pub const CLEARED: &str = "[Personalization] The user cleared their personalizat
 /// MESSAGE separates a personalization from the user's words that follow it.
 pub const MESSAGE: &str = "[Their message]";
 
+/// Told is everything a chat is told about the user: what they wrote themselves, then what
+/// `memory` holds from earlier chats. Each part replaces what the chat was told before, so when
+/// only memory has something to say, a personalization that is gone is said to be gone.
+pub fn told(personal: &Personalization, memory: Option<String>) -> Option<String> {
+    match (personal.context(), memory) {
+        (personal, None) => personal,
+        (Some(personal), Some(memory)) => Some(format!("{personal}\n\n{memory}")),
+        (None, Some(memory)) => Some(format!("{CLEARED}\n\n{memory}")),
+    }
+}
+
 impl Personalization {
     /// Checked returns the fields trimmed, refusing any that is over its limit.
     pub fn checked(&self) -> Result<Self, Failure> {

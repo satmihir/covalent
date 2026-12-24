@@ -5,6 +5,7 @@ import {
   describe,
   type Chat,
   type CodingStatus,
+  type Fact,
   type Job,
   type Message,
   type Model,
@@ -32,6 +33,7 @@ import { ModelPicker } from "./ModelPicker";
 import { emptyConsent, McpConsentState } from "./mcpConsent";
 import type { Choice } from "./modelGrid";
 import { pairedReply } from "./pairedReply";
+import { Memory } from "./Memory";
 import { Personalization } from "./Personalization";
 import { Sidebar } from "./Sidebar";
 import { Thread } from "./Thread";
@@ -180,6 +182,8 @@ export function App() {
     setSidebarOpen(false);
   }, []);
   const [personalizing, setPersonalizing] = useState(false);
+  const [remembering, setRemembering] = useState(false);
+  const [facts, setFacts] = useState<Fact[] | null>(null);
   const [connecting, setConnecting] = useState(false);
   // openChat is the open chat as last read, including an archived one the sidebar omits.
   const [openChat, setOpenChat] = useState<Chat | null>(null);
@@ -450,15 +454,24 @@ export function App() {
     }
   }, []);
 
+  const refreshFacts = useCallback(() => api.memory().then(setFacts), []);
+  const pinned = useMemo(() => ({
+    ids: facts && new Set(facts.map((fact) => fact.id)),
+    onUndo: (id: string) => {
+      api.undoFact(id).then(refreshFacts).catch((error) => setNotice({ text: describe(error), tone: "error" }));
+    },
+  }), [facts, refreshFacts]);
+
   const resync = useCallback(() => {
     connectionEpoch.current++;
     setReadyChat(null);
     refreshChats().catch(() => {});
     void refreshModels();
     void refreshCodingStatus();
+    refreshFacts().catch(() => {});
     if (mcpConfigured.current || consent.view.blocked) void consent.refresh(true);
     if (current.current) void load(current.current);
-  }, [consent, load, refreshChats, refreshCodingStatus, refreshModels]);
+  }, [consent, load, refreshChats, refreshCodingStatus, refreshFacts, refreshModels]);
 
   useEffect(() => {
     refreshChats().catch((error) => setNotice({ text: describe(error), tone: "error" }));
@@ -553,6 +566,8 @@ export function App() {
           jobEvents.current.push(event.job);
           setJobs((list) => upsertJob(list, event.job));
         }
+      } else if (event.type === "memory") {
+        refreshFacts().catch(() => {});
       } else if (event.type === "coding_status") {
         void refreshCodingStatus();
       } else if (event.type === "mcp_servers") {
@@ -574,7 +589,7 @@ export function App() {
       cancelAnimationFrame(frame.current);
       frame.current = 0;
     };
-  }, [closeVoiceMode, consent, resync, flushPreviews, showPreviews, refreshChats, refreshCodingStatus]);
+  }, [closeVoiceMode, consent, resync, flushPreviews, showPreviews, refreshChats, refreshCodingStatus, refreshFacts]);
 
   // In the iPhone app, voice mode is the app's: it says when it has ended, and is told when
   // this page ends it, by switching chats for one.
@@ -1022,6 +1037,7 @@ export function App() {
         onNew={() => open(null)}
         onArchive={(id) => void archive(id)}
         onPersonalize={() => setPersonalizing(true)}
+        onMemory={() => setRemembering(true)}
         onConnections={() => setConnecting(true)}
         onClose={closeSidebar}
       />
@@ -1125,6 +1141,7 @@ export function App() {
             mcpConsent={archived ? emptyConsent : mcpView}
             onMcpDecision={(review, decision) => void consent.decide(review, decision)}
             onMcpRetry={(attempt) => void consent.retry(attempt)}
+            memory={pinned}
           />
         )}
         <div className="composer-dock">
@@ -1216,6 +1233,7 @@ export function App() {
         />
       )}
       {connecting && <Connections onClose={() => setConnecting(false)} />}
+      {remembering && <Memory facts={facts} onRefresh={refreshFacts} onClose={() => setRemembering(false)} />}
       {personalizing && <Personalization onClose={() => setPersonalizing(false)} />}
     </div>
   );

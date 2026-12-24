@@ -40,6 +40,14 @@ export function ProfileIcon() {
   );
 }
 
+export function MemoryIcon() {
+  return (
+    <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M7 4h10v16l-5-4-5 4z" {...stroke} />
+    </svg>
+  );
+}
+
 export function ConnectIcon() {
   return (
     <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">

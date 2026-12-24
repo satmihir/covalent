@@ -10,6 +10,7 @@ mod http;
 mod jobs;
 #[cfg(test)]
 mod mcp_chat_tests;
+mod memory;
 mod personalization;
 mod repos;
 mod speakable;
