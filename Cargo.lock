@@ -342,7 +342,7 @@ dependencies = [
 [[package]]
 name = "distill"
 version = "0.1.0"
-source = "git+https://github.com/satmihir/distill?rev=8a24b3d6b6e983280ddc65e55f86a1de4fd84a38#8a24b3d6b6e983280ddc65e55f86a1de4fd84a38"
+source = "git+https://github.com/satmihir/distill?rev=ca2821ff0de6eacf57d6138adc247693dbb82ac0#ca2821ff0de6eacf57d6138adc247693dbb82ac0"
 dependencies = [
  "serde",
  "serde_json",

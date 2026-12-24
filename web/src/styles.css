@@ -1853,6 +1853,15 @@ button {
   color: var(--button-text);
 }
 
+.personalization-actions .danger {
+  color: var(--danger);
+}
+
+.personalization-actions .danger:disabled {
+  color: var(--faint);
+  cursor: default;
+}
+
 .personalization-actions .primary:disabled {
   opacity: 0.5;
   cursor: default;
@@ -1914,6 +1923,80 @@ button {
 .memory-foot button:hover,
 .memory-undo:hover {
   color: var(--text);
+}
+
+.memory-deleted {
+  margin: 0 0 16px;
+  font-size: 13px;
+}
+
+.memory-foot span {
+  flex: 1;
+}
+
+.history {
+  margin-bottom: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+  font-size: 14px;
+}
+
+.history h3 {
+  margin: 0 0 4px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.history-search {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.history-search input {
+  flex: 1;
+  min-width: 0;
+}
+
+.history-search button {
+  padding: 8px 16px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text);
+  font-size: 14px;
+}
+
+.history-search button:disabled {
+  color: var(--faint);
+}
+
+.history-results {
+  max-height: 40vh;
+  margin: 0 0 12px;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.history-results li {
+  padding: 10px 0;
+  border-top: 1px solid var(--border);
+}
+
+.history-results label {
+  flex-direction: row;
+  align-items: flex-start;
+  margin-bottom: 6px;
+  font-weight: 400;
+}
+
+.history-results label span {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  overflow-wrap: anywhere;
 }
 
 .memory-gone {

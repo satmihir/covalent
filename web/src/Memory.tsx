@@ -1,20 +1,26 @@
 import { useEffect, useRef, useState } from "react";
 import { api, describe, type Fact } from "./api";
+import { History } from "./History";
 
 type Props = {
   /** facts is null until they have loaded. */
   facts: Fact[] | null;
   /** onRefresh loads the facts again, and fails when they cannot be read. */
   onRefresh: () => Promise<void>;
+  onOpenChat: (id: string) => void;
   onClose: () => void;
 };
 
-/** Memory is a modal dialog to read, edit and delete the facts chats pinned for every chat. */
-export function Memory({ facts, onRefresh, onClose }: Props) {
+/** Memory is a modal dialog to read, edit and delete the facts chats pinned for every chat, and to
+ *  forget what was said in earlier ones. */
+export function Memory({ facts, onRefresh, onOpenChat, onClose }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [draft, setDraft] = useState<{ id: string; text: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [query, setQuery] = useState("");
+  /** deleted is the last fact deleted here, which a search may still find where it was said. */
+  const [deleted, setDeleted] = useState<string | null>(null);
 
   useEffect(() => {
     dialog.current?.showModal();
@@ -84,7 +90,13 @@ export function Memory({ facts, onRefresh, onClose }: Props) {
                 <button disabled={busy} aria-label={`Edit: ${fact.text}`} onClick={() => setDraft({ id: fact.id, text: fact.text })}>
                   Edit
                 </button>
-                <button disabled={busy} aria-label={`Delete: ${fact.text}`} onClick={() => void change(() => api.forgetFact(fact.id))}>
+                <button disabled={busy} aria-label={`Delete: ${fact.text}`} onClick={() =>
+                    void change(async () => {
+                      await api.forgetFact(fact.id);
+                      setDeleted(fact.text);
+                      setQuery(fact.text);
+                    })
+                  }>
                   Delete
                 </button>
               </div>
@@ -92,6 +104,19 @@ export function Memory({ facts, onRefresh, onClose }: Props) {
           ),
         )}
       </ul>
+      {deleted && (
+        <p className="memory-deleted" role="status">
+          Deleted. Chats can still find where you said it: search below to have that forgotten too.
+        </p>
+      )}
+      <History
+        query={query}
+        onQuery={setQuery}
+        onOpenChat={(id) => {
+          dialog.current?.close();
+          onOpenChat(id);
+        }}
+      />
       <div className="personalization-actions">
         <button type="button" onClick={() => dialog.current?.close()}>
           Close

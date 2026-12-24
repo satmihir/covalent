@@ -315,11 +315,30 @@ Undo, which also brings back a fact the new one replaced.
 
 Memory, at the bottom of the sidebar, lists the facts and lets you edit and
 delete them. They reach a chat the way personalization does, once per change,
-so a chat that read a fact is told when it is gone. Deleting a fact does not
-delete the chat you said it in. Chats opened before this feature are told the
-facts but cannot save any, as a chat's tools are fixed when it opens.
+so a chat that read a fact is told when it is gone. Chats opened before this
+feature are told the facts but cannot save any, as a chat's tools are fixed when
+it opens.
 
-The facts are in `memory/pinned.json` in Covalent's data folder, kept by
+A chat can also search what was said in all other chats with its `search_memory`
+tool. Chats from before this feature can be found, but cannot search.
+
+There are two ways to forget, and neither can be undone:
+
+- **Forget what was said.** Memory searches past messages too, and forgets the
+  ones you pick: no chat finds them again. They stay readable in their own chat.
+  Deleting a pinned fact searches for the messages it may have come from.
+- **Delete a chat,** from its menu in the sidebar. This erases its messages,
+  files, re:agent Session and traces. Facts it pinned stay until you delete
+  them in Memory. What another chat found in it stays in that
+  chat, as do previews of its pictures in re:agent's shared cache, and copies in
+  your backups. A chat that is replying has to finish first.
+
+After each reply, the title model also reads your message for lasting facts and
+collects evidence for them, such as the days you mentioned them on. This is one
+more small request per message, and nothing is pinned by it yet. The command
+`covalent candidates` prints the facts and what would be pinned.
+
+All of it is in `memory/` in Covalent's data folder, kept by
 [Distill](https://github.com/satmihir/distill).
 
 ## Web search

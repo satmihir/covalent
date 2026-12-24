@@ -35,6 +35,7 @@ mod queue_capacity_internal_error;
 mod relative_data_directory;
 mod remote_branch_name_taken;
 mod reused_request_loses_message;
+mod searched_memory;
 mod session_read_cursors;
 mod session_uses_new_default_branch;
 mod sign_in_loses_deep_link;

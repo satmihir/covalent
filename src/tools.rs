@@ -65,7 +65,7 @@ fn declarations_for_backend(backend: &str, models: &str, claude_code: bool) -> V
         "Claude Code was not found when this chat opened: it must be on the PATH where Covalent runs, or named by COVALENT_CLAUDE_CODE."
     };
     let session = json!({"type":"string","description":"Prefer the stable session_id from session_start, session_list or session_status. Use a name only if unambiguous."});
-    vec![
+    let mut tools = vec![
         HostTool {
             name: "show_widget".into(),
             description: "Ask an ordinary conversation question using a small fixed UI form. Supply required plain-text spoken describing the question and options, and components (text, buttons, single_choice, multi_choice, text_input, group). No styling, markup, scripts, permissions or actions. Do not use for requested follow-ups on an existing, already-approved coding session. Every field is required. text_input may include optional default_value: a sensible initial answer supported by the conversation, never placeholder text. Omit unknown defaults. Defaults remain editable and never submit or fill missing answers automatically. Use at most one question widget per turn. On validation failure correct the spec and retry. After success finish with exactly the returned fallback_text and wait for the next user message; the answer arrives as structured conversation data, not as this tool's result.".into(),
@@ -74,7 +74,6 @@ fn declarations_for_backend(backend: &str, models: &str, claude_code: bool) -> V
         },
         tool("show_confirmation", true, "Ask one ordinary Yes/No question with all context the user must agree to. Do not use to start or stop a coding session. Do not use for requested follow-ups on an existing, already-approved coding session. This does not request or grant tool permissions. After success, finish with exactly the returned fallback_text and wait for the user's next message.",
             json!({"prompt":{"type":"string"}}), &["prompt"]),
-        crate::memory::tool(),
         tool("repo_find", true, "Find GitHub repositories by part of their name: Covalent's clones first, then the user's own repositories (private ones too), then public ones. Says which are cloned.",
             json!({"query":{"type":"string","description":"Part of the repository's name, or owner/name."}}), &["query"]),
         tool("repo_clone", false, "Clone a GitHub repository into Covalent's area, if it is not there already. session_start clones by itself, so this is only for cloning ahead.",
@@ -107,7 +106,9 @@ fn declarations_for_backend(backend: &str, models: &str, claude_code: bool) -> V
             json!({"session": session, "question":{"type":"string"}}), &["session", "question"]),
         tool("session_stop", false, "Stop what a coding session is working on, only when the user asks, and then at once without confirming. Check the result before saying it stopped. It keeps its history and can be sent a new message.",
             json!({"session": session}), &["session"]),
-    ]
+    ];
+    tools.extend(crate::memory::tools());
+    tools
 }
 
 /// Only omission inherits the CLI flag defaults. A typo, null or wrong type must not

@@ -46,6 +46,7 @@ pub struct Model {
     requests: Mutex<Vec<Value>>,
     title_requests: Mutex<Vec<Value>>,
     hold_titles: std::sync::atomic::AtomicBool,
+    evidence_replies: Mutex<VecDeque<Reply>>,
 }
 
 impl Model {
@@ -61,7 +62,13 @@ impl Model {
             .push_back(Reply::text(text));
     }
 
-    /// The bodies of the chat requests so far, titles left out.
+    /// Script what the next message is found to say about the user; without this, nothing.
+    pub fn push_evidence(&self, observed: Value) {
+        let reply = Reply::text(&observed.to_string());
+        self.evidence_replies.lock().unwrap().push_back(reply);
+    }
+
+    /// The bodies of the chat requests so far, titles and evidence left out.
     pub fn requests(&self) -> Vec<Value> {
         self.requests.lock().unwrap().clone()
     }
@@ -105,7 +112,13 @@ impl Model {
         let title = body["instructions"]
             .as_str()
             .is_some_and(|text| text.contains("titles"));
-        let reply = if title {
+        let evidence = body["instructions"]
+            .as_str()
+            .is_some_and(|text| text.contains("keep notes on lasting facts"));
+        let reply = if evidence {
+            let next = self.evidence_replies.lock().unwrap().pop_front();
+            next.unwrap_or(Reply::text("{}"))
+        } else if title {
             self.title_requests.lock().unwrap().push(body.clone());
             while self.hold_titles.load(std::sync::atomic::Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(10));

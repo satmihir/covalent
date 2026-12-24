@@ -33,6 +33,7 @@ import { ModelPicker } from "./ModelPicker";
 import { emptyConsent, McpConsentState } from "./mcpConsent";
 import type { Choice } from "./modelGrid";
 import { pairedReply } from "./pairedReply";
+import { DeleteChat } from "./DeleteChat";
 import { Memory } from "./Memory";
 import { Personalization } from "./Personalization";
 import { Sidebar } from "./Sidebar";
@@ -183,6 +184,8 @@ export function App() {
   }, []);
   const [personalizing, setPersonalizing] = useState(false);
   const [remembering, setRemembering] = useState(false);
+  /** deleting is the chat the user is asked about before it is erased. */
+  const [deleting, setDeleting] = useState<string | null>(null);
   const [facts, setFacts] = useState<Fact[] | null>(null);
   const [connecting, setConnecting] = useState(false);
   // openChat is the open chat as last read, including an archived one the sidebar omits.
@@ -397,6 +400,18 @@ export function App() {
     [consent, select, load],
   );
 
+  /** removeChat takes a deleted chat off the page, whichever page deleted it. */
+  const removeChat = useCallback(
+    (id: string) => {
+      chatsRevision.current++;
+      setChats((list) => list.filter((chat) => chat.id !== id));
+      if (current.current !== id) return;
+      closeVoiceMode();
+      open(null);
+    },
+    [closeVoiceMode, open],
+  );
+
   const refreshChats = useCallback(async () => {
     const request = ++chatsRequest.current;
     let response: Awaited<ReturnType<typeof api.chats>>;
@@ -561,6 +576,8 @@ export function App() {
           closeVoiceMode();
           void load(event.chat_id);
         }
+      } else if (event.type === "deleted") {
+        removeChat(event.chat_id);
       } else if (event.type === "job") {
         if (event.job.chat_id === current.current) {
           jobEvents.current.push(event.job);
@@ -833,6 +850,11 @@ export function App() {
     }
   };
 
+  const erase = async (id: string) => {
+    await api.deleteChat(id);
+    removeChat(id);
+  };
+
   const archive = async (id: string) => {
     if (sends.current.has(id)) {
       setNotice({ text: "Wait for the message to finish sending before archiving this chat.", tone: "info" });
@@ -1036,6 +1058,7 @@ export function App() {
         onSelect={(id) => open(id)}
         onNew={() => open(null)}
         onArchive={(id) => void archive(id)}
+        onDelete={setDeleting}
         onPersonalize={() => setPersonalizing(true)}
         onMemory={() => setRemembering(true)}
         onConnections={() => setConnecting(true)}
@@ -1172,7 +1195,10 @@ export function App() {
           )}
           {archived ? (
             <p className="archived-note">
-              This chat is archived. Continue it in a terminal with <code>reagent --resume {chatId}</code>
+              This chat is archived. Continue it in a terminal with <code>reagent --resume {chatId}</code>.{" "}
+              <button className="memory-undo" onClick={() => setDeleting(chatId)}>
+                Delete it
+              </button>
             </p>
           ) : voiceMode && nativeApp ? (
             <div className="voice-native" />
@@ -1233,7 +1259,14 @@ export function App() {
         />
       )}
       {connecting && <Connections onClose={() => setConnecting(false)} />}
-      {remembering && <Memory facts={facts} onRefresh={refreshFacts} onClose={() => setRemembering(false)} />}
+      {remembering && <Memory facts={facts} onRefresh={refreshFacts} onOpenChat={open} onClose={() => setRemembering(false)} />}
+      {deleting && (
+        <DeleteChat
+          title={(chats.find((chat) => chat.id === deleting) ?? openChat)?.title ?? "New chat"}
+          onDelete={() => erase(deleting)}
+          onClose={() => setDeleting(null)}
+        />
+      )}
       {personalizing && <Personalization onClose={() => setPersonalizing(false)} />}
     </div>
   );
