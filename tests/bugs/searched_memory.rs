@@ -66,6 +66,24 @@ fn a_chat_finds_what_was_said_in_another_one() {
 }
 
 #[test]
+fn a_question_asked_before_ranks_behind_what_answers_it() {
+    let app = Covalent::start(vec![]);
+    let (first, second) = (app.chat(), app.chat());
+    app.say(&first, "What do you remember?");
+    app.say(&second, "I remember that quokkas smile, and so do you.");
+    let results = search(&app, json!({"query": "what do you remember"}));
+    let place = |text: &str| results.find(text).unwrap_or_else(|| panic!("{results}"));
+    assert!(
+        place("quokkas smile") < place("What do you remember?"),
+        "{results}"
+    );
+
+    // The Memory screen ranks by the words alone, as nobody is asking there.
+    let results = found(&app, "what do you remember");
+    assert_eq!(results[0]["text"], "What do you remember?");
+}
+
+#[test]
 fn what_is_forgotten_is_not_found_or_brought_back_by_a_restart() {
     let mut app = Covalent::start(vec![]);
     let first = app.chat();

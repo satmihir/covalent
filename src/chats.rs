@@ -1828,13 +1828,14 @@ impl Chats {
 
     /// Search_memory finds what was said about something in every chat, for the Memory screen.
     pub fn search_memory(&self, query: &str) -> Result<Vec<Said>, Failure> {
-        self.said(distill::Search {
+        let found = self.memory.search(&distill::Search {
             query,
             since_ms: None,
             until_ms: None,
             except: None,
             limit: 50,
-        })
+        })?;
+        self.said(found, query)
     }
 
     /// Forget_turns takes messages out of what searches find. The chats still show them.
@@ -1842,8 +1843,8 @@ impl Chats {
         self.memory.forget_turns(ids)
     }
 
-    fn said(&self, search: distill::Search) -> Result<Vec<Said>, Failure> {
-        let found = crate::memory::fitted(self.memory.search(&search)?, search.query);
+    fn said(&self, found: Vec<distill::Found>, query: &str) -> Result<Vec<Said>, Failure> {
+        let found = crate::memory::fitted(found, query);
         let store = self.store.lock().unwrap();
         found
             .into_iter()
@@ -1879,13 +1880,20 @@ impl Chats {
             },
         };
         let found = (|| {
-            self.said(distill::Search {
-                query: argument("query").unwrap_or_default(),
+            let query = argument("query").unwrap_or_default();
+            let mut found = self.memory.search(&distill::Search {
+                query,
                 since_ms: day("since", false)?,
                 until_ms: day("until", true)?,
                 except: Some(chat_id),
                 limit: 20,
-            })
+            })?;
+            let turns = self.store.lock().unwrap().turns(Some(chat_id))?;
+            let asked = turns.iter().rfind(|turn| turn.role == distill::Role::User);
+            if let Some(asked) = asked {
+                crate::memory::repeats_last(&mut found, &asked.text);
+            }
+            self.said(found, query)
         })();
         match found {
             Ok(found) => {
