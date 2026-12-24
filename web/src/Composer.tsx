@@ -12,7 +12,11 @@ type Props = {
   sendDisabled: boolean;
   descriptionId?: string;
   focusKey: string;
+  /** visit changes when another chat is opened, but not when a new chat gets its ID. */
+  visit: number;
   onChange: (value: string) => void;
+  /** Append completed dictation to the chat in which it was recorded. */
+  onTranscript: (text: string, binding: { chatId: string | null; id: string | null } | null) => void;
   onSend: (text: string) => void;
   /** files are the attachments waiting to be sent, or null where the chat cannot take files. */
   files: File[] | null;
@@ -23,7 +27,7 @@ type Props = {
   voice: boolean;
   onVoiceMode: () => void;
   onError: (text: string) => void;
-  onDictationStart?: () => void;
+  onDictationStart?: () => { chatId: string | null; id: string | null };
   onDictating?: (active: boolean) => void;
 };
 
@@ -63,7 +67,9 @@ export function Composer({
   sendDisabled,
   descriptionId,
   focusKey,
+  visit,
   onChange,
+  onTranscript,
   onSend,
   files,
   onAttach,
@@ -81,37 +87,55 @@ export function Composer({
   const empty = trimConversationText(value) === "" && attached === 0;
   const [dictation, setDictation] = useState<Dictation>("idle");
   const recording = useRef<Recording | null>(null);
-  // The transcript arrives after typing may have changed the draft, so it joins the latest one.
-  const latest = useRef(value);
-  latest.current = value;
-
-  useEffect(() => () => recording.current?.cancel(), []);
+  const binding = useRef<{ chatId: string | null; id: string | null } | null>(null);
+  const generation = useRef(0);
+  // A recording belongs to one chat. Cancel it on navigation, including a microphone
+  // request that resolves after the old chat has already been left.
+  useLayoutEffect(() => {
+    generation.current++;
+    setDictation("idle");
+    return () => {
+      generation.current++;
+      if (recording.current) {
+        recording.current.cancel();
+        recording.current = null;
+        onError("Dictation was canceled when you left the chat.");
+      }
+    };
+  }, [visit]);
   useEffect(() => { onDictating?.(dictation !== "idle"); }, [dictation, onDictating]);
   useEffect(() => () => onDictating?.(false), [onDictating]);
 
   const dictate = async () => {
+    const turn = generation.current;
     if (dictation === "recording" && recording.current) {
       const capture = recording.current;
+      const capturedBinding = binding.current;
       recording.current = null;
       setDictation("transcribing");
       try {
         const text = await api.transcribe(await capture.stop());
-        if (text) onChange(trimConversationText(latest.current) ? `${latest.current.replace(/\p{White_Space}+$/u, "")} ${text}` : text);
+        if (text) onTranscript(text, capturedBinding);
       } catch (error) {
-        onError(describe(error));
+        onError(turn === generation.current ? describe(error) : `Dictation in another chat failed: ${describe(error)}`);
       } finally {
-        setDictation("idle");
-        input.current?.focus();
+        if (turn === generation.current) {
+          setDictation("idle");
+          input.current?.focus();
+        }
       }
       return;
     }
     if (dictation !== "idle") return;
-    onDictationStart?.();
+    binding.current = onDictationStart?.() ?? null;
     setDictation("starting");
     try {
-      recording.current = await record();
+      const capture = await record();
+      if (turn !== generation.current) return capture.cancel();
+      recording.current = capture;
       setDictation("recording");
     } catch (error) {
+      if (turn !== generation.current) return;
       setDictation("idle");
       onError(microphoneError(error));
     }

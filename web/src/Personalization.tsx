@@ -27,7 +27,7 @@ export function Personalization({ onClose }: { onClose: () => void }) {
 
   const field = (key: keyof Fields) => ({
     value: fields?.[key] ?? "",
-    disabled: !fields,
+    disabled: !fields || saving,
     onChange: (e: { target: { value: string } }) => fields && setFields({ ...fields, [key]: e.target.value }),
   });
 

@@ -122,11 +122,25 @@ is a single-choice/buttons field; forms with free text or multi-choice use
 explicit semicolon-separated answers or model interpretation to avoid treating
 “staging, I guess” as two independent field answers. Existing
 `field_id: answer; field_id: answer` syntax remains optional, not required.
-Multi-choice reserves `none` for an empty selection. Exact IDs/option values and
-labels retain priority over positional aliases. The plain-text fallback is also
-what existing browser/native voice paths read aloud.
+Multi-choice reserves `none` for an empty selection. A new answer matching one
+choice or field's ID and a different one's label is ambiguous and is not guessed.
+An exact visible choice label takes priority over an ordinal position, unless it
+also matches a different option's value. A hidden value alone that conflicts with
+a different ordinal position is ambiguous. Use an unambiguous position or the
+form controls instead. For a spoken answer with this known
+ambiguity, Covalent asks for clarification rather than letting the interpreter
+choose. Historical receipts retain their original meaning. The plain-text fallback
+is also what existing browser/native voice paths read aloud.
 
-When a nonempty, unattached spoken transcript does not match cleanly, it stays
+For a spoken form with free text, a short name-like single-field token, an
+explicit complete multi-field `field: answer; field: answer`, or semicolon-ordered
+fields with short, nonconversational text values can take the deterministic path. Other free-text utterances use interpretation even if the
+old text parser could fill the field: a request to repeat or skip a question is
+not automatically a value. This adds a model call and wait for those answers;
+if it fails, the raw words are retained and a clarification remains available.
+Typed and clicked answers and historical receipts retain their prior semantics.
+
+When a nonempty, unattached spoken transcript requires interpretation, it stays
 bound to the captured pending widget. A separate, throwaway **tool-free re:agent
 Session**, using the chat's model/effort, receives the raw transcript, recorded
 spoken fallback, complete field/option definitions, and bounded prior
@@ -202,10 +216,13 @@ Reuse the existing confirmation response endpoint, durable single-active-questio
 receipt, revision merging, idempotent request IDs, admission serialization,
 archive/supersede behavior, and uncertain-send recovery. Existing Yes/No wire
 values and stored rows remain compatible. An agent-authored widget is published
-only after one validated, complete, run-scoped host call/result pair and an exact
-final fallback match. Host-generated clarifications copy a previously validated
-question's fields/options and separately validate the replacement question,
-without fabricating a tool approval or resolving the original widget. Mixed successful question widgets fail closed. Previews, refusals,
+only after a validated, complete, run-scoped host call/result pair on a completed,
+non-refused Run, with no subsequent tool call. If the model asks more than one
+question, the last such call is used. The canonical fallback is retained even
+when the final prose differs; substantive closing words remain visible as well.
+Host-generated clarifications copy a previously validated question's
+fields/options and separately validate the replacement question, without
+fabricating a tool approval or resolving the original widget. Previews, refusals,
 truncated observations, and forged or mismatched results are never actionable.
 
 This extends the earlier Yes/No-only scope in

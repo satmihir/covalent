@@ -16,7 +16,7 @@ type Props = {
   pending: (replyId: string) => boolean;
   /** False as soon as the parent closes voice, even before effect cleanup. */
   allowed: () => boolean;
-  cancel: (chatId: string) => void;
+  cancel: (chatId: string) => void | Promise<void>;
   /** searching is true while the reply being waited for searches the web. */
   searching: boolean;
   onError: (text: string) => void;

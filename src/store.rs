@@ -155,6 +155,10 @@ impl Store {
             CREATE TABLE IF NOT EXISTS personalization (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 fields TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS personalization_offers (
+                reply_id TEXT PRIMARY KEY NOT NULL REFERENCES messages(id),
+                context TEXT NOT NULL
             );",
         )?;
         // Columns added after the first release; SQLite has no ADD COLUMN IF NOT EXISTS.
@@ -178,9 +182,11 @@ impl Store {
                 "INTEGER NOT NULL DEFAULT 0",
             ),
             ("chats", "personalization", "TEXT"),
+            ("chats", "personalization_seq", "INTEGER NOT NULL DEFAULT 0"),
             ("chats", "effort", "TEXT"),
             ("chats", "had_coding_session", "INTEGER NOT NULL DEFAULT 0"),
             ("conversation_confirmations", "interpretation", "TEXT"),
+            ("coding_notices", "durable", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             let columns: Vec<String> = conn
                 .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?
@@ -199,14 +205,36 @@ impl Store {
             [],
         )?;
         // re:agent never restarts work that was in flight, so neither does the display.
-        conn.execute(
-            "UPDATE messages SET status = 'interrupted',
-                reason = 'The server stopped before this reply finished.',
-                mcp_effect_unknown = mcp_effect_unknown OR mcp_allow_unsettled,
-                mcp_allow_unsettled = 0
-             WHERE status = 'pending'",
-            [],
-        )?;
+        // Change the activity and the message status atomically, including across a
+        // second crash during recovery.
+        {
+            let tx = conn.unchecked_transaction()?;
+            let pending = {
+                let mut rows = tx.prepare("SELECT id, activity FROM messages WHERE status = 'pending' AND activity IS NOT NULL")?;
+                let values = rows.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                values.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for (id, raw) in pending {
+                if let Ok(mut actions) = serde_json::from_str::<Vec<Action>>(&raw) {
+                    crate::activity::stop(&mut actions);
+                    tx.execute(
+                        "UPDATE messages SET activity = ?2 WHERE id = ?1 AND status = 'pending'",
+                        params![id, list(&actions)],
+                    )?;
+                }
+            }
+            tx.execute(
+                "UPDATE messages SET status = 'interrupted',
+                    reason = 'The server stopped before this reply finished.',
+                    mcp_effect_unknown = mcp_effect_unknown OR mcp_allow_unsettled,
+                    mcp_allow_unsettled = 0
+                 WHERE status = 'pending'",
+                [],
+            )?;
+            tx.commit()?;
+        }
         // A durable claim without an atomic pair is an unknown admission, never retryable.
         conn.execute(
             "UPDATE conversation_confirmations SET state = 'unresolved', reason = 'admission_unknown', revision = revision + 1 WHERE state = 'submitting'",
@@ -350,6 +378,70 @@ impl Store {
             [chat_id],
             |row| row.get(0),
         )
+    }
+
+    /// Offers are ordered by admission; the caller checks which Runs are still live.
+    pub fn personalization_pending(
+        &self,
+        chat_id: &str,
+    ) -> rusqlite::Result<Vec<(String, Option<String>)>> {
+        let mut query = self.conn.prepare(
+            "SELECT o.reply_id, o.context FROM personalization_offers o JOIN messages m ON m.id = o.reply_id
+             WHERE m.chat_id = ?1 AND m.status = 'pending' ORDER BY m.rowid DESC",
+        )?;
+        let rows = query.query_map([chat_id], |row| {
+            let context: String = row.get(1)?;
+            Ok((
+                row.get(0)?,
+                (context != crate::personalization::CLEARED).then_some(context),
+            ))
+        })?;
+        rows.collect()
+    }
+
+    pub fn personalization_offer_ids(&self, chat_id: &str) -> rusqlite::Result<Vec<String>> {
+        let mut query = self.conn.prepare(
+            "SELECT o.reply_id FROM personalization_offers o JOIN messages m ON m.id = o.reply_id WHERE m.chat_id = ?1",
+        )?;
+        let rows = query.query_map([chat_id], |row| row.get(0))?;
+        rows.collect()
+    }
+
+    /// After examining saved history, offers for finished Runs with no Entry can be discarded.
+    pub fn cleanup_personalization_offers(&self, chat_id: &str) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM personalization_offers WHERE reply_id IN (SELECT id FROM messages WHERE chat_id = ?1 AND status != 'pending')", [chat_id])?;
+        Ok(())
+    }
+
+    /// A published user Entry is durable evidence that this offer entered the Session history.
+    pub fn personalization_started(&mut self, reply_id: &str) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE chats SET personalization = (SELECT CASE WHEN o.context = ?2 THEN NULL ELSE o.context END
+                     FROM personalization_offers o WHERE o.reply_id = ?1),
+                 personalization_seq = (SELECT rowid FROM messages WHERE id = ?1)
+             WHERE id = (SELECT chat_id FROM messages WHERE id = ?1)
+               AND personalization_seq < (SELECT rowid FROM messages WHERE id = ?1)
+               AND EXISTS (SELECT 1 FROM personalization_offers WHERE reply_id = ?1)",
+            params![reply_id, crate::personalization::CLEARED],
+        )?;
+        tx.execute(
+            "DELETE FROM personalization_offers WHERE reply_id = ?1",
+            [reply_id],
+        )?;
+        tx.commit()
+    }
+
+    /// Retell existing personalization, or its later clearing, after compaction.
+    /// A NULL marker means no personalization is known to have been delivered;
+    /// keep it unchanged rather than falsely telling the model it was cleared.
+    /// Empty string forces re-delivery and is not a possible personalization context.
+    pub fn invalidate_personalization(&self, chat_id: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE chats SET personalization = '' WHERE id = ?1 AND personalization IS NOT NULL",
+            [chat_id],
+        )?;
+        Ok(())
     }
 
     /// Messages lists a chat's messages in the order they were added.
@@ -743,9 +835,9 @@ impl Store {
         insert_message(&self.conn, message)
     }
 
-    /// Notice_context takes pending completions in insertion order. A pending reply reserves its
-    /// notices, a complete reply retires them, and other outcomes leave them eligible again.
-    /// Untracked or non-completion notices retain the old since-last-user context only.
+    /// Notice_context takes tracked pending notices in insertion order. A pending reply reserves
+    /// its notices, a complete reply retires them, and other outcomes leave them eligible again.
+    /// Legacy failure and untracked notices retain their old since-last-user behavior.
     pub fn notice_context(&self, chat_id: &str) -> rusqlite::Result<Vec<NoticeContext>> {
         let mut statement = self.conn.prepare(
             "SELECT m.id, m.text, COALESCE(n.outcome = 'completed', 0)
@@ -753,8 +845,8 @@ impl Store {
              LEFT JOIN coding_notices n ON n.notice_id = m.id
              LEFT JOIN messages reply ON reply.id = n.reply_id
              WHERE m.chat_id = ?1 AND m.role = 'notice' AND (
-                 (n.outcome = 'completed' AND COALESCE(reply.status, '') NOT IN ('pending', 'complete'))
-                 OR ((n.outcome IS NULL OR n.outcome != 'completed') AND m.rowid > COALESCE(
+                 ((n.outcome = 'completed' OR n.durable = 1) AND COALESCE(reply.status, '') NOT IN ('pending', 'complete'))
+                 OR ((n.outcome IS NULL OR (n.outcome != 'completed' AND n.durable = 0)) AND m.rowid > COALESCE(
                      (SELECT MAX(rowid) FROM messages WHERE chat_id = ?1 AND role = 'user'), 0))
              ) ORDER BY m.rowid",
         )?;
@@ -786,8 +878,8 @@ impl Store {
         let tx = self.conn.transaction()?;
         insert_message(&tx, &notice)?;
         let added = tx.execute(
-            "INSERT INTO coding_notices (notice_id, session_id, instance_id, run_id, outcome)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO coding_notices (notice_id, session_id, instance_id, run_id, outcome, durable)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1)
              ON CONFLICT (session_id, instance_id, run_id, outcome) DO NOTHING",
             params![
                 notice.id,
@@ -877,10 +969,12 @@ impl Store {
                 params![id, reply.id],
             )?;
         }
-        tx.execute(
-            "UPDATE chats SET personalization = ?2 WHERE id = ?1",
-            params![user.chat_id, personal],
-        )?;
+        if let Some(context) = personal {
+            tx.execute(
+                "INSERT INTO personalization_offers (reply_id, context) VALUES (?1, ?2)",
+                params![reply.id, context],
+            )?;
+        }
         tx.commit()
     }
 
@@ -902,6 +996,23 @@ impl Store {
             "UPDATE messages SET mcp_allow_unsettled = ?3
              WHERE id = ?1 AND chat_id = ?2 AND role = 'assistant' AND status = 'pending'",
             params![run.run_id, run.session.session_id, unsettled],
+        )?;
+        if changed != 1 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        Ok(())
+    }
+
+    /// Save the visible activity before publishing it, without overwriting a finished reply.
+    pub fn pending_activity(
+        &self,
+        chat_id: &str,
+        id: &str,
+        activity: &[Action],
+    ) -> rusqlite::Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE messages SET activity = ?3 WHERE id = ?1 AND chat_id = ?2 AND role = 'assistant' AND status = 'pending'",
+            params![id, chat_id, list(activity)],
         )?;
         if changed != 1 {
             return Err(rusqlite::Error::QueryReturnedNoRows);
@@ -983,7 +1094,7 @@ fn publish_widget(
                     .ok()
                     .is_none_or(|json| crate::widget::validate(&json).is_err())
             }))
-        || reply.text != widget.fallback()
+        || !confirmation::has_fallback(&reply.text, &widget.fallback())
     {
         return Err(rusqlite::Error::InvalidQuery);
     }
@@ -1259,12 +1370,7 @@ fn confirmation_row(row: &Row) -> rusqlite::Result<Widget> {
         || row.get::<_, String>("owner_role")? != "assistant"
         || row.get::<_, String>("owner_status")? != "complete"
         || row.get::<_, String>("owner_chat")? != row.get::<_, String>("chat_id")?
-        || row.get::<_, String>("owner_text")?
-            != if widget.spec.is_some() {
-                widget.prompt.clone()
-            } else {
-                widget.fallback()
-            }
+        || !confirmation::has_fallback(&row.get::<_, String>("owner_text")?, &widget.fallback())
         || !matches!(
             state.as_str(),
             "pending" | "submitting" | "resolved" | "stale" | "unresolved"
@@ -3236,7 +3342,12 @@ mod tests {
             user.role = "user".into();
             let assistant = reply(&format!("reply-{suffix}"), "pending");
             store
-                .insert_turn(&user, &assistant, None, std::slice::from_ref(&offered.0))
+                .insert_turn(
+                    &user,
+                    &assistant,
+                    None,
+                    &["unknown".into(), offered.0.clone(), "failed".into()],
+                )
                 .unwrap();
             assistant
         };
@@ -3249,13 +3360,29 @@ mod tests {
             assert_eq!(pending(&store), std::slice::from_ref(&omitted));
             assistant.status = status.into();
             store.finish_message(&assistant, refused).unwrap();
-            assert_eq!(pending(&store), [offered.clone(), omitted.clone()]);
+            assert_eq!(
+                pending(&store),
+                [
+                    ("unknown".into(), false),
+                    offered.clone(),
+                    omitted.clone(),
+                    ("failed".into(), false)
+                ]
+            );
         }
         insert(&mut store, "interrupted");
         assert_eq!(pending(&store), std::slice::from_ref(&omitted));
         drop(store);
         let mut store = Store::open(&path).unwrap();
-        assert_eq!(pending(&store), [offered.clone(), omitted.clone()]);
+        assert_eq!(
+            pending(&store),
+            [
+                ("unknown".into(), false),
+                offered.clone(),
+                omitted.clone(),
+                ("failed".into(), false)
+            ]
+        );
         let mut assistant = insert(&mut store, "complete");
         assistant.status = "complete".into();
         store.finish_message(&assistant, false).unwrap();
@@ -3307,6 +3434,8 @@ mod tests {
             store
                 .insert_turn(&user, &reply("reply", "pending"), Some("note"), &[])
                 .unwrap();
+            assert_eq!(store.personalization_sent("c").unwrap(), None);
+            store.personalization_started("reply").unwrap();
         }
         let store = Store::open(&path).unwrap();
         assert_eq!(store.personalization().unwrap(), set);

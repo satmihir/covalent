@@ -107,27 +107,37 @@ function fieldAnswer(field: WidgetField, text: string): string | string[] | null
   const choice = (text: string, terminal: boolean) => {
     text = trim(text);
     const exact = (answer: string): string | null | undefined => {
-      // Explicit IDs remain speakable even when another option's label aliases that ID.
       const byValue = field.options.find((option) => option.value === answer.replace(/[A-Z]/g, (letter) => letter.toLowerCase()));
-      if (byValue) return byValue.value;
       const labels = field.options.filter((option) => folded(option.label) === answer.toLowerCase());
+      // A visible label and another option's value cannot identify one choice.
+      if (byValue) return labels.some((option) => option.value !== byValue.value) ? null : byValue.value;
       return labels.length > 1 ? null : labels[0]?.value;
     };
-    const value = exact(text);
-    // Never discard an exact label's meaningful punctuation, or rescue an ambiguous label.
-    if (value !== undefined) return value;
     const unpunctuated = terminal && /[.!?]$/.test(text) ? text.slice(0, -1) : text;
-    const withoutPunctuation = exact(unpunctuated);
-    if (withoutPunctuation !== undefined) return withoutPunctuation;
-    // Position is in the displayed option order; never strip filler or guess a fuzzy label.
     const ordinal = /^(?:the )?(first|second|third|fourth|fifth|sixth|seventh|eighth|last|[1-8]|1st|2nd|3rd|[4-8]th)(?: one| option| choice)?$/i.exec(unpunctuated)?.[1].toLowerCase();
     const position = ordinal === "last" ? field.options.length - 1 : ordinal && /^[1-8]/.test(ordinal) ? Number(ordinal[0]) - 1 :
       ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth"].indexOf(ordinal ?? "");
-    return field.options[position]?.value ?? null;
+    const positionValue = field.options[position]?.value;
+    const value = exact(text);
+    // A visible label wins over an ordinal, but a hidden value alone cannot
+    // silently override a different displayed position.
+    const unambiguous = (value: string | null) => {
+      const labelMatches = field.options.some((option) => option.value === value &&
+        (folded(option.label) === folded(text) || folded(option.label) === folded(unpunctuated)));
+      const competingValue = labelMatches && unpunctuated !== text && field.options.some((option) =>
+        option.value !== value && option.value === unpunctuated.replace(/[A-Z]/g, (letter) => letter.toLowerCase()));
+      return competingValue || (value !== null && !labelMatches && positionValue && positionValue !== value) ? null : value;
+    };
+    if (value !== undefined) return unambiguous(value);
+    const withoutPunctuation = exact(unpunctuated);
+    if (withoutPunctuation !== undefined) return unambiguous(withoutPunctuation);
+    return positionValue ?? null;
   };
   if (field.type !== "multi_choice") return choice(text, true);
   if (/^none[.!?]?$/i.test(text)) return [];
-  // Preserve version-1 comma-list priority even when a complete label aliases that list.
+  // A comma-bearing label can also describe several choices: do not guess.
+  if (text.includes(",") && field.options.some((option) => folded(option.label) === folded(text) ||
+      (/[.!?]$/.test(text) && folded(option.label) === folded(text.slice(0, -1))))) return null;
   const parts = text.split(",");
   const answers = parts.map((part, index) => choice(part, index === parts.length - 1));
   return answers.every((answer) => answer !== null) && new Set(answers).size === answers.length
@@ -156,7 +166,9 @@ export function normalizeWidget(spec: WidgetSpec, text: string): WidgetValue | n
         if (colon < 0) return null;
         const name = folded(part.slice(0, colon));
         const byId = fields.find((field) => field.id === name);
-        const matches = byId ? [byId] : fields.filter((field) => folded(field.label) === name);
+        const labels = fields.filter((field) => folded(field.label) === name);
+        if (byId && labels.some((field) => field.id !== byId.id)) return null;
+        const matches = byId ? [byId] : labels;
         if (matches.length !== 1 || Object.hasOwn(answer, matches[0].id)) return null;
         field = matches[0];
         input = part.slice(colon + 1);

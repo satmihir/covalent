@@ -103,7 +103,21 @@ pub fn save(folder: &Path, name: &str, bytes: &[u8]) -> std::io::Result<Attachme
     for n in 1..=1000 {
         let path = match n {
             1 => name.to_owned(),
-            n => format!("{stem}-{n}{extension}"),
+            n => {
+                let suffix = format!("-{n}");
+                // Leave room for the suffix within a filesystem's 255-byte name limit.
+                // Preserve the extension where possible, and never split a UTF-8 character.
+                let first = stem.chars().next().map_or(0, char::len_utf8);
+                let mut ext_end = extension.len().min(255 - suffix.len() - first);
+                while !extension.is_char_boundary(ext_end) {
+                    ext_end -= 1;
+                }
+                let mut stem_end = stem.len().min(255 - suffix.len() - ext_end);
+                while !stem.is_char_boundary(stem_end) {
+                    stem_end -= 1;
+                }
+                format!("{}{suffix}{}", &stem[..stem_end], &extension[..ext_end])
+            }
         };
         let target = folder.join(&path);
         // Creating only a new file also refuses to follow a link someone left in its place.
@@ -139,16 +153,34 @@ pub fn kind(path: &Path) -> &'static str {
     if IMAGES.contains(&extension.to_ascii_lowercase().as_str()) {
         return "image";
     }
-    let mut start = Vec::new();
-    let read = std::fs::File::open(path).and_then(|f| f.take(64 * 1024).read_to_end(&mut start));
-    // A character cut by the 64 KiB window still counts as text.
-    let text = match std::str::from_utf8(&start) {
-        Ok(_) => true,
-        Err(e) => e.error_len().is_none(),
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return "other";
     };
-    if read.is_ok() && text && !start.contains(&0) {
-        "text"
-    } else {
-        "other"
+    // Validate the whole file, keeping only an incomplete UTF-8 character between reads.
+    // A partial character is valid at a chunk boundary, but not at EOF.
+    let mut buffer = [0u8; 64 * 1024];
+    let mut carry = 0;
+    loop {
+        let count = match file.read(&mut buffer[carry..]) {
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return "other",
+        };
+        if count == 0 {
+            return if carry == 0 { "text" } else { "other" };
+        }
+        let end = carry + count;
+        if buffer[..end].contains(&0) {
+            return "other";
+        }
+        carry = match std::str::from_utf8(&buffer[..end]) {
+            Ok(_) => 0,
+            Err(error) if error.error_len().is_none() => {
+                let start = error.valid_up_to();
+                buffer.copy_within(start..end, 0);
+                end - start
+            }
+            Err(_) => return "other",
+        };
     }
 }

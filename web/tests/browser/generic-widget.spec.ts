@@ -358,6 +358,27 @@ for (const blocked of ["archived", "busy"] as const) {
 }
 
 
+test("a typed answer that is one option's ID and another's label is not guessed", async ({ page, fixture }) => {
+  fixture.messages = [message({ text: FALLBACK, widget: generic({ spec: { spoken: "Choose a pace.", components: [{ ...components[1], options: [
+    { value: "quick", label: "Careful" }, { value: "careful", label: "Quick" },
+  ] }] } }) })];
+  fixture.response = async (route, posted) => {
+    const requestId = String(posted.body.request_id);
+    await route.fulfill({ json: { messages: [
+      message({ id: requestId, role: "user", text: "QUICK!", widget: undefined }),
+      message({ id: `reply:${requestId}`, text: "Which one?", widget: undefined }),
+    ] } });
+  };
+  await openChat(page);
+  await expect(panel(page)).toBeVisible();
+  await composer(page).fill("QUICK!");
+  await composer(page).press("Enter");
+  await expect(page.getByText("Which one?")).toBeVisible();
+  // It goes as an ordinary message, bound to no answer.
+  expect(fixture.posts).toHaveLength(1);
+  expect(fixture.posts[0].body).not.toHaveProperty("confirmation_id");
+});
+
 for (const scenario of [
   ...["the second one", "2", "2nd!"].map((text) => ({
     name: `typed ordinal ${JSON.stringify(text)} binds by displayed position and permits the next ordinary message`,
@@ -368,13 +389,6 @@ for (const scenario of [
     name: "ordered mixed-field ordinal answers bind and permit the next ordinary message",
     spec: generic().spec!,
     text: "2;the last choice;2nd,1st;Tuesday morning", value: answers,
-  },
-  {
-    name: "option IDs take precedence over other labels in a bound typed answer",
-    spec: { spoken: "Choose a pace.", components: [{ ...components[1], options: [
-      { value: "quick", label: "Careful" }, { value: "careful", label: "Quick" },
-    ] }] },
-    text: "QUICK!", value: { pace: "quick" },
   },
   {
     name: "field IDs bind complete answers with separator-bearing labels and none selections",

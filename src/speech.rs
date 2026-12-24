@@ -367,9 +367,12 @@ pub async fn relay(mut browser: WebSocket, listener: Listener) {
                         json!({"turn": turn, "error": problem(&event)})
                     }
                     "error" => {
-                        // An error may belong to a commit that will never be named.
-                        committed.clear();
-                        json!({"error": problem(&event)})
+                        // The error may belong to an unnamed commit, but later commit
+                        // acknowledgments can still arrive. The FIFO can no longer
+                        // safely associate them with recordings: retire this session.
+                        let reply = json!({"error": problem(&event)});
+                        let _ = browser.send(Ws::Text(reply.to_string().into())).await;
+                        break;
                     }
                     _ => continue,
                 };
@@ -425,7 +428,14 @@ pub async fn read_aloud(
         let (text, done) = match read {
             Ok(Ok(Reply::Pending(text))) => (text, false),
             Ok(Ok(Reply::Complete(text))) => (text, true),
-            _ => break,
+            Ok(Ok(Reply::Ended)) => break,
+            error => {
+                eprintln!("covalent: read {message_id} aloud: reply read failed: {error:?}");
+                let _ = out
+                    .send(Err(std::io::Error::other("reply read failed")))
+                    .await;
+                break;
+            }
         };
         if !cutter.feed(&text, done) {
             break;
@@ -436,6 +446,9 @@ pub async fn read_aloud(
                 Ok(false) => break,
                 Err(error) => {
                     eprintln!("covalent: read {message_id} aloud: {error}");
+                    let _ = out
+                        .send(Err(std::io::Error::other("speech provider failed")))
+                        .await;
                     break;
                 }
             }

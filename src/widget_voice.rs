@@ -24,6 +24,8 @@ const PROMPT: &str = "You only interpret the user's answer to an ordinary conver
     prior clarification transcripts, oldest first and including the current transcript last; \
     use it only to understand the answer to this same widget. Do not invent missing fields, \
     options, or text. Visual defaults are omitted and are not user answers. \
+    A request to repeat or explain the question, to skip it, or an admission of not knowing \
+    is not a text field answer: clarify instead of saving those words as a value. \
     Do not guess when selections are ambiguous, conflicting, or incomplete. \
     Return ONLY one JSON object, with no Markdown or surrounding prose, in exactly one shape: \
     {\"type\":\"answer\",\"values\":{\"field_id\":\"declared_option_value_or_text\"}} \

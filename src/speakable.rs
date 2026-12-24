@@ -17,7 +17,7 @@ pub struct Cutter {
     seen: String,
     /// mid_line means `seen` stops after a sentence inside a line, not at a line start.
     mid_line: bool,
-    code: bool,
+    code: Option<(char, usize)>,
     table: bool,
     ready: VecDeque<String>,
 }
@@ -66,7 +66,7 @@ impl Cutter {
     fn partial(&self, rest: &str) -> Option<usize> {
         let start = rest.trim_start();
         let held = !self.mid_line && (start.is_empty() || start.starts_with(['`', '~', '|', '#']));
-        if self.code || held {
+        if self.code.is_some() || held {
             return None;
         }
         sentence_ends(rest).last()
@@ -79,14 +79,17 @@ impl Cutter {
             return;
         }
         let start = line.trim_start();
-        if start.starts_with("```") || start.starts_with("~~~") {
-            self.code = !self.code;
-            if self.code {
-                self.ready.push_back(CODE.into());
+        let fence = start.chars().next().filter(|c| matches!(c, '`' | '~'));
+        let length = fence.map_or(0, |c| start.chars().take_while(|&x| x == c).count());
+        if let Some((marker, opened)) = self.code {
+            if fence == Some(marker) && length >= opened && start[length..].trim().is_empty() {
+                self.code = None;
             }
             return;
         }
-        if self.code {
+        if length >= 3 {
+            self.code = Some((fence.unwrap(), length));
+            self.ready.push_back(CODE.into());
             return;
         }
         if start.starts_with('|') {
@@ -165,10 +168,59 @@ fn strip_marker(line: &str) -> &str {
 /// Plain reduces inline Markdown to words: a link keeps its text, a citation in parentheses
 /// and a bare URL's path are dropped, and emphasis and code markers go.
 fn plain(text: &str) -> String {
+    plain_inner(text, true)
+}
+
+fn plain_inner(text: &str, links: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
+    // Match brackets once so stray or deeply nested open brackets cannot cause
+    // repeated scans, and an unmatched bracket cannot hide a later real link.
+    let mut brackets = vec![None; text.len()];
+    let mut stack = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while links && i < bytes.len() {
+        match bytes[i] {
+            b'\\' if bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) => i += 2,
+            b'[' => {
+                stack.push(i);
+                i += 1;
+            }
+            b']' => {
+                if let Some(open) = stack.pop() {
+                    brackets[open] = Some(i);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    let mut scanned = 0;
     while let Some(c) = rest.chars().next() {
-        if let Some((words, used)) = link(rest) {
+        if c == '\\' {
+            if let Some(next) = rest[1..].chars().next().filter(char::is_ascii_punctuation) {
+                out.push(next);
+                rest = &rest[1 + next.len_utf8()..];
+                continue;
+            }
+        }
+        let at = text.len() - rest.len();
+        let open = at + usize::from(c == '!');
+        let close = brackets.get(open).copied().flatten();
+        let parsed = if links && at >= scanned && (c == '[' || c == '!') && close.is_some() {
+            match link(rest, close.unwrap() - at) {
+                Ok(link) => Some(link),
+                Err(looked) => {
+                    // Do not repeatedly rescan a malformed candidate's suffix.
+                    scanned = at + looked;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some((words, used)) = parsed {
             let cited = out.ends_with('(') && rest[used..].starts_with(')');
             if cited {
                 out.pop();
@@ -176,7 +228,7 @@ fn plain(text: &str) -> String {
                 rest = &rest[used + 1..];
                 continue;
             }
-            out.push_str(&plain(words));
+            out.push_str(&plain_inner(words, false));
             rest = &rest[used..];
             continue;
         }
@@ -202,21 +254,87 @@ fn plain(text: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Link parses `[words](target)` or `![words](target)` at the start of text, returning the
-/// words and the bytes it spans.
-fn link(text: &str) -> Option<(&str, usize)> {
+/// Link returns its label and length, or how far an unsuccessful scan reached.
+/// Delimiters inside backslash escapes are literal, in both label and destination.
+fn link(text: &str, label_end: usize) -> Result<(&str, usize), usize> {
+    let bytes = text.as_bytes();
     let skip = usize::from(text.starts_with('!'));
-    let body = text[skip..].strip_prefix('[')?;
-    let close = body.find("](")?;
-    if body[..close].contains(['[', '\n']) {
-        return None;
+    let mut i = label_end + 1;
+    if bytes.get(i) != Some(&b'(') {
+        return Err(1);
     }
-    let target = &body[close + 2..];
-    let end = target.find(')')?;
-    if target[..end].contains(char::is_whitespace) {
-        return None;
+    i += 1;
+    // Angle-bracket destinations may contain parentheses; ordinary destinations
+    // may nest them. Whitespace introduces an optional quoted title.
+    if bytes.get(i) == Some(&b'<') {
+        i += 1;
+        while i < bytes.len() && bytes[i] != b'>' {
+            if bytes[i] == b'\n' || bytes[i] == b'<' {
+                return Err(i + 1);
+            }
+            if bytes[i] == b'\\' && bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        if i == bytes.len() {
+            return Err(i);
+        }
+        i += 1;
+    } else {
+        let mut parens = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' if bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) => i += 2,
+                b'(' => {
+                    parens += 1;
+                    i += 1;
+                }
+                b')' if parens > 0 => {
+                    parens -= 1;
+                    i += 1;
+                }
+                b')' => break,
+                b if b.is_ascii_whitespace() => break,
+                _ => i += 1,
+            }
+        }
+        if parens != 0 {
+            return Err(i);
+        }
     }
-    Some((&body[..close], skip + 1 + close + 2 + end + 1))
+    let space = i;
+    while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+        i += 1;
+    }
+    if i > space && bytes.get(i) != Some(&b')') {
+        let end = match bytes.get(i) {
+            Some(b'"') => b'"',
+            Some(b'\'') => b'\'',
+            Some(b'(') => b')',
+            _ => return Err(i),
+        };
+        i += 1;
+        while i < bytes.len() && bytes[i] != end {
+            if bytes[i] == b'\\' && bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        if i == bytes.len() {
+            return Err(i);
+        }
+        i += 1;
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+    }
+    if bytes.get(i) != Some(&b')') {
+        return Err(i);
+    }
+    Ok((&text[skip + 1..label_end], i + 1))
 }
 
 /// Host keeps a URL's host name without `www.`, which is how a person would say it.

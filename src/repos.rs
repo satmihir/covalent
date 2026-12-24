@@ -10,13 +10,38 @@ const FIND_LIMIT: usize = 20;
 /// Run runs a program with an argument list and a time limit, and returns its trimmed output.
 /// A failure says what ran and the last lines it wrote to stderr.
 pub fn run(program: &str, args: &[&str], cwd: &Path, limit: Duration) -> Result<String, String> {
+    run_inner(program, args, cwd, limit, false)
+}
+
+/// The legacy Claude session discovery command must not inherit provider secrets either.
+pub(crate) fn run_claude(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    limit: Duration,
+) -> Result<String, String> {
+    run_inner(program, args, cwd, limit, true)
+}
+
+fn run_inner(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    limit: Duration,
+    claude: bool,
+) -> Result<String, String> {
     let shown = format!("{program} {}", args.first().unwrap_or(&""));
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    if claude {
+        crate::sanitize_claude_environment(&mut command);
+    }
+    let mut child = command
         .spawn()
         .map_err(|e| format!("{shown} could not start: {e}"))?;
     // The pipes are drained while it runs, so a chatty command cannot fill one and stall.
@@ -185,8 +210,23 @@ pub fn clone(data: &Path, text: &str) -> Result<Value, String> {
             Duration::from_secs(600),
         )?;
     }
+    // An empty repository clones successfully without an origin/HEAD. Once its first
+    // commit is pushed, fetch and discover that HEAD instead of leaving the clone stuck.
+    let branch = match default_branch(&path) {
+        Ok(branch) => branch,
+        Err(_) => {
+            git(
+                &path,
+                &["fetch", "--quiet", "origin"],
+                Duration::from_secs(300),
+            )?;
+            git(&path, &["remote", "set-head", "origin", "--auto"], Duration::from_secs(30))
+                .map_err(|e| format!("cannot determine the default branch of {owner}/{name}; check that the remote has a commit and a default branch: {e}"))?;
+            default_branch(&path)?
+        }
+    };
     Ok(
-        json!({"repo": format!("{owner}/{name}"), "default_branch": default_branch(&path)?, "already_cloned": existed}),
+        json!({"repo": format!("{owner}/{name}"), "default_branch": branch, "already_cloned": existed}),
     )
 }
 
@@ -217,6 +257,41 @@ pub fn add_worktree(data: &Path, text: &str, session: &str) -> Result<PathBuf, S
         &["fetch", "--quiet", "origin"],
         Duration::from_secs(300),
     )?;
+    // Ask the remote about this one name instead of pruning: other sessions' worktrees share
+    // this clone, and `facts` needs their remote branches after a merge deletes them on GitHub.
+    let heads = git(
+        &clone,
+        &[
+            "ls-remote",
+            "--heads",
+            "origin",
+            &format!("refs/heads/{session}"),
+        ],
+        Duration::from_secs(60),
+    )?;
+    if !heads.trim().is_empty() {
+        return Err(format!(
+            "{owner}/{name} already has a remote branch named {session}; choose another session name"
+        ));
+    }
+    // An earlier branch of this name is gone from the remote; it must not make the new one look pushed.
+    let _ = git(
+        &clone,
+        &[
+            "update-ref",
+            "-d",
+            &format!("refs/remotes/origin/{session}"),
+        ],
+        Duration::from_secs(10),
+    );
+    // Fetch updates remote branches but does not refresh origin/HEAD when the
+    // repository changes its default branch. Keep the previous value if the
+    // remote cannot advertise a HEAD (for example, an offline local mirror).
+    let _ = git(
+        &clone,
+        &["remote", "set-head", "origin", "--auto"],
+        Duration::from_secs(30),
+    );
     let base = format!("origin/{}", default_branch(&clone)?);
     std::fs::create_dir_all(path.parent().unwrap())
         .map_err(|e| format!("make the worktree's folder: {e}"))?;
@@ -261,6 +336,9 @@ pub fn facts(worktree: &Path) -> Value {
     let Ok(branch) = git(worktree, &["rev-parse", "--abbrev-ref", "HEAD"], limit) else {
         return Value::Null;
     };
+    // Detached HEAD is not a branch; origin/HEAD names the remote default,
+    // not a pushed branch named HEAD.
+    let branch = (branch != "HEAD").then_some(branch);
     let changed = git(worktree, &["status", "--porcelain"], limit)
         .map(|s| s.lines().count())
         .unwrap_or(0);
@@ -274,15 +352,18 @@ pub fn facts(worktree: &Path) -> Value {
         })
         .ok()
         .and_then(|n| n.parse::<u64>().ok());
-    let remote = format!("refs/remotes/origin/{branch}");
-    let pushed = git(
-        worktree,
-        &["rev-parse", "--verify", "--quiet", &remote],
-        limit,
-    )
-    .is_ok();
-    let unpushed = pushed
+    let remote = branch.as_ref().map(|b| format!("refs/remotes/origin/{b}"));
+    let pushed = remote.as_ref().map(|remote| {
+        git(
+            worktree,
+            &["rev-parse", "--verify", "--quiet", remote],
+            limit,
+        )
+        .is_ok()
+    });
+    let unpushed = (pushed == Some(true))
         .then(|| {
+            let remote = remote.as_ref()?;
             git(
                 worktree,
                 &["rev-list", "--count", &format!("{remote}..HEAD")],
@@ -293,11 +374,17 @@ pub fn facts(worktree: &Path) -> Value {
         .flatten()
         .and_then(|n| n.parse::<u64>().ok());
     // Only a pushed branch can have a pull request, so an unpushed one never asks GitHub.
-    let pull_request = pushed
+    let pull_request = (pushed == Some(true))
         .then(|| {
             let text = run(
                 "gh",
-                &["pr", "view", &branch, "--json", "url,state,number,title"],
+                &[
+                    "pr",
+                    "view",
+                    branch.as_deref()?,
+                    "--json",
+                    "url,state,number,title",
+                ],
                 worktree,
                 Duration::from_secs(20),
             )

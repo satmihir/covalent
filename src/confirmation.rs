@@ -208,6 +208,16 @@ pub fn fallback(prompt: &str) -> String {
     format!("{prompt}\n\nReply Yes or No.")
 }
 
+/// A question may retain the model's closing words before its canonical fallback.
+pub fn has_fallback(text: &str, fallback: &str) -> bool {
+    text == fallback
+        || text.strip_suffix(fallback).is_some_and(|prefix| {
+            prefix
+                .strip_suffix("\n\n")
+                .is_some_and(|words| !words.is_empty())
+        })
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Arguments {
@@ -273,6 +283,8 @@ fn text(bytes: &ContentBytes) -> Option<&str> {
 #[derive(Default)]
 pub struct Collector {
     calls: BTreeMap<String, Candidate>,
+    all_calls: BTreeMap<String, String>,
+    last_call: Option<String>,
     seen_calls: BTreeMap<String, (String, Vec<u8>)>,
     statuses: BTreeMap<String, (String, bool)>,
     outcomes: BTreeMap<String, (String, Json)>,
@@ -297,6 +309,9 @@ impl Collector {
                             reason: reagent::session_api::OmissionReason::UnknownKind,
                             ..
                         } => self.invalid = true,
+                        // Provider-hosted searches are tools too: a later search
+                        // means an earlier question was not the final action.
+                        BlockView::WebSearch { .. } => self.last_call = None,
                         BlockView::ToolCall {
                             call_id,
                             name,
@@ -306,13 +321,26 @@ impl Collector {
                                 self.invalid = true;
                                 continue;
                             };
-                            if !matches!(name, "show_confirmation" | "show_widget") {
-                                continue;
-                            }
                             let Some(id) = text(call_id).filter(|id| !id.is_empty()) else {
                                 self.invalid = true;
                                 continue;
                             };
+                            match self.all_calls.get(id) {
+                                Some(old)
+                                    if old != name || self.last_call.as_deref() != Some(id) =>
+                                {
+                                    // A reused ID after another invocation cannot be ordered safely.
+                                    self.invalid = true;
+                                }
+                                Some(_) => {} // Duplicate observation, not a later call.
+                                None => {
+                                    self.all_calls.insert(id.into(), name.into());
+                                    self.last_call = Some(id.into());
+                                }
+                            }
+                            if !matches!(name, "show_confirmation" | "show_widget") {
+                                continue;
+                            }
                             if !complete(arguments) || arguments.bytes.len() > 4096 {
                                 self.invalid = true;
                                 continue;
@@ -410,11 +438,19 @@ impl Collector {
             _ => {}
         }
     }
-    pub fn finish(&self, final_text: &str) -> Option<Candidate> {
-        if self.invalid {
+    pub fn finish(&self, _final_text: &str) -> Option<Candidate> {
+        if self.invalid
+            || self
+                .seen_calls
+                .keys()
+                .any(|id| !self.statuses.contains_key(id))
+            || self
+                .statuses
+                .keys()
+                .any(|id| !self.seen_calls.contains_key(id))
+        {
             return None;
         }
-        let mut candidates = Vec::new();
         for (id, (name, data)) in &self.outcomes {
             let candidate = self.calls.get(id)?;
             let output = candidate.outcome();
@@ -426,13 +462,12 @@ impl Collector {
             if name != expected_name || !output.ok || *data != output.data {
                 return None;
             }
-            candidates.push(candidate.clone());
         }
-        if candidates.len() != 1 {
-            return None;
-        }
-        let candidate = candidates.pop()?;
-        (final_text == candidate.fallback()).then_some(candidate)
+        // Only the last tool invocation can remain the current question. A later
+        // failed question or unrelated action makes an earlier one ineligible.
+        let id = self.last_call.as_ref()?;
+        self.outcomes.get(id)?;
+        self.calls.get(id).cloned()
     }
 }
 
@@ -581,7 +616,7 @@ mod tests {
         assert!(serde_json::from_value::<Body>(json!({"confirmation_id":true})).is_err());
     }
     #[test]
-    fn generic_collector_requires_one_complete_match_and_exact_full_fallback() {
+    fn generic_collector_requires_complete_match_and_uses_last_question() {
         let args = json!({"spoken":"Choose a format.","components":[{
             "type":"single_choice","id":"length","label":"Length",
             "options":[{"value":"short","label":"Short"},{"value":"long","label":"Long"}]
@@ -597,11 +632,14 @@ mod tests {
         let candidate = collector.finish(&fallback).unwrap();
         assert_eq!(candidate.spec, Some(spec));
         assert_eq!(candidate.prompt, fallback);
-        assert!(collector.finish("Choose a format.").is_none());
+        assert_eq!(
+            collector.finish("Choose a format.").unwrap().call_id,
+            "generic"
+        );
         for entry in self::entries("legacy", json!({"prompt":"Question?"})) {
             collector.record(&entry);
         }
-        assert!(collector.finish(&fallback).is_none());
+        assert_eq!(collector.finish(&fallback).unwrap().call_id, "legacy");
         for mutate in 0..3 {
             let mut entries = entries.clone();
             if let EntryContent::Tool { outcome, .. } = &mut entries[1] {
@@ -631,11 +669,14 @@ mod tests {
             collector.finish(&fallback("Question?")).unwrap().call_id,
             "a"
         );
-        assert!(collector.finish("Changed question?").is_none());
+        assert_eq!(collector.finish("Changed question?").unwrap().call_id, "a");
         for entry in self::entries("b", json!({"prompt":"Question?"})) {
             collector.record(&entry);
         }
-        assert!(collector.finish(&fallback("Question?")).is_none());
+        assert_eq!(
+            collector.finish(&fallback("Question?")).unwrap().call_id,
+            "b"
+        );
         for mutate in 0..5 {
             let mut entries = entries.clone();
             if let EntryContent::Tool { name, outcome, .. } = &mut entries[1] {

@@ -217,6 +217,10 @@ for (const nativeBridge of [false, true]) {
       await page.getByRole("link", { name: existingChat.title! }).click();
       await expectPhoneDrawerClosed(page);
       await expectMainWidth(page, 390);
+      // The new chat keeps its own draft; the opened chat has none yet.
+      await expect(draft).toHaveValue("");
+      await draft.fill("Keep this draft across the drawer boundary.");
+      await toggle.focus();
       await page.setViewportSize({ width, height: 900 });
       await expectSidebarControl(page, true);
       await expect(page.locator("#chat-sidebar")).toBeVisible();

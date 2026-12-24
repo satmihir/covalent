@@ -655,6 +655,16 @@ button {
   white-space: nowrap;
 }
 
+.action > span.action-targets {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.action-targets .action-open {
+  max-width: 100%;
+}
+
 .action a {
   color: inherit;
   text-decoration: underline;
@@ -1033,6 +1043,12 @@ button {
 .action-button.active {
   background: var(--hover);
   color: var(--text);
+}
+
+.copy-error {
+  align-self: center;
+  color: var(--danger);
+  font-size: 13px;
 }
 
 .status-line {

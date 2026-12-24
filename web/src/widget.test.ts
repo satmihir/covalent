@@ -68,7 +68,7 @@ test("generic text/voice grammar is exact and complete, never a fuzzy choice", (
   assert.deepEqual(normalizeWidget(form, "Name: Ada; Length: LONG!"), { name: "Ada", length: "long" });
   for (const answer of ["Ada, long", "Name: Ada", "Name: Ada; Name: Lin", "Other: Ada; Length: Long", "Name: Ada; Length: Long;", "Name: ; Length: Long"]) assert.equal(normalizeWidget(form, answer), null);
   const ambiguous = spec([{ ...field, options: [{ value: "short", label: "Long" }, { value: "long", label: "Short" }] }]);
-  assert.deepEqual(normalizeWidget(ambiguous, "Short"), { length: "short" }, "explicit values take precedence over other labels");
+  assert.equal(normalizeWidget(ambiguous, "Short"), null, "a value and another label cannot be disambiguated");
   assert.deepEqual(boundAnswerValue([message()], "question", "Short"), { length: "short" });
   assert.equal(boundAnswerValue([message()], "question", "Short", 1), null);
   assert.equal(boundAnswerValue([message()], "question", "Yes"), null);
@@ -91,17 +91,19 @@ test("generic snapshots compare spec and object receipts deeply and preserve dur
 });
 
 
-test("explicit option values and exact punctuated labels take precedence over label aliases", () => {
+test("ambiguous option values are rejected while exact punctuated labels retain their meaning", () => {
   const aliases = spec([{ ...field, options: [{ value: "short", label: "Long" }, { value: "long", label: "Short" }] }]);
-  assert.deepEqual(normalizeWidget(aliases, "SHORT"), { length: "short" });
-  assert.deepEqual(normalizeWidget(aliases, "Long!"), { length: "long" });
+  assert.equal(normalizeWidget(aliases, "SHORT"), null);
+  assert.equal(normalizeWidget(aliases, "Long!"), null);
   const punctuated = spec([{ ...field, options: [{ value: "one", label: "Pick!" }, { value: "two", label: "Pick" }] }]);
   assert.deepEqual(normalizeWidget(punctuated, "Pick!"), { length: "one" });
   assert.deepEqual(normalizeWidget(punctuated, "Pick"), { length: "two" });
   assert.deepEqual(normalizeWidget(punctuated, "Pick?"), { length: "two" });
   assert.equal(normalizeWidget(punctuated, "Pick ?"), null);
+  const punctuationValue = spec([{ ...field, options: [{ value: "blue", label: "Red!" }, { value: "red", label: "Blue" }] }]);
+  assert.equal(normalizeWidget(punctuationValue, "Red!"), null, "the end mark cannot hide a conflicting value");
   const multi = spec([{ ...field, type: "multi_choice", options: [{ value: "one", label: "Two" }, { value: "two", label: "One" }] }]);
-  assert.deepEqual(normalizeWidget(multi, "TWO, ONE!"), { length: ["one", "two"] });
+  assert.equal(normalizeWidget(multi, "TWO, ONE!"), null);
   assert.equal(normalizeWidget(multi, "Two!, One"), null, "punctuation fallback applies only to the final list item");
   const unicode = spec([{ ...field, options: [{ value: "k", label: "Kay" }, { value: "other", label: "Other" }] }]);
   assert.equal(normalizeWidget(unicode, "K"), null, "value comparison is ASCII case insensitive, not Unicode folding");
@@ -117,15 +119,16 @@ test("none explicitly empties multi-choice and cannot be captured by its options
   }
 });
 
-test("multi-field IDs take precedence and keep duplicate or separator-bearing labels answerable", () => {
+test("multi-field alias collisions are rejected while ordered answers remain available", () => {
   const form = spec([
     { type: "text_input", id: "first", label: "Second" },
     { type: "text_input", id: "second", label: "Name: given; family" },
     { type: "multi_choice", id: "topics", label: "Name: given; family", options: choices },
   ]);
   assert.ok(widgetSpec(form));
-  assert.deepEqual(normalizeWidget(form, "FIRST:Ada;second:Lin;topics:none"), { first: "Ada", second: "Lin", topics: [] });
-  assert.equal(normalizeWidget(form, "Second:Ada;second:Lin;topics:none"), null, "the field ID wins over another field's label");
+  assert.equal(normalizeWidget(form, "FIRST:Ada;second:Lin;topics:none"), null);
+  assert.deepEqual(normalizeWidget(form, "Ada;Lin;none"), { first: "Ada", second: "Lin", topics: [] });
+  assert.equal(normalizeWidget(form, "Second:Ada;second:Lin;topics:none"), null, "the field ID conflicts with another field's label");
   assert.equal(normalizeWidget(form, "first:Ada;Name: given; family:Lin;topics:none"), null);
   const mixed = spec([{ type: "text_input", id: "first", label: "Name" }, { ...field, id: "second", label: "Format" }]);
   assert.deepEqual(normalizeWidget(mixed, "first:Ada;Format:Long"), { first: "Ada", second: "long" });
@@ -156,7 +159,7 @@ test("the full serialized object answer has a 16384-byte cap, including JSON esc
 });
 
 
-test("option positions follow displayed order and never outrank exact values or labels", () => {
+test("option positions follow displayed order and reject conflicting aliases", () => {
   for (const text of ["first", "The first one!", "1", "the 1st option", "FIRST choice?"]) {
     assert.deepEqual(normalizeWidget(spec(), text), { length: "short" }, text);
   }
@@ -167,9 +170,13 @@ test("option positions follow displayed order and never outrank exact values or 
     assert.equal(normalizeWidget(spec(), text), null, text);
   }
   const aliases = spec([{ ...field, options: [{ value: "last", label: "Second" }, { value: "other", label: "First!" }] }]);
-  assert.deepEqual(normalizeWidget(aliases, "last"), { length: "last" });
+  assert.equal(normalizeWidget(aliases, "last"), null);
   assert.deepEqual(normalizeWidget(aliases, "second."), { length: "last" });
   assert.deepEqual(normalizeWidget(aliases, "first!"), { length: "other" });
+  const numbers = spec([{ ...field, options: [{ value: "two", label: "2" }, { value: "three", label: "3" }, { value: "four", label: "4" }] }]);
+  assert.deepEqual(normalizeWidget(numbers, "2"), { length: "two" });
+  assert.deepEqual(normalizeWidget(numbers, "2!"), { length: "two" });
+  assert.deepEqual(normalizeWidget(numbers, "the second one"), { length: "three" });
   const multi = spec([{ ...field, type: "multi_choice" }]);
   assert.deepEqual(normalizeWidget(multi, "last, the first one!"), { length: ["short", "long"] });
   for (const text of ["first, first", "last, second", "first!, last", "first, third"]) assert.equal(normalizeWidget(multi, text), null);
@@ -274,11 +281,14 @@ test("legacy fallback exactly preserves original single and grouped version-1 wo
 });
 
 
-test("multi-choice comma lists keep their historical meaning instead of matching a combined label", () => {
+test("ambiguous multi-choice lists are not guessed while historical receipts survive", () => {
   const colors = spec([{ type: "multi_choice", id: "colors", label: "Colors", options: [
     { value: "red", label: "Red" }, { value: "blue", label: "Blue" }, { value: "both", label: "Red, Blue" },
   ] }]);
-  for (const text of ["red, blue", "Red, Blue!", "BLUE, RED.", "first, second"]) {
+  for (const text of ["red, blue", "Red, Blue!"]) {
+    assert.equal(normalizeWidget(colors, text), null, text);
+  }
+  for (const text of ["BLUE, RED.", "first, second"]) {
     assert.deepEqual(normalizeWidget(colors, text), { colors: ["red", "blue"] }, text);
   }
   assert.deepEqual(normalizeWidget(colors, "both"), { colors: ["both"] });

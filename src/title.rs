@@ -44,14 +44,45 @@ fn request(api: &SessionApi, message: &str) -> Result<String, String> {
 
 /// Clean keeps the first line of a model reply, without decoration, bounded to a sidebar's width.
 fn clean(reply: &str) -> Option<String> {
-    let line = reply.lines().map(str::trim).find(|l| !l.is_empty())?;
-    let decoration = |c: char| c.is_whitespace() || "\"'`*#“”‘’".contains(c);
-    let line = line.trim_matches(decoration);
-    let line = line
-        .strip_prefix("Title:")
-        .map_or(line, |rest| rest.trim_matches(decoration))
-        .trim_end_matches(['.', '!', ':', ';', ',']);
-    let title = shorten(line);
+    let mut line = reply.lines().map(str::trim).find(|l| !l.is_empty())?;
+    loop {
+        let previous = line;
+        // A Markdown heading has a space after its hashes; C# and #tags are content.
+        let heading = line.trim_start_matches('#');
+        if heading.len() < line.len() && heading.starts_with(char::is_whitespace) {
+            line = heading.trim_start();
+        }
+        for prefix in ["**Title:**", "Title:"] {
+            if let Some(rest) = line.strip_prefix(prefix) {
+                line = rest.trim_start();
+                break;
+            }
+        }
+        // Do not join separate quoted, code or emphasized spans into one wrapper.
+        for (open, close) in [
+            ("**", "**"),
+            ("*", "*"),
+            ("`", "`"),
+            ("\"", "\""),
+            ("'", "'"),
+            ("“", "”"),
+            ("‘", "’"),
+        ] {
+            if let Some(inner) = line.strip_prefix(open).and_then(|s| s.strip_suffix(close)) {
+                if !inner.contains(open) && !inner.contains(close) {
+                    line = inner.trim();
+                    break;
+                }
+            }
+        }
+        if line == previous {
+            break;
+        }
+    }
+    if line.chars().all(|c| "\"'`*#“”‘’".contains(c)) {
+        return None;
+    }
+    let title = shorten(line.trim_end_matches(['.', '!', ':', ';', ',']));
     (!title.is_empty()).then_some(title)
 }
 

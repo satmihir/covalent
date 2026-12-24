@@ -545,13 +545,30 @@ pub fn validate_values(spec: &Spec, values: &Json) -> Result<Json, String> {
     Ok(Json::Object(canonical))
 }
 
-fn choice_value<'a>(options: &'a [ChoiceOption], text: &str, terminal: bool) -> Option<&'a str> {
-    fn exact<'a>(options: &'a [ChoiceOption], text: &str) -> Result<Option<&'a str>, ()> {
-        // IDs are always an explicit escape hatch, even when another label matches.
+fn choice_value<'a>(
+    options: &'a [ChoiceOption],
+    text: &str,
+    terminal: bool,
+    reject_ambiguous: bool,
+) -> Option<&'a str> {
+    fn exact<'a>(
+        options: &'a [ChoiceOption],
+        text: &str,
+        reject_ambiguous: bool,
+    ) -> Result<Option<&'a str>, ()> {
+        // Old receipts used value priority. New answers cannot guess when a
+        // visible label denotes a different choice from the matching value.
         if let Some(option) = options
             .iter()
             .find(|option| option.value.eq_ignore_ascii_case(text))
         {
+            if reject_ambiguous
+                && options.iter().any(|other| {
+                    other.value != option.value && folded(&other.label) == text.to_lowercase()
+                })
+            {
+                return Err(());
+            }
             return Ok(Some(&option.value));
         }
         let mut matches = options
@@ -564,18 +581,41 @@ fn choice_value<'a>(options: &'a [ChoiceOption], text: &str, terminal: bool) -> 
         Ok(value.map(|option| option.value.as_str()))
     }
     let text = text.trim();
-    match exact(options, text) {
-        Ok(Some(value)) => return Some(value),
-        Err(()) => return None,
-        Ok(None) => {}
-    }
-    // Exact labels/IDs (including punctuation) take precedence over positions.
     let bare = terminal
         .then(|| text.strip_suffix(['.', '!', '?']))
         .flatten();
+    let unambiguous = |value: &'a str| {
+        let ordinal = position(text, options.len())
+            .or_else(|| bare.and_then(|bare| position(bare, options.len())))
+            .and_then(|index| options.get(index));
+        let visible_label = options.iter().any(|option| {
+            option.value == value
+                && (folded(&option.label) == folded(text)
+                    || bare.is_some_and(|bare| folded(&option.label) == folded(bare)))
+        });
+        let competing_value = visible_label
+            && bare.is_some_and(|bare| {
+                options
+                    .iter()
+                    .any(|option| option.value != value && option.value.eq_ignore_ascii_case(bare))
+            });
+        if reject_ambiguous
+            && (competing_value
+                || (!visible_label && ordinal.is_some_and(|option| option.value != value)))
+        {
+            None
+        } else {
+            Some(value)
+        }
+    };
+    match exact(options, text, reject_ambiguous) {
+        Ok(Some(value)) => return unambiguous(value),
+        Err(()) => return None,
+        Ok(None) => {}
+    }
     if let Some(bare) = bare {
-        match exact(options, bare) {
-            Ok(Some(value)) => return Some(value),
+        match exact(options, bare, reject_ambiguous) {
+            Ok(Some(value)) => return unambiguous(value),
             Err(()) => return None,
             Ok(None) => {}
         }
@@ -605,7 +645,7 @@ fn choice_value<'a>(options: &'a [ChoiceOption], text: &str, terminal: bool) -> 
         .or_else(|| bare.and_then(|bare| position(bare, options.len())))?;
     options.get(index).map(|option| option.value.as_str())
 }
-fn normalize_field(field: Field<'_>, text: &str) -> Option<Json> {
+fn normalize_field(field: Field<'_>, text: &str, reject_ambiguous: bool) -> Option<Json> {
     if field.options.is_none() {
         valid_string(text, 2048, "text answer").ok()?;
     }
@@ -615,6 +655,17 @@ fn normalize_field(field: Field<'_>, text: &str) -> Option<Json> {
     }
     if let Some(options) = field.options {
         if field.multi {
+            if reject_ambiguous
+                && text.contains(',')
+                && options.iter().any(|option| {
+                    folded(&option.label) == folded(text)
+                        || text
+                            .strip_suffix(['.', '!', '?'])
+                            .is_some_and(|bare| folded(&option.label) == folded(bare))
+                })
+            {
+                return None;
+            }
             if spoken_none(text) {
                 return Some(Json::Array(Vec::new()));
             }
@@ -627,12 +678,14 @@ fn normalize_field(field: Field<'_>, text: &str) -> Option<Json> {
             let mut values = Vec::new();
             for (index, piece) in pieces.into_iter().enumerate() {
                 values.push(Json::String(
-                    choice_value(options, piece, index == last)?.to_owned(),
+                    choice_value(options, piece, index == last, reject_ambiguous)?.to_owned(),
                 ));
             }
             Some(Json::Array(values))
         } else {
-            Some(Json::String(choice_value(options, text, true)?.to_owned()))
+            Some(Json::String(
+                choice_value(options, text, true, reject_ambiguous)?.to_owned(),
+            ))
         }
     } else {
         Some(Json::String(text.to_owned()))
@@ -642,6 +695,92 @@ fn normalize_field(field: Field<'_>, text: &str) -> Option<Json> {
 /// Speech/text is data, not an instruction language. Reject partial, ambiguous,
 /// or conversational answers rather than guessing a user's selections.
 pub fn normalize(spec: &Spec, text: &str) -> Option<Json> {
+    normalize_impl(spec, text, false)
+}
+
+/// Reject ambiguous new answers while preserving historical receipt validation.
+pub fn normalize_unambiguous(spec: &Spec, text: &str) -> Option<Json> {
+    normalize_impl(spec, text, true)
+}
+
+/// Free text can also be a request for help. Preserve explicit field answers
+/// and short, name-like values as the offline fast path for voice.
+pub fn voice_direct(spec: &Spec, text: &str) -> bool {
+    fn short_value(text: &str, max_words: usize) -> bool {
+        let text = text.trim().trim_end_matches('.');
+        let words: Vec<_> = text.split_whitespace().collect();
+        !words.is_empty()
+            && words.len() <= max_words
+            && text.len() <= 64
+            && text.chars().any(char::is_alphanumeric)
+            && text
+                .chars()
+                .all(|c| c.is_alphanumeric() || c.is_whitespace() || matches!(c, '\'' | '-' | '&'))
+            && words.iter().all(|word| {
+                !matches!(
+                    word.to_lowercase().as_str(),
+                    "yes"
+                        | "no"
+                        | "what"
+                        | "why"
+                        | "how"
+                        | "who"
+                        | "when"
+                        | "where"
+                        | "which"
+                        | "huh"
+                        | "help"
+                        | "explain"
+                        | "clarify"
+                        | "please"
+                        | "repeat"
+                        | "again"
+                        | "skip"
+                        | "pass"
+                        | "pardon"
+                        | "unknown"
+                        | "unsure"
+                        | "none"
+                        | "cancel"
+                        | "stop"
+                        | "idk"
+                        | "dunno"
+                        | "maybe"
+                        | "perhaps"
+                        | "wait"
+                        | "sorry"
+                        | "say"
+                        | "mean"
+                        | "know"
+                        | "don't"
+                        | "dont"
+                )
+            })
+    }
+    let fields = fields(spec);
+    if fields.iter().all(|field| field.options.is_some()) {
+        return true;
+    }
+    if fields.len() > 1 {
+        if normalize_unambiguous(spec, text).is_none() {
+            return false;
+        }
+        if text.contains(':') {
+            return true;
+        }
+        // The established ordered grammar uses semicolons, so each segment is
+        // intentionally a field. Do not accept a conversational free-text segment.
+        let segments: Vec<_> = text.split(';').collect();
+        return segments.len() == fields.len()
+            && fields
+                .iter()
+                .zip(segments)
+                .all(|(field, segment)| field.options.is_some() || short_value(segment, 3));
+    }
+    short_value(text, 1)
+}
+
+fn normalize_impl(spec: &Spec, text: &str, reject_ambiguous: bool) -> Option<Json> {
     if text
         .chars()
         .any(|c| c.is_control() && c != '\n' && c != '\t')
@@ -651,7 +790,10 @@ pub fn normalize(spec: &Spec, text: &str) -> Option<Json> {
     let fields = fields(spec);
     let mut values = Map::new();
     if fields.len() == 1 {
-        values.insert(fields[0].id.to_owned(), normalize_field(fields[0], text)?);
+        values.insert(
+            fields[0].id.to_owned(),
+            normalize_field(fields[0], text, reject_ambiguous)?,
+        );
     } else if text.contains(':') {
         // Explicit IDs/labels are an optional escape hatch, not a requirement.
         // Never reinterpret a malformed explicit answer as positional free text.
@@ -659,6 +801,13 @@ pub fn normalize(spec: &Spec, text: &str) -> Option<Json> {
             let (label, answer) = segment.split_once(':')?;
             let name = folded(label);
             let field = if let Some(field) = fields.iter().find(|field| field.id == name) {
+                if reject_ambiguous
+                    && fields
+                        .iter()
+                        .any(|other| other.id != field.id && folded(other.label) == name)
+                {
+                    return None;
+                }
                 *field
             } else {
                 let mut matches = fields.iter().filter(|field| folded(field.label) == name);
@@ -671,7 +820,10 @@ pub fn normalize(spec: &Spec, text: &str) -> Option<Json> {
             if values.contains_key(field.id) {
                 return None;
             }
-            values.insert(field.id.to_owned(), normalize_field(field, answer)?);
+            values.insert(
+                field.id.to_owned(),
+                normalize_field(field, answer, reject_ambiguous)?,
+            );
         }
     } else {
         // This is the same depth-first traversal used by the spoken fallback.
@@ -691,7 +843,10 @@ pub fn normalize(spec: &Spec, text: &str) -> Option<Json> {
             return None;
         }
         for (field, answer) in fields.iter().zip(segments) {
-            values.insert(field.id.to_owned(), normalize_field(*field, answer)?);
+            values.insert(
+                field.id.to_owned(),
+                normalize_field(*field, answer, reject_ambiguous)?,
+            );
         }
     }
     validate_values(spec, &Json::Object(values)).ok()
@@ -1689,7 +1844,7 @@ mod tests {
     }
 
     #[test]
-    fn collector_pairs_one_exact_success_and_deduplicates_observations() {
+    fn collector_pairs_success_and_deduplicates_observations() {
         let args = arguments(vec![choice("buttons")]);
         let s = validate(&args).unwrap();
         let fallback = fallback(&s);
@@ -1707,15 +1862,21 @@ mod tests {
                 spec: Some(s)
             })
         );
-        assert!(collector.finish("changed").is_none());
-        assert!(collector.finish(&format!(" {fallback}")).is_none());
-        assert!(collector.finish(&format!("{fallback}\n")).is_none());
+        assert_eq!(collector.finish("changed").unwrap().call_id, "a");
+        assert_eq!(
+            collector.finish(&format!(" {fallback}")).unwrap().call_id,
+            "a"
+        );
+        assert_eq!(
+            collector.finish(&format!("{fallback}\n")).unwrap().call_id,
+            "a"
+        );
         assert!(collected(&entries[..1], &fallback).is_none());
         assert!(collected(&entries[1..], &fallback).is_none());
         for entry in self::entries("b", arguments(vec![choice("buttons")])) {
             collector.record(&entry);
         }
-        assert!(collector.finish(&fallback).is_none());
+        assert_eq!(collector.finish(&fallback).unwrap().call_id, "b");
     }
 
     #[test]

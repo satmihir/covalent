@@ -10,6 +10,9 @@ pub struct Action {
     pub tool: String,
     /// target is the path or search text the call names, when it names one.
     pub target: Option<String>,
+    /// targets lists files actually read or published by a multi-file operation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<String>,
     /// state is `working`, `done`, `failed`, or `stopped` when the reply ended first.
     pub state: String,
     /// operation is what a file tool reported doing, such as `create` or `update`.
@@ -44,6 +47,7 @@ pub fn record(activity: &mut Vec<Action>, content: &EntryContent) -> bool {
                 let tool = text(name);
                 activity.push(Action {
                     target: target(&tool, &arguments.bytes),
+                    targets: Vec::new(),
                     call_id,
                     tool,
                     state: "working".into(),
@@ -88,15 +92,52 @@ pub fn record(activity: &mut Vec<Action>, content: &EntryContent) -> bool {
             }
             // A file read's data holds the file and is cut short; only small results parse.
             let data: Value = serde_json::from_slice(&outcome.data.bytes).unwrap_or_default();
-            action.operation = data["operation"].as_str().map(str::to_owned);
+            if action.tool == "edit_file" {
+                action.targets = edited_files(&outcome.data.bytes);
+                if !action.targets.is_empty() {
+                    action.target = None;
+                }
+            }
+            let partial_multi_read = action.tool == "read_file"
+                && outcome.ok
+                && action.target.is_none()
+                && outcome.data.omitted_bytes > 0;
+            if action.tool == "read_file" && outcome.ok {
+                action.targets = read_files(&outcome.data.bytes);
+                if !action.targets.is_empty() {
+                    action.target = None;
+                }
+                if let Some(failed) = read_errors(&outcome.data.bytes) {
+                    action.state = "failed".into();
+                    action.error = Some(failed);
+                }
+            }
+            action.operation = if partial_multi_read {
+                Some("partial_observation".into())
+            } else {
+                data["operation"].as_str().map(str::to_owned)
+            };
             if action.target.is_none() {
                 action.target = data["path"].as_str().map(str::to_owned);
             }
             if !outcome.ok {
-                action.error = Some(text(&outcome.message));
+                action.error = Some(
+                    if outcome.code.bytes == b"not_executed"
+                        && outcome.message.bytes == b"no_followup_step"
+                    {
+                        "The tool did not run because the reply reached its model request limit."
+                            .into()
+                    } else {
+                        text(&outcome.message)
+                    },
+                );
             }
             let reached = matches!(action.tool.as_str(), "session_start" | "session_send");
-            if outcome.ok && reached && data["backend"] == crate::coding::BACKEND {
+            if outcome.ok
+                && reached
+                && data["backend"] == crate::coding::BACKEND
+                && data["viewable"] != false
+            {
                 action.session = data["session_id"].as_str().map(str::to_owned);
             }
             true
@@ -109,6 +150,130 @@ pub fn record(activity: &mut Vec<Action>, content: &EntryContent) -> bool {
 pub fn stop(activity: &mut [Action]) {
     for action in activity.iter_mut().filter(|a| a.state == "working") {
         action.state = "stopped".into();
+    }
+}
+
+/// Extract complete published entries even when the observation cuts a long result short.
+/// An incomplete entry is never guessed: a failed edit can have published only a prefix.
+fn edited_files(bytes: &[u8]) -> Vec<String> {
+    let prefix = match std::str::from_utf8(bytes) {
+        Ok(prefix) => prefix,
+        Err(error) => std::str::from_utf8(&bytes[..error.valid_up_to()]).unwrap_or(""),
+    };
+    let Some(mut rest) = prefix.strip_prefix("{\"files\":[") else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    loop {
+        let mut entries = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+        let Some(Ok(entry)) = entries.next() else {
+            break;
+        };
+        if let Some(path) = entry["path"].as_str() {
+            paths.push(path.to_owned());
+        }
+        rest = &rest[entries.byte_offset()..];
+        let Some(next) = rest.strip_prefix(',') else {
+            break;
+        };
+        rest = next;
+    }
+    paths
+}
+
+/// A multi-read reports per-file errors inside an otherwise successful outcome.
+/// Capture only complete error entries, even when later file content is truncated.
+fn read_errors(bytes: &[u8]) -> Option<String> {
+    let prefix = match std::str::from_utf8(bytes) {
+        Ok(prefix) => prefix,
+        Err(error) => std::str::from_utf8(&bytes[..error.valid_up_to()]).ok()?,
+    };
+    let mut rest = prefix.trim_start().strip_prefix('{')?;
+    loop {
+        let mut keys = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+        let key = keys.next()?.ok()?;
+        rest = rest[keys.byte_offset()..]
+            .trim_start()
+            .strip_prefix(':')?
+            .trim_start();
+        if key == "errors" {
+            let mut entries = rest.strip_prefix('[')?;
+            let mut paths = Vec::new();
+            loop {
+                let mut values = serde_json::Deserializer::from_str(entries).into_iter::<Value>();
+                let Some(Ok(entry)) = values.next() else {
+                    break;
+                };
+                if let Some(path) = entry["path"].as_str() {
+                    paths.push(path.to_owned());
+                }
+                entries = entries[values.byte_offset()..].trim_start();
+                let Some(next) = entries.strip_prefix(',') else {
+                    break;
+                };
+                entries = next.trim_start();
+            }
+            return (!paths.is_empty()).then(|| format!("Could not read: {}", paths.join(", ")));
+        }
+        let mut values = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+        values.next()?.ok()?;
+        rest = rest[values.byte_offset()..]
+            .trim_start()
+            .strip_prefix(',')?
+            .trim_start();
+    }
+}
+
+/// Extract only complete file entries from a multi-read result. The observation can
+/// end in the middle of the JSON, and errors or omitted paths are not reads.
+fn read_files(bytes: &[u8]) -> Vec<String> {
+    let prefix = match std::str::from_utf8(bytes) {
+        Ok(prefix) => prefix,
+        Err(error) => std::str::from_utf8(&bytes[..error.valid_up_to()]).unwrap_or(""),
+    };
+    let Some(mut rest) = prefix.trim_start().strip_prefix('{') else {
+        return Vec::new();
+    };
+    loop {
+        let mut keys = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+        let Some(Ok(key)) = keys.next() else {
+            return Vec::new();
+        };
+        rest = &rest[keys.byte_offset()..];
+        let Some(value) = rest.trim_start().strip_prefix(':') else {
+            return Vec::new();
+        };
+        rest = value.trim_start();
+        if key == "files" {
+            let Some(mut entries) = rest.strip_prefix('[') else {
+                return Vec::new();
+            };
+            let mut paths = Vec::new();
+            loop {
+                let mut values = serde_json::Deserializer::from_str(entries).into_iter::<Value>();
+                let Some(Ok(entry)) = values.next() else {
+                    break;
+                };
+                if let Some(path) = entry["path"].as_str() {
+                    paths.push(path.to_owned());
+                }
+                entries = entries[values.byte_offset()..].trim_start();
+                let Some(next) = entries.strip_prefix(',') else {
+                    break;
+                };
+                entries = next;
+            }
+            return paths;
+        }
+        let mut values = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+        if !matches!(values.next(), Some(Ok(_))) {
+            return Vec::new();
+        }
+        rest = rest[values.byte_offset()..].trim_start();
+        let Some(next) = rest.strip_prefix(',') else {
+            return Vec::new();
+        };
+        rest = next.trim_start();
     }
 }
 

@@ -278,15 +278,19 @@ function Composer({ id, view }: { id: string; view: SessionView }) {
     event?.preventDefault();
     const message = text.trim();
     if (!message || sending) return;
+    setText("");
     setSending(true);
     setError(null);
     setNote(null);
     api.sessionSend(id, crypto.randomUUID(), message).then(
       ({ queued }) => {
-        setText("");
         setNote(queued ? "Queued: it starts when the current turn ends." : null);
       },
-      (e: unknown) => setError(describe(e)),
+      (e: unknown) => {
+        // Words typed while it was sending stay, after the message that did not go.
+        setText((newer) => (newer.trim() ? `${message}\n\n${newer}` : message));
+        setError(describe(e));
+      },
     ).finally(() => setSending(false));
   };
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {

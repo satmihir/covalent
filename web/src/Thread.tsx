@@ -39,6 +39,7 @@ type Props = {
   onCodingReplyViewed: (noticeId: string) => void;
   confirmationDisabled?: string;
   confirmationAttempts?: Record<string, ConfirmationAttempt>;
+  widgetDrafts: Map<string, Record<string, string | string[]>>;
   onConfirmation?: (message: Message, value: ConfirmationValue) => void;
   onCheckConfirmation?: (message: Message) => void;
   mcpConsent: McpConsentView;
@@ -60,6 +61,17 @@ export const Reply = memo(function Reply({ text }: { text: string }) {
     </div>
   );
 });
+
+// The server retains noncanonical closing words before the question fallback.
+// Show those words as well as the interactive question, without duplicating the fallback.
+function questionLead(message: Message): string {
+  const widget = messageConfirmation(message);
+  if (!widget) return "";
+  const fallback = widget.type === "widget" ? widget.prompt : `${widget.prompt}\n\nReply Yes or No.`;
+  if (message.text === fallback) return "";
+  const suffix = `\n\n${fallback}`;
+  return message.text.endsWith(suffix) ? message.text.slice(0, -suffix.length) : message.text;
+}
 
 function CodingReply({ notice, onViewed, onClose }: { notice: Message; onViewed: (id: string) => void; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -273,17 +285,19 @@ function label(action: Action): string {
     case "working":
       return `${working}${subject}…`;
     case "failed":
+      if (action.tool === "read_file" && action.targets?.length) return "Read some files; others failed";
       return `Couldn't ${base}${subject}`;
     case "stopped":
       return `${working}${subject} (stopped)`;
     default:
+      if (action.tool === "read_file" && action.operation === "partial_observation") return "Read several files";
       return `${action.tool === "write_file" && action.operation === "create" ? "Created" : done}${subject}`;
   }
 }
 
 /** Opens says whether a finished call left a file worth opening from its row. */
 function opens(action: Action): boolean {
-  return action.state === "done" && !!action.target && ["write_file", "edit_file", "generate_image"].includes(action.tool);
+  return action.state === "done" && !!action.target && ["read_file", "view_image", "write_file", "edit_file", "generate_image"].includes(action.tool);
 }
 
 /** SessionLink opens a coding session's live view in a new tab. */
@@ -317,6 +331,19 @@ export function ActionRow({ action, onOpenFile, sessionLabel }: ActionRowProps) 
       ) : (
         <span>{text}</span>
       )}
+      {!!action.targets?.length && (
+        <span className="action-targets">
+          {action.state === "failed" ? (action.tool === "read_file" ? " (read: " : " (changed before failure: ") : ": "}
+          {action.targets.map((path, i) => (
+            <span key={`${i}-${path}`}>
+              {i > 0 && ", "}
+              {onOpenFile ? <button className="action-open" onClick={() => onOpenFile(path)}>{path}</button> : path}
+            </span>
+          ))}
+          {action.state === "failed" && ")"}
+        </span>
+      )}
+      {action.tool === "read_file" && action.state === "failed" && action.error && <span> — {action.error}{action.operation === "partial_observation" && " (some results unavailable)"}</span>}
       {action.session && sessionLabel && <SessionLink id={action.session} label={sessionLabel} />}
     </li>
   );
@@ -395,21 +422,54 @@ function Status({ message, onRetry }: { message: Message; onRetry?: (m: Message)
   }
 }
 
-/** Copy puts a message's text on the clipboard, a reply as its Markdown, and says so briefly. */
+/** Copy puts a message's text on the clipboard, a reply as its Markdown, and reports failure. */
 function Copy({ text }: { text: string }) {
-  const [copied, setCopied] = useState(false);
-  const copy = () => {
-    navigator.clipboard.writeText(text).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    }, () => {});
+  const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (timer.current) clearTimeout(timer.current); }, []);
+  const copy = async () => {
+    if (timer.current) clearTimeout(timer.current);
+    setState("idle");
+    let copied = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
+    } catch { /* Try the browser's older copy command below. */ }
+    if (!copied) {
+      // Clipboard API may be unavailable on an HTTP-hosted page. The fallback runs
+      // only on the owner's explicit click and leaves focus and selection as found.
+      const focused = document.activeElement as HTMLElement | null;
+      const selection = window.getSelection();
+      const ranges = selection ? Array.from({ length: selection.rangeCount }, (_, i) => selection.getRangeAt(i).cloneRange()) : [];
+      const input = document.createElement("textarea");
+      input.value = text;
+      input.setAttribute("aria-hidden", "true");
+      input.style.position = "fixed";
+      input.style.left = "-10000px";
+      document.body.appendChild(input);
+      try {
+        input.focus();
+        input.select();
+        copied = document.execCommand("copy");
+      } catch { /* A browser may forbid both clipboard APIs. */ }
+      finally {
+        input.remove();
+        focused?.focus({ preventScroll: true });
+        if (selection) { selection.removeAllRanges(); ranges.forEach((range) => selection.addRange(range)); }
+      }
+    }
+    setState(copied ? "copied" : "failed");
+    if (copied) timer.current = setTimeout(() => setState("idle"), 1500);
   };
-  const label = copied ? "Copied" : "Copy";
-  return (
-    <button className="action-button" onClick={copy} aria-label={label} title={label}>
-      {copied ? <CheckIcon /> : <CopyIcon />}
+  const label = state === "copied" ? "Copied" : "Copy";
+  return <>
+    <button className="action-button" onClick={() => void copy()} aria-label={label} title={label}>
+      {state === "copied" ? <CheckIcon /> : <CopyIcon />}
     </button>
-  );
+    {state === "failed" && <span className="copy-error" role="alert">Could not copy. Select the text and copy it manually.</span>}
+  </>;
 }
 
 function ReadAloud({ active, onClick }: { active: boolean; onClick: () => void }) {
@@ -421,7 +481,7 @@ function ReadAloud({ active, onClick }: { active: boolean; onClick: () => void }
   );
 }
 
-export function Thread({ chatId, messages, previews, fileUrl, onOpenFile, onRetry, onSpeak, speaking, onCodingReplyViewed, confirmationDisabled, confirmationAttempts, onConfirmation, onCheckConfirmation, mcpConsent, onMcpDecision, onMcpRetry }: Props) {
+export function Thread({ chatId, messages, previews, fileUrl, onOpenFile, onRetry, onSpeak, speaking, onCodingReplyViewed, confirmationDisabled, confirmationAttempts, widgetDrafts, onConfirmation, onCheckConfirmation, mcpConsent, onMcpDecision, onMcpRetry }: Props) {
   const { review, attempt, blocked } = mcpConsent;
   const runId = (review?.approval ?? attempt?.request.approval)?.run.run_id;
   const scroller = useRef<HTMLDivElement>(null);
@@ -477,14 +537,19 @@ export function Thread({ chatId, messages, previews, fileUrl, onOpenFile, onRetr
                   {m.activity.length > 0 && <Activity actions={m.activity} live={false} onOpenFile={onOpenFile} />}
                   {m.images.length > 0 && <Images images={m.images} fileUrl={fileUrl} />}
                   {messageConfirmation(m) ? (
-                    <ConfirmationPanel
-                      widget={messageConfirmation(m)!}
-                      disabledReason={m.widgetConflict ? "This question could not be synchronized. Reload the conversation before answering." : confirmationDisabled ||
-                        (messageConfirmation(m)?.state === "pending" && pendingConfirmation(messages) !== messageConfirmation(m)?.id ? "This question is no longer active." : undefined)}
-                      attempt={confirmationAttempts?.[`${m.chat_id}:${messageConfirmation(m)!.id}`]}
-                      onAnswer={(value) => onConfirmation?.(m, value)}
-                      onCheck={() => onCheckConfirmation?.(m)}
-                    />
+                    <>
+                      {questionLead(m) && <Reply text={questionLead(m)} />}
+                      <ConfirmationPanel
+                        widget={messageConfirmation(m)!}
+                        draftKey={`${m.chat_id}:${messageConfirmation(m)!.id}`}
+                        drafts={widgetDrafts}
+                        disabledReason={m.widgetConflict ? "This question could not be synchronized. Reload the conversation before answering." : confirmationDisabled ||
+                          (messageConfirmation(m)?.state === "pending" && pendingConfirmation(messages) !== messageConfirmation(m)?.id ? "This question is no longer active." : undefined)}
+                        attempt={confirmationAttempts?.[`${m.chat_id}:${messageConfirmation(m)!.id}`]}
+                        onAnswer={(value) => onConfirmation?.(m, value)}
+                        onCheck={() => onCheckConfirmation?.(m)}
+                      />
+                    </>
                   ) : m.text && <Reply text={m.text} />}
                   {m.status === "complete" && m.sources.length > 0 && <Sources sources={m.sources} />}
                   {m.status === "complete" && m.text && (
