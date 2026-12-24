@@ -147,6 +147,7 @@ pub fn router(
         .route("/api/chats/{id}/messages", post(send))
         .route("/api/chats/{id}/widgets/{widget}/responses", post(respond))
         .route("/api/chats/{id}/cancel", post(cancel))
+        .route("/api/chats/{id}/jobs/{job}/stop", post(stop_job))
         .route("/api/chats/{id}/model", post(switch_model))
         .route("/api/chats/{id}/archive", post(archive))
         .route("/api/events", get(events))
@@ -483,6 +484,13 @@ async fn coding_reply(
     blocking(move || Ok(json!({"text": chats.coding_reply(&chat_id, &notice_id)?}))).await
 }
 
+async fn stop_job(
+    State(chats): State<Arc<Chats>>,
+    Path((chat_id, job)): Path<(String, String)>,
+) -> impl IntoResponse {
+    blocking(move || chats.stop_job(&chat_id, &job).map(|()| json!({}))).await
+}
+
 async fn models(State(chats): State<Arc<Chats>>) -> impl IntoResponse {
     blocking(move || {
         let (models, default) = chats.models();
@@ -594,7 +602,8 @@ async fn chat(State(chats): State<Arc<Chats>>, Path(id): Path<String>) -> impl I
     blocking(move || {
         let (chat, messages) = chats.get(&id)?;
         let previews = chats.previews(&id);
-        Ok(json!({"chat": chat, "messages": messages, "previews": previews}))
+        let jobs = chats.jobs(&id)?;
+        Ok(json!({"chat": chat, "messages": messages, "previews": previews, "jobs": jobs}))
     })
     .await
 }

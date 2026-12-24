@@ -96,10 +96,11 @@ putting something in front of it, and then these matter:
 - **The access token is the only lock.** Whoever has it can read every chat
   and its files, and can start coding sessions.
 - **Coding sessions are not sandboxed.** A session runs commands as you, with
-  your git and `gh` credentials. The chat reads the task back and waits for
-  your yes before starting one, but that is the model following its
-  instructions, not a barrier.
-- **Spending is not capped.** Check the model and effort in the read-back.
+  your git and `gh` credentials. The chat starts one as soon as you ask,
+  with no confirmation. The session keeps to its own branch because it is
+  told to, not because anything stops it.
+- **Spending is not capped.** Work starts as soon as you ask for it. The card in
+  the chat shows it, with a Stop button.
 - **Keep it to your own devices.** [Tailscale Serve](#using-it-from-a-phone)
   does that. Never put it on the public internet.
 - **Voice goes to OpenAI:** what you say, and the text of each reply read
@@ -335,7 +336,7 @@ another instruction. Buttons do not clear an unrelated draft or its attachments.
 
 These are **conversation answers, not tool permissions**. They cannot resolve
 workspace approvals or CLI trust prompts, which retain their separate approval
-process. The coding-task read-back remains an instruction to the model, not an
+process. What starts coding work remains an instruction to the model, not an
 execution barrier. See the [confirmation design](docs/covalent-confirmation-widget-design.md)
 for the data contract and recovery rules.
 
@@ -536,29 +537,39 @@ default model or the settings of existing sessions. See Anthropic's [model
 IDs](https://platform.claude.com/docs/en/about-claude/models/overview) and
 [effort levels](https://platform.claude.com/docs/en/build-with-claude/effort).
 
-Before starting, the chat clarifies the repository if necessary, proposes a
-branch and reads back the backend, repository, branch, resolved model and
-effort, task and pull request decision. Confirm to start or correct the plan.
-Unless you ask for a pull request, the plan is to commit on the branch without
-pushing. A new session, branch, repository, backend, model or effort needs a
-new start read-back and confirmation; the chat does not turn a follow-up into
-a new session.
+Work starts as soon as you ask for it, typed or spoken, with no confirmation:
+it stays on its own branch, and you can stop it. The chat asks first only when
+it cannot tell which repository you mean or what the task is. Unless you ask
+for a pull request, the session commits on its branch without pushing, and it
+never merges. The chat does not turn a follow-up into a new session.
+
+Each piece of work shows as a **card** under the reply that started it: what
+you asked for, what the session is doing now, how long it has run, and a Stop
+button. When the work ends, the card says what you got and how the session
+knows, and beside that what Covalent read on the branch itself: commits, whether
+it is pushed, and its pull request. The card is drawn from Covalent's own
+record, so it stays right without the chat asking the session anything, and
+after a restart. Sessions are given two tools for it, `job_update` and
+`job_finish`; one that never calls them, or was started before they existed,
+still shows its latest tool call and the first lines of its final reply. Work
+asked for after a card ended gets a card of its own.
 
 For an already-approved coding session, user-requested follow-ups execute
 directly: `session_send` for more instructions or an answer, `session_ask` for
 a question to the agent, and `session_status` or `session_read` for progress
 and history. There is no new read-back, permission request or
 `show_confirmation`; the session keeps its existing settings. The chat only
-clarifies the target if it is ambiguous. A message to a working session waits
-for its current turn. The chat does not stop working sessions automatically:
-stopping requires your request and confirmation, and it must verify the stop
-before sending an immediate redirect. A re:agent session's request to work in
+clarifies the target if it is ambiguous. A message from the chat that gave a
+session its work reaches it mid-turn, once its current tool calls finish; one
+from another chat waits for that turn to end. The chat stops a session only
+when you ask, and then at once. A re:agent session's request to work in
 another folder is answered in its [live view](#watching-a-reagent-session-live),
 not through `show_confirmation`.
 
 Instructions and tool declarations are saved when a chat opens, so existing
-chats keep their old behavior. Use a new chat for this follow-up policy; it can
-target an existing approved coding session.
+chats keep their old behavior: one from before cards still asks before starting
+and stopping work, though its work gets cards too. A new chat can target an
+existing coding session.
 
 Besides `reagent_settings`, the chat has `repo_find` and `repo_clone` (through
 `gh`), `session_start`, `session_list`, `session_status`, `session_read`,
@@ -577,7 +588,9 @@ them to reactor.
 
 A session's process exits after ten minutes with nothing to do; the next message or question
 starts it again. When a coding turn ends, the chat that issued that particular
-turn shows a short notice (stopped turns are silent). Agents are asked to lead
+turn records a short notice (stopped turns are silent). The thread shows it only
+where no card does, or as a line pointing back to the card once the chat has
+moved on. Agents are asked to lead
 with a summary of changes and checks, then a `Next:` line suggesting one step
 or asking for a decision. The notice excerpts that report; it doesn't verify
 success. The chat may briefly mention it after a later answer if relevant.
@@ -586,12 +599,12 @@ that fit the turn's context are offered; notices too long ever to fit are
 shortened for the model and marked as such, while the full notice remains in
 the thread. They stop being pending once that reply finishes normally, whether
 or not it mentions them. Recorded notices survive
-a restart, but Covalent forgets which unobserved turns it was watching.
+a restart, and Covalent goes on watching the turns that had not ended.
 
 In the web sidebar, a pulsing ring means the chat has a coding turn in progress.
 A solid dot means there is a finished coding reply you haven't viewed. If both
-apply, the ring takes precedence. Open **View coding reply** on the turn's notice
-to see the reply; just opening the chat or seeing the notice doesn't mark it read.
+apply, the ring takes precedence. Open **Full reply** on the card, or **View
+coding reply** on an older notice, to see the reply; just opening the chat or seeing the notice doesn't mark it read.
 The browser remembers which replies you've viewed across reloads, independently
 of the notices offered to the chat's model. Read state is specific to the browser;
 older notices that only stored a summary don't get a dot.

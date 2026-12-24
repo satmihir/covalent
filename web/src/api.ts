@@ -121,6 +121,43 @@ export type Message = {
   widgetConflict?: boolean;
 };
 
+/** Job is one piece of work the chat gave a coding session, shown as a card. */
+export type Job = {
+  id: string;
+  chat_id: string;
+  /** message_id is the reply that started it, which the card sits under. */
+  message_id: string | null;
+  session_id: string;
+  backend: string;
+  /** name is the session's, and its branch's. */
+  name: string;
+  repo: string;
+  title: string;
+  /** lost means the session went away and nobody can tell what it did. */
+  state: "working" | "finished" | "failed" | "stopped" | "lost";
+  /** doing, done and total are the session's own words and count; action is its latest tool call. */
+  doing: string | null;
+  done: number | null;
+  total: number | null;
+  action: string | null;
+  /** result and evidence are the session's own account of the ending; note is there without one. */
+  result: string | null;
+  evidence: string | null;
+  note: string | null;
+  /** git is what Covalent read in the worktree itself once the work ended. */
+  git: {
+    branch: string | null;
+    uncommitted_files?: number;
+    commits_ahead_of_default_branch?: number | null;
+    pushed?: boolean | null;
+    pull_request?: { url: string; number: number; state: string; title: string } | null;
+  } | null;
+  notice_id: string | null;
+  has_reply: boolean;
+  started_at_ms: number;
+  ended_at_ms: number | null;
+};
+
 /** Preview is a pending reply's text so far, numbered by its latest preview event. */
 export type Preview = {
   seq: number;
@@ -149,6 +186,7 @@ export type ServerEvent =
   | { type: "activity"; chat_id: string; message_id: string; activity: Action[] }
   | { type: "archived"; chat_id: string }
   | { type: "coding_status" }
+  | { type: "job"; job: Job }
   /** connections says the servers chats can have changed. */
   | { type: "connections" }
   | { type: "mcp_servers"; chat_id: string; mcp_disabled: string[] }
@@ -243,7 +281,7 @@ async function request<T>(method: string, path: string, body?: unknown, options?
 export const api = {
   chats: () => request<{ chats: Chat[]; mcp_servers?: string[]; mcp_opt_in?: string[] }>("GET", "/api/chats"),
   chat: (id: string) =>
-    request<{ chat: Chat; messages: Message[]; previews: Record<string, Preview> }>("GET", `/api/chats/${id}`),
+    request<{ chat: Chat; messages: Message[]; previews: Record<string, Preview>; jobs?: Job[] }>("GET", `/api/chats/${id}`),
   mcpConsent: (id: string, signal: AbortSignal) =>
     request<unknown>("GET", `/api/chats/${encodeURIComponent(id)}/mcp-consent`, undefined, { signal, cache: "no-store" }),
   mcpDecide: (id: string, decision: McpDecisionRequest, signal: AbortSignal) =>
@@ -305,6 +343,8 @@ export const api = {
     return data as Attachment;
   },
   cancel: (id: string) => request<object>("POST", `/api/chats/${id}/cancel`),
+  /** stopJob ends a job's work at once; its session can be given more later. */
+  stopJob: (chatId: string, jobId: string) => request<object>("POST", `/api/chats/${chatId}/jobs/${jobId}/stop`),
   /** voice reports whether the server has what dictation and reading aloud need. */
   voice: () => request<{ available: boolean }>("GET", "/api/voice").then((d) => d.available),
   transcribe: async (recording: Blob) => {

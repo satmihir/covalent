@@ -417,6 +417,172 @@ button {
   font-size: 16px;
 }
 
+/* A job: one piece of work a coding session was given, under the reply that started it. */
+.job {
+  padding: 14px 16px 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+
+.job header,
+.job footer {
+  display: flex;
+  align-items: baseline;
+  gap: 4px 10px;
+}
+
+.job h3 {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.job-mark {
+  flex: none;
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 1.5em;
+  color: var(--muted);
+}
+
+.job-mark svg {
+  width: 15px;
+  height: 15px;
+}
+
+.job.finished .job-mark {
+  color: var(--accent);
+}
+
+.job.failed .job-mark,
+.job.lost .job-mark,
+.job-error {
+  color: var(--danger);
+}
+
+.job-state,
+.job-detail,
+.job footer {
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.job-state {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.job p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.job-line,
+.job-detail,
+.job-error {
+  padding-inline-start: 26px;
+}
+
+.job .job-line {
+  margin-top: 6px;
+}
+
+.job .job-detail {
+  margin-top: 2px;
+}
+
+.job-now .job-detail {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.job-count {
+  margin-inline-start: 8px;
+  font-size: 13px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.job footer {
+  flex-wrap: wrap;
+  justify-content: space-between;
+  margin-top: 10px;
+  padding-inline-start: 26px;
+}
+
+.job-facts {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.job-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 16px;
+}
+
+.job-links a,
+.job-links button {
+  position: relative;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  text-decoration: none;
+}
+
+/* Taller than the text, so that a thumb can hit it. */
+.job-links a::after,
+.job-links button::after {
+  content: "";
+  position: absolute;
+  inset: -12px -6px;
+}
+
+.job-links .job-stop {
+  padding: 3px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text);
+}
+
+.job-links .job-stop:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.job-links button:disabled {
+  color: var(--muted);
+  cursor: default;
+}
+
+.job-links :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (max-width: 480px) {
+  .job header {
+    flex-wrap: wrap;
+  }
+
+  .job-state {
+    flex-basis: 100%;
+    padding-inline-start: 26px;
+  }
+}
+
 .row.user {
   display: flex;
   flex-direction: column;

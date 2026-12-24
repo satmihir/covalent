@@ -26,6 +26,17 @@ pub(crate) const NOTE: &str =
     "This message comes from Covalent, a chat the user may be speaking to from \
     their phone; they are not watching this terminal. Work in this worktree on its own branch \
     and commit your work there. Push and open a pull request only when the message asks for \
+    one, and never merge. They watch a card in the chat instead: if you have the tool \
+    job_update, call it as you start and at each change of step, and if you have job_finish, \
+    call it once just before your final reply. Start your final reply with two short plain \
+    lines for the chat notice. First summarize what changed, checks and any gaps. Then write \
+    'Next:' with one concrete suggested next step, or the question you need answered. Put \
+    details afterward.";
+
+/// OLD_NOTE went with the messages of sessions from before the card, whose history has it.
+const OLD_NOTE: &str = "This message comes from Covalent, a chat the user may be speaking to from \
+    their phone; they are not watching this terminal. Work in this worktree on its own branch \
+    and commit your work there. Push and open a pull request only when the message asks for \
     one, and never merge. Start your final reply with two short plain lines for the chat \
     notice. First summarize what changed, checks and any gaps. Then write 'Next:' with one \
     concrete suggested next step, or the question you need answered. Put details afterward.";
@@ -79,6 +90,10 @@ pub(crate) enum ChatToolSchema {
 pub struct Begun {
     pub name: String,
     pub backend: &'static str,
+    /// repo is `owner/name`, or empty for a session started outside Covalent.
+    pub repo: String,
+    /// title says what the user asked for, for the job's card.
+    pub title: String,
     /// run names the agent's own session, and as its instance reactor's ID for that session.
     pub run: RunRef,
 }
@@ -123,6 +138,18 @@ impl Ended {
             text: format!("{backend} session {name} reports: {excerpt}"),
             reply: Some(reply.to_owned()),
         }
+    }
+
+    /// Brief is the text without the session's name, for a card that already shows it.
+    pub(crate) fn brief(&self) -> &str {
+        let text = self
+            .text
+            .split_once(" session ")
+            .map_or("", |(_, rest)| rest);
+        let text = text
+            .split_once(' ')
+            .map_or(self.text.as_str(), |(_, rest)| rest);
+        text.strip_prefix("reports: ").unwrap_or(text)
     }
 }
 
@@ -276,12 +303,12 @@ impl Coding {
                 web_search: harness == Harness::ClaudeCode,
                 agents: true,
             },
-            host_tools: vec![],
+            host_tools: crate::jobs::tools(),
             labels: Labels::from([("backend".into(), backend.into())]),
         }
     }
 
-    fn require_session_mutations(&self) -> Result<(), String> {
+    pub(crate) fn require_session_mutations(&self) -> Result<(), String> {
         if self.chat_schema == ChatToolSchema::Unknown {
             return Err("Covalent could not verify this chat's coding tool schema. This chat can only read re:agent sessions; use a new chat to start, stop, send to, or ask a coding session.".into());
         }
@@ -405,14 +432,19 @@ impl Coding {
         model: &str,
         effort: &str,
     ) -> Result<(Value, Begun), String> {
-        self.start_with_cancel(repo, name, task, model, effort, &AtomicBool::new(false))
+        self.start_with_cancel(
+            (repo, name, task, ""),
+            model,
+            effort,
+            &AtomicBool::new(false),
+        )
     }
 
+    /// Start_with_cancel starts nothing once `cancelled`. `title` says what the user asked for
+    /// in a few words; without it the task does.
     pub(crate) fn start_with_cancel(
         &self,
-        repo: &str,
-        name: &str,
-        task: &str,
+        (repo, name, task, title): (&str, &str, &str, &str),
         model: &str,
         effort: &str,
         cancelled: &AtomicBool,
@@ -422,7 +454,7 @@ impl Coding {
         let (model, effort) = resolve(model, effort)?;
         self.begin(
             Harness::Reagent,
-            (repo, name, task),
+            (repo, name, task, title),
             model,
             effort,
             cancelled,
@@ -433,9 +465,7 @@ impl Coding {
     /// defaults where those are empty.
     pub fn start_claude(
         &self,
-        repo: &str,
-        name: &str,
-        task: &str,
+        (repo, name, task, title): (&str, &str, &str, &str),
         model: &str,
         effort: &str,
         cancelled: &AtomicBool,
@@ -452,7 +482,7 @@ impl Coding {
         };
         self.begin(
             Harness::ClaudeCode,
-            (repo, name, task),
+            (repo, name, task, title),
             model.into(),
             effort.into(),
             cancelled,
@@ -462,7 +492,7 @@ impl Coding {
     fn begin(
         &self,
         harness: Harness,
-        (repo, name, task): (&str, &str, &str),
+        (repo, name, task, title): (&str, &str, &str, &str),
         model: String,
         effort: String,
         cancelled: &AtomicBool,
@@ -488,7 +518,7 @@ impl Coding {
             let result = if cancelled.load(Ordering::Acquire) {
                 Err("the reply was stopped before the session started".into())
             } else {
-                self.send_to(&reactor, &seat, name, task)
+                self.send_to(&reactor, &seat, name, task, title)
             };
             let result = if cancelled.load(Ordering::Acquire) {
                 Err("the reply was stopped before the session started".into())
@@ -519,7 +549,7 @@ impl Coding {
 
     /// Send gives a coding session a new message, starting its process if it has none. A
     /// message sent while it works waits for the Run in progress.
-    pub fn send(&self, which: &str, message: &str) -> Result<(Value, Begun), String> {
+    pub fn send(&self, which: &str, message: &str, title: &str) -> Result<(Value, Begun), String> {
         self.require_session_mutations()?;
         if message.trim().is_empty() {
             return Err(
@@ -529,7 +559,7 @@ impl Coding {
         let s = self.find(which)?;
         Self::require_workspace(&s)?;
         let (reactor, seat) = self.reach(&s).map_err(|e| e.message)?;
-        let begun = self.send_to(&reactor, &seat, &s.name, message)?;
+        let begun = self.send_to(&reactor, &seat, &s.name, message, title)?;
         let viewable = self.attachable(&s.saved.session_id).is_some();
         let data = json!({"name": s.name, "backend": s.backend, "session_id": s.saved.session_id, "state": "working", "viewable": viewable});
         Ok((data, begun))
@@ -541,6 +571,7 @@ impl Coding {
         seat: &str,
         name: &str,
         text: &str,
+        title: &str,
     ) -> Result<Begun, String> {
         let run_id = reactor
             .send(seat, text, Some(NOTE))
@@ -550,6 +581,12 @@ impl Coding {
         Ok(Begun {
             name: name.into(),
             backend: if claude { CLAUDE_CODE } else { BACKEND },
+            repo: self.named(&info.workspace.to_string_lossy()).1,
+            title: if title.trim().is_empty() {
+                text.into()
+            } else {
+                title.into()
+            },
             run: RunRef {
                 session: SessionRef {
                     session_id: info.agent_session.unwrap_or_default(),
@@ -558,6 +595,35 @@ impl Coding {
                 run_id,
             },
         })
+    }
+
+    /// Steer gives the turn a session is in more guidance, which it reads once its current tool
+    /// calls finish. It is None when that turn has ended, so that the guidance needs a turn of
+    /// its own.
+    pub(crate) fn steer(&self, run: &RunRef, message: &str) -> Result<Option<()>, String> {
+        let steered = self
+            .reactor()?
+            .steer(&run.session.instance_id, &run.run_id, message);
+        match steered {
+            Ok(()) => Ok(Some(())),
+            Err(e) if matches!(e.code.as_str(), "conflict" | "not_found") => Ok(None),
+            Err(e) => Err(e.message),
+        }
+    }
+
+    /// Stop_run stops the session a run is in. Unlike `stop` it reads no saved sessions, which
+    /// takes seconds where there are hundreds.
+    pub(crate) fn stop_run(&self, run: &RunRef) -> Result<(), String> {
+        let reactor = self.reactor()?;
+        reactor
+            .stop(&run.session.instance_id)
+            .map_err(|e| e.message)
+    }
+
+    /// Git reads the worktree of a session once its work ended.
+    pub(crate) fn git(&self, session_id: &str) -> Value {
+        self.find(session_id)
+            .map_or(Value::Null, |s| repos::facts(Path::new(&s.saved.workspace)))
     }
 
     fn require_workspace(s: &Listed) -> Result<(), String> {
@@ -1010,7 +1076,10 @@ fn describe(entry: &EntryView) -> String {
                 "" | "reactor" => "user",
                 _ => "harness",
             };
-            let said = text(t).replace(NOTE, "").replace(VIEW_NOTE, "");
+            let said = text(t)
+                .replace(NOTE, "")
+                .replace(OLD_NOTE, "")
+                .replace(VIEW_NOTE, "");
             format!("{who}: {}", clip(said.trim_end(), 1500))
         }
         EntryContent::Assistant { .. } => {
@@ -1038,7 +1107,7 @@ fn describe(entry: &EntryView) -> String {
     }
 }
 
-fn clip(text: &str, limit: usize) -> String {
+pub(crate) fn clip(text: &str, limit: usize) -> String {
     if text.len() <= limit {
         return text.to_owned();
     }
@@ -1241,6 +1310,25 @@ done
                 json!({"session":"fix-it","message":"SECOND_TEST_TURN"}),
             )),
             input if input.contains("LIST_TEST_SESSIONS") => Some(("session_list", json!({}))),
+            // The session says what it does, works until released, and says how it ended.
+            _ if user_texts().any(|text| text.contains("REPORT_ME")) => {
+                let calls = inputs.into_iter().flatten();
+                let made = calls
+                    .filter(|i| i["type"] == "function_call_output")
+                    .count();
+                while made == 1 && !release_hold.exists() {
+                    if stop.load(Ordering::Acquire) || stream.write_all(b": held\n\n").is_err() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                [
+                    ("job_update", json!({"doing":"Measuring","done":1,"total":3})),
+                    ("job_finish", json!({"result":"Starts twice as fast","evidence":"2.1 s before, 1.0 s after"})),
+                ]
+                .into_iter()
+                .nth(made)
+            }
             input if input.contains("CONSENT_FIXTURE ") => {
                 let (_, rest) = input.split_once("CONSENT_FIXTURE ").unwrap();
                 let name: String = rest
@@ -1581,7 +1669,7 @@ done
         assert_eq!(stopped["git"]["pushed"], false);
         assert_eq!(stopped["git"]["commits_ahead_of_default_branch"], 0);
 
-        let (_, follow_up) = coding.send("fix-it", "FOLLOW_UP: carry on").unwrap();
+        let (_, follow_up) = coding.send("fix-it", "FOLLOW_UP: carry on", "").unwrap();
         assert_eq!(
             coding.ended(&follow_up),
             Some(Ended {
@@ -1615,7 +1703,7 @@ done
         };
         eventually("the idle process to exit", || !open());
         assert_eq!(coding.status("fix-it").unwrap()["state"], "waiting");
-        coding.send("fix-it", "FOLLOW_UP: once more").unwrap();
+        coding.send("fix-it", "FOLLOW_UP: once more", "").unwrap();
         eventually("the resumed session to answer", || {
             let page = read_saved_entries(&id, None, 100).unwrap();
             page.entries
@@ -1686,10 +1774,11 @@ done
         };
         let coding = coding(&root);
         let go = AtomicBool::new(false);
-        let refused = coding.start_claude("me/proj", "ship", "x", "", "", &AtomicBool::new(true));
+        let refused =
+            coding.start_claude(("me/proj", "ship", "x", ""), "", "", &AtomicBool::new(true));
         assert!(refused.unwrap_err().contains("stopped before"));
         let (started, begun) = coding
-            .start_claude("me/proj", "ship", "HOLD_ME please", "", "", &go)
+            .start_claude(("me/proj", "ship", "HOLD_ME please", ""), "", "", &go)
             .unwrap();
         assert_eq!(started["backend"], "claude-code");
         assert_eq!(started["model"], "opus");
@@ -1709,7 +1798,7 @@ done
         assert_eq!(coding.ended(&begun), None, "a stopped Run needs no notice");
         assert_eq!(coding.status(id).unwrap()["state"], "stopped");
 
-        let (_, next) = coding.send("me/proj/ship", "carry on").unwrap();
+        let (_, next) = coding.send("me/proj/ship", "carry on", "").unwrap();
         let ended = coding.ended(&next).unwrap();
         assert_eq!(ended.text, "Claude Code session ship reports: Done.");
         eventually("the idle process to exit", || {
@@ -1770,7 +1859,7 @@ done
         assert_eq!(status["session_id"], idle);
         assert_eq!(status["effort"], "high");
         assert!(status["note"].as_str().unwrap().contains("before"));
-        let (_, begun) = first.send("native-1", "carry on").unwrap();
+        let (_, begun) = first.send("native-1", "carry on", "").unwrap();
         assert!(first.ended(&begun).unwrap().reply.is_some());
         assert_eq!(claude_calls(&root), ["resume"]);
 
@@ -1794,7 +1883,7 @@ done
         let folder = root.join("elsewhere");
         std::fs::create_dir(&folder).unwrap();
         let id = in_terminal(&folder);
-        let refused = coding.send(&id, "hello").unwrap_err();
+        let refused = coding.send(&id, "hello", "").unwrap_err();
         assert!(refused.contains("open somewhere else"), "{refused}");
         // Listing sessions asks a working process what it does, which would keep it awake.
         let open = || {
@@ -1802,7 +1891,7 @@ done
             saved.iter().any(|s| s.session_id == id && s.open)
         };
         eventually("the terminal's process to exit", || !open());
-        let (sent, begun) = coding.send(&id, "hello").unwrap();
+        let (sent, begun) = coding.send(&id, "hello", "").unwrap();
         assert_eq!(sent["session_id"], id);
         assert_eq!(
             coding.ended(&begun).unwrap().reply.as_deref(),

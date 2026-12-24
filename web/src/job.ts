@@ -1,0 +1,97 @@
+import type { Job, Message } from "./api";
+
+/** elapsed says how long a job has run, or ran, to the minute. */
+export function elapsed(job: Job, nowMs: number): string {
+  const minutes = Math.floor(Math.max(0, (job.ended_at_ms ?? nowMs) - job.started_at_ms) / 60_000);
+  if (minutes < 1) return "under a minute";
+  if (minutes < 60) return `${minutes} min`;
+  const rest = minutes % 60;
+  return `${Math.floor(minutes / 60)} h${rest ? ` ${rest} min` : ""}`;
+}
+
+/** stateText names a job's state beside its title. */
+export function stateText(job: Job, nowMs: number): string {
+  const time = elapsed(job, nowMs);
+  switch (job.state) {
+    case "working":
+      return `Working, ${time}`;
+    case "finished":
+      return `Finished in ${time}`;
+    case "failed":
+      return `Failed after ${time}`;
+    case "stopped":
+      return `Stopped after ${time}`;
+    case "lost":
+      return "Lost track of it";
+  }
+}
+
+/** nowText is what a working job is doing: the session's own words, else its latest tool call. */
+export function nowText(job: Job): string {
+  return job.doing ?? job.action ?? "Getting started";
+}
+
+/** sentence drops the status word before a failure's reason, which the card's state gives. */
+function sentence(note: string): string {
+  const text = note.replace(/^ended with [a-z_]+: /, "");
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+/** outcome is the main line of an ended job. */
+export function outcome(job: Job): string {
+  switch (job.state) {
+    // A turn that failed or was cut short may have reported an ending it never reached.
+    case "failed":
+      return job.note ? sentence(job.note) : "It ended with an error.";
+    case "lost":
+      return `${job.note ? sentence(job.note).replace(/\.?$/, ".") : "The session went away."} Check its branch before relying on it.`;
+    case "stopped":
+      return "You stopped it. What it had done so far is still on its branch.";
+    default:
+      return job.result ?? job.note ?? "It finished without saying what it did.";
+  }
+}
+
+/** checked lists what Covalent read in the worktree itself, apart from what the session says. */
+export function checked(job: Job): string[] {
+  const git = job.git;
+  if (!git) return [];
+  const commits = git.commits_ahead_of_default_branch;
+  const facts: string[] = [];
+  if (commits != null) facts.push(commits === 0 ? "no commits" : `${commits} ${commits === 1 ? "commit" : "commits"}`);
+  if (git.uncommitted_files) facts.push(`${git.uncommitted_files} uncommitted ${git.uncommitted_files === 1 ? "file" : "files"}`);
+  if (git.pushed) facts.push("pushed");
+  return facts;
+}
+
+/** latest keeps the newer of two copies of a chat's jobs: a snapshot, and events that arrived
+ *  while it was on its way. */
+export function latest(snapshot: Job[], events: Iterable<Job>): Job[] {
+  let jobs = snapshot;
+  for (const job of events) jobs = upsertJob(jobs, job);
+  return jobs;
+}
+
+export function upsertJob(jobs: Job[], job: Job): Job[] {
+  return jobs.some((j) => j.id === job.id) ? jobs.map((j) => (j.id === job.id ? job : j)) : [...jobs, job];
+}
+
+/** placeJobs puts each job under the reply that started it; one whose reply is not in the
+ *  thread goes at the end. A job's notice says nothing its card does not, so it is only shown,
+ *  shortened, when the chat has moved on and the card may be out of sight. */
+export function placeJobs(messages: Message[], jobs: Job[]) {
+  const at = new Map(messages.map((m, i) => [m.id, i]));
+  const under = new Map<string, Job[]>();
+  const loose: Job[] = [];
+  const notices = new Map<string, { job: Job; hidden: boolean }>();
+  for (const job of jobs) {
+    const start = job.message_id === null ? undefined : at.get(job.message_id);
+    if (job.message_id === null || start === undefined) loose.push(job);
+    else under.set(job.message_id, [...(under.get(job.message_id) ?? []), job]);
+    if (job.notice_id === null) continue;
+    const end = at.get(job.notice_id);
+    const moved = start !== undefined && end !== undefined && messages.slice(start + 1, end).some((m) => m.role !== "notice");
+    notices.set(job.notice_id, { job, hidden: !moved });
+  }
+  return { under, loose, notices };
+}
