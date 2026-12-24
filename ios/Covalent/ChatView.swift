@@ -1,5 +1,6 @@
 import CovalentVoice
 import SwiftUI
+import UIKit
 import WebKit
 
 /// ChatView is the chat: Covalent's own page, so everything the page does is here too. Voice
@@ -8,6 +9,7 @@ struct ChatView: View {
     let server: Server
     let changeAddress: () -> Void
 
+    @Environment(\.scenePhase) private var scenePhase
     @State private var failure: String?
     @State private var voice = VoiceSession()
 
@@ -37,6 +39,13 @@ struct ChatView: View {
             // The web view moves its own content above the keyboard.
             .ignoresSafeArea(.keyboard)
             .background(Color(WebPage.background).ignoresSafeArea())
+            // Suppress automatic dimming and lock only for the foreground conversation.
+            // Manual lock and the audio session's background behavior are unchanged.
+            .onChange(of: voice.status.keepsScreenAwake(sceneIsActive: scenePhase == .active), initial: true) {
+                _, keepAwake in
+                UIApplication.shared.isIdleTimerDisabled = keepAwake
+            }
+            .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
         }
     }
 }
