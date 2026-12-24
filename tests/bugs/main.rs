@@ -30,6 +30,7 @@ mod multi_read_hides_errors;
 mod omitted_failed_coding_notice;
 mod oversized_coding_failure_notice;
 mod personalization_after_canceled_message;
+mod pinned_memory;
 mod queue_capacity_internal_error;
 mod relative_data_directory;
 mod remote_branch_name_taken;

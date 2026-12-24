@@ -4,7 +4,8 @@ use crate::confirmation::{self, Source as AnswerSource, Target, Value as AnswerV
 use crate::files::Attachment;
 use crate::google::{Google, Signed};
 use crate::jobs::Job;
-use crate::personalization::{Personalization, CLEARED, MESSAGE};
+use crate::memory::Memory;
+use crate::personalization::{told, Personalization, CLEARED, MESSAGE};
 use crate::store::{Chat, Image, Message, NoticeContext, Store};
 use reagent::session_api::{
     self, ApiError, CommandState, EntryContent, EntryCursor, EventCursor, EventKind, HistoryMode,
@@ -230,6 +231,8 @@ pub enum Event {
     McpConsent { chat_id: String, pending: bool },
     /// Job carries one of a chat's job cards each time it changes.
     Job { job: Job },
+    /// Memory tells clients that the pinned facts changed.
+    Memory,
     /// CodingStatus tells clients to reload the sidebar's coding status snapshot.
     CodingStatus,
     /// Preview carries reply text the model wrote since the previous preview of that message.
@@ -424,6 +427,7 @@ pub struct Chats {
     previews: Mutex<HashMap<String, (String, Preview)>>,
     events: broadcast::Sender<Event>,
     launch: Launch,
+    memory: Memory,
     /// coding answers the coding tools' calls from every chat.
     coding: crate::coding::Coding,
     /// me lets a tool call, answered on a Session's thread, reach these chats again.
@@ -461,6 +465,7 @@ impl Chats {
             // Previews arrive many times a second; a reader that still falls behind reloads.
             events: broadcast::channel(1024).0,
             coding,
+            memory: Memory::open(&launch.data),
             launch,
         })
     }
@@ -1375,7 +1380,7 @@ impl Chats {
         // prefix stays put. It can be longer than re:agent allows a note to be.
         let (personal, sent, note, offered) = {
             let store = self.store.lock().unwrap();
-            let personal = store.personalization()?.context();
+            let personal = told(&store.personalization()?, self.memory.context());
             let pending = store
                 .personalization_pending(chat_id)?
                 .into_iter()
@@ -1704,6 +1709,46 @@ impl Chats {
         Ok(p)
     }
 
+    /// Memory lists the facts pinned for every chat.
+    pub fn memory(&self) -> Result<Vec<distill::Fact>, Failure> {
+        self.memory.list()
+    }
+
+    /// Edit_memory changes a pinned fact's text.
+    pub fn edit_memory(&self, id: &str, text: &str) -> Result<(), Failure> {
+        self.memory.edit(id, text, now_ms())?;
+        let _ = self.events.send(Event::Memory);
+        Ok(())
+    }
+
+    /// Forget removes a pinned fact; a chat that already read it is told so with its next message.
+    pub fn forget(&self, id: &str) -> Result<(), Failure> {
+        self.memory.remove(id)?;
+        let _ = self.events.send(Event::Memory);
+        Ok(())
+    }
+
+    /// Undo_memory takes back what a chat pinned, and brings back the fact it replaced.
+    pub fn undo_memory(&self, id: &str) -> Result<(), Failure> {
+        self.memory.undo(id)?;
+        let _ = self.events.send(Event::Memory);
+        Ok(())
+    }
+
+    /// Remember answers a chat's `remember` call, noting the reply that made it.
+    fn remember(&self, chat_id: &str, call: &HostToolCall) -> HostToolOutcome {
+        let turn = self.store.lock().unwrap().replying(chat_id);
+        let source = distill::Source {
+            session: chat_id.into(),
+            turn: turn.unwrap_or(None),
+        };
+        let outcome = self.memory.answer(call, source, now_ms());
+        if outcome.ok {
+            let _ = self.events.send(Event::Memory);
+        }
+        outcome
+    }
+
     /// Upload saves a file the user is about to send into the chat's folder.
     pub fn upload(&self, chat_id: &str, name: &str, bytes: &[u8]) -> Result<Attachment, Failure> {
         let chat = self
@@ -1994,6 +2039,11 @@ impl Chats {
         let coding = self.coding.for_chat(tool_schema);
         let (me, chat_id) = (self.me.clone(), chat_id.to_owned());
         api.set_host_tools(move |call| {
+            if call.name == crate::memory::REMEMBER {
+                if let Some(chats) = me.upgrade() {
+                    return chats.remember(&chat_id, call);
+                }
+            }
             if call.name == "session_send" {
                 let steered = me
                     .upgrade()
@@ -2549,6 +2599,17 @@ impl Chats {
             let (ended, added) = match api.read_events(events.clone(), 100, wait, None) {
                 Ok(page) => {
                     events = page.next_cursor;
+                    // A summary may leave out what the chat was told about the user, so the next
+                    // message says it again. This Run's own message comes after the summary.
+                    let summarized = page.events.iter().any(|e| {
+                        matches!(&e.change, EventKind::PreTurnCompaction { run: r, status, .. } if r == run && status == "completed")
+                    });
+                    if summarized {
+                        let store = self.store.lock().unwrap();
+                        if let Err(error) = store.invalidate_personalization(chat_id) {
+                            eprintln!("covalent: tell {chat_id} about the user again: {error}");
+                        }
+                    }
                     let ended = page.end_of_opening || page.events.iter().any(|e| {
                         matches!(&e.change, EventKind::RunChanged { run: r, state: RunState::Terminal, .. } if r == run)
                     });

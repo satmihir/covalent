@@ -160,6 +160,7 @@ export const test = base.extend<{ fixture: ConfirmationFixture }>({
         models: [{ id: "test-model", provider: "test", family: "Test", version: "1", efforts: ["medium"], effort: "medium", note: "" }],
         default: "test-model", default_effort: "medium",
       };
+      else if (method === "GET" && path === "/api/memory") body = { facts: [] };
       else if (method === "GET" && path === "/api/voice") body = { available: fixture.voice };
       else if (method === "GET" && path === "/api/personalization") body = { personalization: { instructions: "", nickname: "", occupation: "", about: "" } };
       else {

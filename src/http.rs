@@ -10,7 +10,7 @@ use axum::http::{header, uri::Authority, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{any, get, post, put};
 use axum::{Form, Json, Router};
 use reagent::session_api::{McpApprovalRef, McpDecision, RunRef, SessionRef};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -140,6 +140,9 @@ pub fn router(
             "/api/personalization",
             get(personalization).put(set_personalization),
         )
+        .route("/api/memory", get(memory))
+        .route("/api/memory/{id}", put(edit_memory).delete(forget))
+        .route("/api/memory/{id}/undo", post(undo_memory))
         .route("/api/chats", get(list).post(create))
         .route("/api/chats/{id}", get(chat))
         .route("/api/coding-status", get(coding_status))
@@ -502,6 +505,31 @@ async fn models(State(chats): State<Arc<Chats>>) -> impl IntoResponse {
 
 async fn personalization(State(chats): State<Arc<Chats>>) -> impl IntoResponse {
     blocking(move || Ok(json!({"personalization": chats.personalization()?}))).await
+}
+
+async fn memory(State(chats): State<Arc<Chats>>) -> impl IntoResponse {
+    blocking(move || Ok(json!({"facts": chats.memory()?}))).await
+}
+
+#[derive(Deserialize)]
+struct FactText {
+    text: String,
+}
+
+async fn edit_memory(
+    State(chats): State<Arc<Chats>>,
+    Path(id): Path<String>,
+    Json(body): Json<FactText>,
+) -> impl IntoResponse {
+    blocking(move || Ok(json!({"edited": chats.edit_memory(&id, &body.text)?}))).await
+}
+
+async fn forget(State(chats): State<Arc<Chats>>, Path(id): Path<String>) -> impl IntoResponse {
+    blocking(move || Ok(json!({"forgotten": chats.forget(&id)?}))).await
+}
+
+async fn undo_memory(State(chats): State<Arc<Chats>>, Path(id): Path<String>) -> impl IntoResponse {
+    blocking(move || Ok(json!({"undone": chats.undo_memory(&id)?}))).await
 }
 
 /// Set_personalization replaces every field; a field left out is saved empty.

@@ -1,5 +1,5 @@
 import { test as base, expect, type Page, type TestInfo } from "@playwright/test";
-import type { Chat, GoogleConnection, Message, Personalization } from "../../src/api";
+import type { Chat, Fact, GoogleConnection, Message, Personalization } from "../../src/api";
 
 export const existingChat: Chat = {
   id: "0123456789abcdef",
@@ -74,6 +74,7 @@ export const test = base.extend<Options>({
       };
       else if (method === "GET" && path === "/api/voice") body = { available: false };
       else if (method === "GET" && path === "/api/connections") body = { google };
+      else if (method === "GET" && path === "/api/memory") body = { facts: [] satisfies Fact[] };
       else if (method === "GET" && path === "/api/personalization") body = { personalization };
       else if (method === "PUT" && path === "/api/personalization") {
         personalization = request.postDataJSON();

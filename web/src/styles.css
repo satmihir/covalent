@@ -1858,6 +1858,69 @@ button {
   cursor: default;
 }
 
+.memory-empty {
+  margin: 0 0 16px;
+  font-size: 14px;
+}
+
+.memory-facts {
+  margin: 0 0 16px;
+  padding: 0;
+  list-style: none;
+}
+
+.memory-facts li {
+  padding: 12px 0;
+  border-top: 1px solid var(--border);
+}
+
+.memory-facts p {
+  margin: 0 0 6px;
+  font-size: 14px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.memory-facts textarea {
+  width: 100%;
+  margin-bottom: 8px;
+}
+
+.memory-foot {
+  display: flex;
+  gap: 14px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.memory-foot time {
+  flex: 1;
+}
+
+.memory-foot button,
+.memory-undo {
+  flex-shrink: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  text-decoration: underline;
+  text-decoration-color: var(--faint);
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.memory-foot button:hover,
+.memory-undo:hover {
+  color: var(--text);
+}
+
+.memory-gone {
+  flex-shrink: 0;
+  color: var(--faint);
+}
+
 .connections-address {
   display: block;
   padding: 8px 10px;

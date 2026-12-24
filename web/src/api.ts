@@ -81,7 +81,12 @@ export type Action = {
   /** session is the re:agent coding Session a session_start or session_send reached, whose
    *  live view this row links to. Absent for other tools, other backends and older rows. */
   session?: string;
+  /** memory is the ID of the fact a remember call pinned, for its Undo. */
+  memory?: string;
 };
+
+/** Fact is one thing pinned for every chat; at_ms is when it was saved or last edited. */
+export type Fact = { id: string; text: string; at_ms: number };
 
 /** Attachment is a file the user sent with a message, saved in the chat's folder. */
 export type Attachment = { path: string; size: number };
@@ -187,6 +192,8 @@ export type ServerEvent =
   | { type: "archived"; chat_id: string }
   | { type: "coding_status" }
   | { type: "job"; job: Job }
+  /** memory says the pinned facts changed. */
+  | { type: "memory" }
   /** connections says the servers chats can have changed. */
   | { type: "connections" }
   | { type: "mcp_servers"; chat_id: string; mcp_disabled: string[] }
@@ -299,6 +306,12 @@ export const api = {
     request<{ personalization: Personalization }>("PUT", "/api/personalization", fields).then(
       (d) => d.personalization,
     ),
+  memory: () => request<{ facts: Fact[] }>("GET", "/api/memory").then((d) => d.facts),
+  editFact: (id: string, text: string) => request<unknown>("PUT", `/api/memory/${id}`, { text }),
+  /** forgetFact deletes a fact and the one it replaced. */
+  forgetFact: (id: string) => request<unknown>("DELETE", `/api/memory/${id}`),
+  /** undoFact takes back the saving of a fact, and brings back the one it replaced. */
+  undoFact: (id: string) => request<unknown>("POST", `/api/memory/${id}/undo`),
   connections: () => request<{ google: GoogleConnection }>("GET", "/api/connections").then((d) => d.google),
   /** connectGoogle starts a sign-in and returns the Google page to open. */
   connectGoogle: (services: string[]) =>

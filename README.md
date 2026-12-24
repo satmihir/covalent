@@ -300,10 +300,27 @@ than as Covalent's rules. A chat is told once per change, new or already open:
 the text stays in its history, so later turns neither repeat it nor disturb the
 provider's cached prompt. Clearing every field tells each chat, once, to
 disregard the earlier personalization. Empty fields add nothing, title requests
-never see them, and the free text fields are capped at 4000 bytes each. If
-re:agent compacts a very long chat automatically, the personalization survives
-only as its summary keeps it. After recovery from an interrupted reply, Covalent
-sends the current personalization again.
+never see them, and the free text fields are capped at 4000 bytes each. When a
+very long chat is summarized, by re:agent on its own or to recover from an
+interrupted reply, Covalent sends the current personalization again with your
+next message.
+
+## Memory
+
+A chat can pin a fact about you with its `remember` tool, and every other chat
+then knows it. The bar is high, because the facts go into every chat: they take
+at most 4096 bytes together, and a full memory takes a new one only in place of
+an old one. A chat saves without asking. Its reply shows what it saved, with
+Undo, which also brings back a fact the new one replaced.
+
+Memory, at the bottom of the sidebar, lists the facts and lets you edit and
+delete them. They reach a chat the way personalization does, once per change,
+so a chat that read a fact is told when it is gone. Deleting a fact does not
+delete the chat you said it in. Chats opened before this feature are told the
+facts but cannot save any, as a chat's tools are fixed when it opens.
+
+The facts are in `memory/pinned.json` in Covalent's data folder, kept by
+[Distill](https://github.com/satmihir/distill).
 
 ## Web search
 

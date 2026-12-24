@@ -23,6 +23,9 @@ pub struct Action {
     /// so the thread can link to its live view. Rows stored before it have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// memory is the ID of the fact a `remember` call pinned, so the thread can offer Undo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<String>,
 }
 
 /// Record adds a Run's new tool calls, and the outcomes of earlier ones, from one Entry.
@@ -54,6 +57,7 @@ pub fn record(activity: &mut Vec<Action>, content: &EntryContent) -> bool {
                     operation: None,
                     error: None,
                     session: None,
+                    memory: None,
                 });
             }
             activity.len() > before
@@ -139,6 +143,9 @@ pub fn record(activity: &mut Vec<Action>, content: &EntryContent) -> bool {
                 && data["viewable"] != false
             {
                 action.session = data["session_id"].as_str().map(str::to_owned);
+            }
+            if outcome.ok && action.tool == crate::memory::REMEMBER && data["saved"] == true {
+                action.memory = data["id"].as_str().map(str::to_owned);
             }
             true
         }
@@ -289,6 +296,7 @@ fn target(tool: &str, arguments: &[u8]) -> Option<String> {
         "search_text" | "repo_find" => "query",
         "generate_image" => "output_path",
         "repo_clone" => "repo",
+        crate::memory::REMEMBER => "fact",
         "session_start" => "name",
         tool if tool.starts_with("session_") => "session",
         _ => "path",
