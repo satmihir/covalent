@@ -1,6 +1,6 @@
 /** Audio is the browser's side of voice: recording one dictated turn, and playing a reply. */
 
-import { ApiError } from "./api";
+import { ApiError, describe } from "./api";
 import { SpeechBroken } from "./voiceLoop";
 
 /** RATE matches the server's speech stream: mono 16-bit little-endian PCM. */
@@ -13,6 +13,14 @@ export type Recording = {
   /** cancel ends the capture and discards it. */
   cancel: () => void;
 };
+
+/** MicrophoneError explains a refused or missing microphone in words a person can act on. */
+export function microphoneError(error: unknown): string {
+  const name = error instanceof DOMException ? error.name : "";
+  if (name === "NotAllowedError") return "Covalent can't use the microphone. Allow it in this site's browser settings.";
+  if (name === "NotFoundError") return "No microphone was found.";
+  return describe(error);
+}
 
 /** Record opens the microphone and starts capturing in the browser's own format. */
 export async function record(): Promise<Recording> {

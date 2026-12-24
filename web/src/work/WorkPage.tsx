@@ -5,6 +5,7 @@ import { ArrowUpIcon, Logo } from "../icons";
 import { Reach } from "../Reach";
 import { nowText, outcome } from "../job";
 import { ChartView } from "./ChartView";
+import { Dictate, joined } from "./Dictate";
 import { useJobs } from "./jobs";
 import { Nav } from "./Nav";
 import { navigate } from "./navigate";
@@ -20,7 +21,10 @@ export function WorkPage() {
   const { jobs, loaded, error } = useJobs();
   const scroller = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
-    if (loaded && scroller.current) scroller.current.scrollTop = workScrollTop;
+    const element = scroller.current;
+    if (!loaded || !element) return;
+    element.scrollTop = workScrollTop;
+    return () => { workScrollTop = element.scrollTop; };
   }, [loaded]);
   const { questions, running, done } = groups(jobs);
   const knownTime = running.length === 1 && running[0].left ? running[0] : null;
@@ -35,12 +39,14 @@ export function WorkPage() {
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [dictating, setDictating] = useState(false);
+  const field = useRef<HTMLInputElement>(null);
   const busy = useRef(false);
   const attempt = useRef<{ text: string; requestId: string; chatId: string | null } | null>(null);
 
   async function send() {
     const text = trimConversationText(draft);
-    if (!text || busy.current) return;
+    if (!text || busy.current || dictating) return;
     busy.current = true;
     setSending(true);
     setSendError(null);
@@ -79,7 +85,7 @@ export function WorkPage() {
 
   return <main className="work-page">
     <header className="work-header"><a className="work-brand" href="/" aria-label="Covalent home"><Logo size={26} /><span>Covalent</span></a><Nav current="work" /></header>
-    <div className="work-scroll" role="region" aria-label="Work overview" tabIndex={0} ref={scroller} onScroll={event => { workScrollTop = event.currentTarget.scrollTop; }}>
+    <div className="work-scroll" role="region" aria-label="Work overview" tabIndex={0} ref={scroller}>
     {!loaded ? error ? <div className="work-status" role="alert">Could not load work: {error} <button type="button" onClick={() => window.location.reload()}>Retry</button></div> : <p className="work-status">Loading work…</p> : <>
       {error && <p role="alert">Could not refresh work: {error} <button type="button" onClick={() => window.location.reload()}>Retry</button></p>}
       <div className="work-layout">
@@ -119,8 +125,9 @@ export function WorkPage() {
     <div className="work-compose-dock"><form className="work-compose" onSubmit={event => { event.preventDefault(); void send(); }}>
       {sendError && <p className="work-compose-error" role="alert">{sendError}</p>}
       <div className="work-compose-field">
-        <input aria-label="What else needs doing?" placeholder="What else needs doing?" dir="auto" value={draft} disabled={sending} onChange={event => setDraft(event.target.value)} />
-        <button type="submit" aria-label="Send" disabled={sending || !trimConversationText(draft)}><ArrowUpIcon /></button>
+        <input ref={field} aria-label="What else needs doing?" placeholder="What else needs doing?" dir="auto" value={draft} disabled={sending} onChange={event => setDraft(event.target.value)} />
+        <Dictate disabled={sending} onText={words => { setDraft(now => joined(now, words)); field.current?.focus(); }} onError={setSendError} onActive={setDictating} />
+        <button type="submit" aria-label="Send" disabled={sending || dictating || !trimConversationText(draft)}><ArrowUpIcon /></button>
       </div>
     </form></div>
   </main>;

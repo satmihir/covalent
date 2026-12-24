@@ -80,6 +80,14 @@ export function attemptScale(values: number[], goal: number | null): { min: numb
   return { min, max, ticks, step };
 }
 
+/** Bars start at zero and end at a round number past the longest, so that none looks like a full score. */
+export function compareScale(values: number[], goal: number | null): [number, number] {
+  const [min, max] = domain(values, goal, true);
+  const step = roundStep(Math.max(Math.abs(min), Math.abs(max)) / 2);
+  const low = Math.floor(min / step) * step, high = Math.ceil(max / step) * step;
+  return [Number.isFinite(low) ? low : min, Number.isFinite(high) ? high : max];
+}
+
 /** Preserve the full precision of a value in the table, without axis abbreviations. */
 export function formatFullNumber(value: number): string {
   const abs = Math.abs(value);

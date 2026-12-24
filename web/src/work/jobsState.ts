@@ -1,11 +1,11 @@
 import type { Job, ServerEvent } from "../api";
 
-export type Change = Extract<ServerEvent, { type: "job" | "title" | "archived" }>;
+export type Change = Extract<ServerEvent, { type: "job" | "title" | "archived" | "deleted" }>;
 export type JobsState = { jobs: Job[]; archived: ReadonlySet<string> };
 
 /** Apply ordered events over either the current state or a snapshot being reconciled. */
 export function applyChange(state: JobsState, change: Change): JobsState {
-  if (change.type === "archived") {
+  if (change.type === "archived" || change.type === "deleted") {
     return { jobs: state.jobs.filter(j => j.chat_id !== change.chat_id), archived: new Set([...state.archived, change.chat_id]) };
   }
   if (change.type === "title") {

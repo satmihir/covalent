@@ -1064,6 +1064,41 @@ mod tests {
     }
 
     #[test]
+    fn a_deleted_chat_takes_everything_its_jobs_kept_and_no_other_chats() {
+        let (_dir, mut store) = store();
+        for (chat, run) in [("a", "1"), ("b", "2")] {
+            let job = store.begin_job(chat, &begun(run), 1).unwrap();
+            for sql in [
+                "INSERT INTO job_history (job_id, at_ms, kind, text) VALUES (?1, 1, 'update', 'secret')",
+                "INSERT INTO job_questions (job_id, id) VALUES (?1, 'q')",
+                "INSERT INTO job_outbox (request_id, chat_id, job_id, text, state, at_ms)
+                 SELECT 'sent-' || id, chat_id, id, 'secret', 'sent', 1 FROM jobs WHERE id = ?1",
+                "INSERT INTO job_messages (request_id, source_job, text) VALUES ('said-' || ?1, ?1, 'secret')",
+            ] {
+                store.conn.execute(sql, [&job.id]).unwrap();
+            }
+        }
+        let count = |store: &Store, table: &str| -> i64 {
+            let sql = format!("SELECT count(*) FROM {table}");
+            store.conn.query_row(&sql, [], |r| r.get(0)).unwrap()
+        };
+        let tables = [
+            "jobs",
+            "job_runs",
+            "job_history",
+            "job_questions",
+            "job_outbox",
+            "job_messages",
+        ];
+        let before = tables.map(|table| count(&store, table));
+        store.delete_chat("a").unwrap();
+        let after = tables.map(|table| count(&store, table));
+        assert_eq!(after.map(|left| left * 2), before);
+        store.delete_chat("b").unwrap();
+        assert_eq!(tables.map(|table| count(&store, table)), [0; 6]);
+    }
+
+    #[test]
     fn timing_tracks_counts_reopens_slips_and_clears_on_wait_and_end() {
         let (dir, mut store) = store();
         let job = store.begin_job("a", &begun("1"), 1_000).unwrap();

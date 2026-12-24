@@ -1,4 +1,4 @@
-import { expect, test } from "../acceptance/fixture";
+import { expect, test } from "./job-fixtures";
 
 test("loading and saving failures keep the true switches and can be retried", async ({ page, server }) => {
   let allowLoad = false;

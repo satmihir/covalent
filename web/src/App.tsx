@@ -80,6 +80,9 @@ function bump(chats: Chat[], id: string): Chat[] {
   return [{ ...chat, updated_at_ms: Date.now() }, ...chats.filter((c) => c.id !== id)];
 }
 
+/** OnChat is whether the address is the chat's, as it is for every one that is not a page of its own. */
+const onChat = () => (route(location.pathname)?.page ?? "chat") === "chat";
+
 export function App({ active = true }: { active?: boolean }) {
   const appRef = useRef<HTMLDivElement>(null);
   const [chats, setChats] = useState<Chat[]>([]);
@@ -119,7 +122,7 @@ export function App({ active = true }: { active?: boolean }) {
   const [readRevision, updateReads] = useReducer((revision: number) => revision + 1, 0);
   const dots = useMemo(() => codingDots(codingStatus, reads.has), [codingStatus, reads, readRevision]);
   const viewCodingReply = useCallback((id: string) => {
-    if (route(location.pathname)?.page !== "chat") return;
+    if (!onChat()) return;
     reads.record(id);
     updateReads();
   }, [reads]);
@@ -518,7 +521,7 @@ export function App({ active = true }: { active?: boolean }) {
     api.voice().then(setVoice, () => {});
     open(idFromPath(), false);
     const onPop = () => {
-      if (route(location.pathname)?.page !== "chat") return;
+      if (!onChat()) return;
       const id = idFromPath();
       rememberChat(location.pathname);
       if (id !== current.current) open(id, false);

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { attemptScale, domain, formatFullNumber, formatNumber, formatTick, fraction, stepValues } from "./work/chart.ts";
+import { attemptScale, compareScale, domain, formatFullNumber, formatNumber, formatTick, fraction, stepValues } from "./work/chart.ts";
 import type { Point } from "./work/chart.ts";
 
 const point = (value: number, outcome: Point["outcome"]): Point => ({ value, outcome, label: "", note: null });
@@ -61,4 +61,12 @@ test("axis labels abbreviate large values while distinguishing close ticks", () 
   assert.equal(formatFullNumber(1000000001), "1,000,000,001");
   assert.equal(formatFullNumber(1e15), "1,000,000,000,000,000");
   assert.equal(formatFullNumber(1.23456789e-10), "1.23456789e-10");
+});
+
+test("the longest bar does not look like a full score", () => {
+  assert.deepEqual(compareScale([13, 16], null), [0, 20]);
+  assert.deepEqual(compareScale([13, 16], 25), [0, 30]);
+  assert.deepEqual(compareScale([-4, 7], null), [-5, 10]);
+  assert.deepEqual(compareScale([0, 0], null), [-1, 1]);
+  assert.ok(compareScale([1e308, -1e308], null).every(Number.isFinite));
 });

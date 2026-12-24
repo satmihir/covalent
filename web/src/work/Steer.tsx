@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { api, describe } from "../api";
 import type { Job } from "../api";
+import { Dictate, joined } from "./Dictate";
 import { steerAttempt } from "./jobParts";
 import type { SteerAttempt } from "./jobParts";
 import "./Steer.css";
@@ -14,6 +15,7 @@ function SteerBody({ job, onSent }: { job: Job; onSent: (job: Job) => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [sent, setSent] = useState(false);
+  const [dictating, setDictating] = useState(false);
   const sending = useRef(false);
   const attempt = useRef<SteerAttempt | null>(null);
   const field = useRef<HTMLTextAreaElement>(null);
@@ -33,7 +35,7 @@ function SteerBody({ job, onSent }: { job: Job; onSent: (job: Job) => void }) {
   }, [text]);
 
   async function send() {
-    if (sending.current || !text.trim()) return;
+    if (sending.current || dictating || !text.trim()) return;
     sending.current = true;
     const current = steerAttempt(attempt.current, text, () => crypto.randomUUID());
     attempt.current = current;
@@ -54,7 +56,8 @@ function SteerBody({ job, onSent }: { job: Job; onSent: (job: Job) => void }) {
       <textarea ref={field} aria-label="Steer it, or ask why" placeholder="Steer it, or ask why" dir="auto" rows={1} value={text} readOnly={busy} aria-busy={busy}
         onChange={e => { setText(e.target.value); setSent(false); }}
         onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void send(); } }} />
-      <button type="button" disabled={busy || !text.trim()} onClick={() => void send()}>Send</button>
+      <Dictate disabled={busy} onText={words => { setText(now => joined(now, words)); setSent(false); field.current?.focus(); }} onError={setError} onActive={setDictating} />
+      <button type="button" className="jobpage-steer-send" disabled={busy || dictating || !text.trim()} onClick={() => void send()}>Send</button>
     </div>
     {error && <div className="jobpage-steer-error" role="alert">{error}</div>}
     {sent && <div className="jobpage-steer-sent" role="status">Passed on.</div>}

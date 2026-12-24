@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { attemptScale, domain, formatFullNumber, formatNumber, formatTick, fraction, stepValues } from "./chart";
+import { attemptScale, compareScale, formatFullNumber, formatNumber, formatTick, fraction, stepValues } from "./chart";
 import type { Chart, Point } from "./chart";
 import "./chart.css";
 
@@ -33,7 +33,7 @@ export function ChartView({ chart, size }: { chart: Chart; size: "small" | "full
   const small = size === "small";
   const points = chart.points;
   const scale = attemptScale(points.map(p => p.value), chart.goal);
-  const [min, max] = chart.kind === "attempts" ? [scale.min, scale.max] : domain(points.map(p => p.value), chart.goal, true);
+  const [min, max] = chart.kind === "attempts" ? [scale.min, scale.max] : compareScale(points.map(p => p.value), chart.goal);
   const fmt = (v: number) => valueText(v, chart.unit);
   const goalLabel = chart.goal == null ? "" : `Goal, ${fmt(chart.goal)}`;
   const tickLabels = scale.ticks.map(v => formatTick(v, scale.step));
@@ -76,9 +76,8 @@ export function ChartView({ chart, size }: { chart: Chart; size: "small" | "full
         const cy = top + rowHeight * (i + 0.5), barHeight = Math.min(12, rowHeight * 0.6);
         return <g key={i}>
           {rowHeight >= 14 && <text className="chart-label" x="0" y={cy + 4} direction="auto">{short(p.label, Math.max(2, Math.floor(labelWidth / 7)))}</text>}
-          <rect className="chart-track" x={barLeft} y={cy - barHeight / 2} width={barWidth} height={barHeight} rx="2" />
           <rect className="chart-bar" x={Math.min(zero, x(p.value))} y={cy - barHeight / 2} width={Math.abs(x(p.value) - zero)} height={barHeight} rx="2" />
-          {rowHeight >= 14 && <text className="chart-label" x={barLeft + barWidth + 5} y={cy + 4}>{short(fmt(p.value), Math.max(3, Math.floor(valueWidth / 7)))}</text>}
+          {rowHeight >= 14 && <text className="chart-label" x={Math.max(zero, x(p.value)) + 5} y={cy + 4}>{short(fmt(p.value), Math.max(3, Math.floor(valueWidth / 7)))}</text>}
         </g>;
       })}
       {chart.goal != null && <line className="chart-goal" x1={x(chart.goal)} x2={x(chart.goal)} y1={top} y2={barsBottom + 4} />}

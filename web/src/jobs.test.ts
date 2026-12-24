@@ -17,6 +17,7 @@ test("replay events over an older snapshot, retaining and changing chat titles",
   assert.equal(state.jobs[0].doing, "New");
   const archived = applyChange(state, { type: "archived", chat_id: "c" });
   assert.equal(archived.jobs.length, 0);
+  assert.equal(applyChange(state, { type: "deleted", chat_id: "c" }).jobs.length, 0);
   assert.equal(applyChange(archived, { type: "job", job: old }).jobs.length, 0);
 });
 

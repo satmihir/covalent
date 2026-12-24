@@ -19,7 +19,6 @@
 .chart-halo { fill: var(--track, var(--border)); }
 .chart-axis, .chart-goal-label { fill: var(--muted); font-size: 11px; }
 .chart-label { fill: var(--text); font-size: 12px; }
-.chart-track { fill: var(--track, var(--border)); }
 .chart-bar { fill: var(--accent); }
 .chart-table { width: 100%; max-width: 600px; table-layout: fixed; border-collapse: collapse; font-size: 14px; text-align: start; }
 .chart-table-compare { max-width: 400px; }

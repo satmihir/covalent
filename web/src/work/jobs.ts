@@ -45,7 +45,7 @@ function onEvent(event: ServerEvent) {
     const unknown = !state.jobs.some(j => j.chat_id === event.job.chat_id) && !state.archived.has(event.job.chat_id);
     change(event);
     if (unknown) read();
-  } else if (event.type === "title" || event.type === "archived") change(event);
+  } else if (event.type === "title" || event.type === "archived" || event.type === "deleted") change(event);
 }
 
 function start() {

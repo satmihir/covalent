@@ -96,7 +96,7 @@ function JobPageBody({ id }: { id: string }) {
     const unlisten = listen({
       open: read,
       event: event => {
-        if (event.type === "lagged") { read(); return; }
+        if (event.type === "lagged" || event.type === "deleted") { read(); return; }
         if (event.type !== "job" || event.job.id !== id) return;
         version++;
         setJob(previous => ({ ...event.job, chat_title: event.job.chat_title ?? previous?.chat_title }));

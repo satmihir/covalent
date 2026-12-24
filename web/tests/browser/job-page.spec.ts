@@ -1,4 +1,4 @@
-import { CHAT, JOB, attempts, expect, job, question, sideways, test } from "../acceptance/fixture";
+import { CHAT, JOB, attempts, expect, job, question, sideways, test } from "./job-fixtures";
 
 test("event wins over a slow snapshot and history refreshes", async ({ page, server }) => {
   server.jobs = [job()];

@@ -1,4 +1,4 @@
-import { JOB, attempts, compare, expect, items, job, question, sideways, test } from "../acceptance/fixture";
+import { JOB, attempts, compare, expect, items, job, question, sideways, test } from "./job-fixtures";
 
 test("job charts and lists fit at desktop and phone sizes", async ({ page, server }, info) => {
   server.jobs = [job({ question: question(), done: 3, total: 5, charts: [attempts, compare], items: [items] })];

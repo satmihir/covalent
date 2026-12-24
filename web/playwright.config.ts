@@ -89,6 +89,11 @@ export default defineConfig({
       testMatch: "**/browser/job-card.spec.ts",
       use: { ...devices["Pixel 7"], colorScheme: "dark" },
     },
+    {
+      name: "handed-off",
+      testMatch: ["charts", "job-page", "navigation", "reach", "work-page", "handed-off-*", "dictate-outside-chat"].map(name => `**/browser/${name}.spec.ts`),
+      use: { viewport: { width: 1280, height: 860 } },
+    },
     // Opt-in Linux WebKit coverage complements Chromium bridge simulation.
     // Still not an installed iOS app, its cookie store, or background audio.
     ...(process.env.PLAYWRIGHT_WEBKIT === "1" ? [{
