@@ -261,6 +261,18 @@ impl Store {
     }
 
     /// Working_job_runs lists the turns no end is recorded for, in the order they were given.
+    /// Unchecked_jobs are those whose branch was not read when they ended, because Covalent
+    /// went away first, as `(id, session_id)`. Only a session's latest job can still be read:
+    /// its branch may have moved on from the others.
+    pub(crate) fn unchecked_jobs(&self) -> rusqlite::Result<Vec<(String, String)>> {
+        let mut rows = self.conn.prepare(
+            "SELECT id, session_id FROM jobs j WHERE git IS NULL AND state != 'working'
+             AND NOT EXISTS (SELECT 1 FROM jobs l WHERE l.session_id = j.session_id AND l.rowid > j.rowid)",
+        )?;
+        let unchecked = rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        unchecked.collect()
+    }
+
     pub(crate) fn working_job_runs(&self) -> rusqlite::Result<Vec<Working>> {
         let mut rows = self.conn.prepare(
             "SELECT j.chat_id, j.name, j.backend, j.repo, j.title, j.session_id, j.seat, r.run_id
@@ -381,7 +393,7 @@ pub(crate) fn tools() -> Vec<HostTool> {
     vec![
         tool(
             UPDATE,
-            "Update the card the user is watching. Call it as you start, and when you move to a different step; not on a timer or for every command.",
+            "Update the card the user is watching. Call it as you start, and when you move to a different step; not on a timer or for every command. When you repeat something a known number of times, such as test runs, call it with done and total after each one.",
             json!({
                 "doing":{"type":"string","description":"What you are doing now, in one short plain line for someone not reading the code, such as: Measuring how long a cold start takes."},
                 "done":{"type":"integer","minimum":0,"description":"How many steps or repeats are done, when you know how many there are. Give it with total."},
@@ -482,13 +494,31 @@ fn command(args: &Value) -> Option<String> {
         .collect();
     let command = match argv.as_slice() {
         [] => args["command"].as_str()?.to_owned(),
-        [_, flag, script, ..] if flag.starts_with('-') && flag.ends_with('c') => {
-            (*script).to_owned()
+        argv => {
+            // Settings given ahead of the command say nothing about what it does.
+            let set = |arg: &&&str| **arg == "env" || is_setting(arg);
+            let argv = &argv[argv.iter().take_while(set).count()..];
+            let script = argv.iter().position(|arg| is_script_flag(arg));
+            match (argv.first(), script.and_then(|at| argv.get(at + 1))) {
+                (Some(shell), Some(script)) if shell.ends_with("sh") => (*script).to_owned(),
+                _ => argv.join(" "),
+            }
         }
-        argv => argv.join(" "),
     };
     let first = command.lines().map(str::trim).find(|l| !l.is_empty())?;
     Some(first.to_owned())
+}
+
+/// Is_script_flag reports whether a shell takes its next argument as the script: -c, -lc, -euc.
+fn is_script_flag(arg: &str) -> bool {
+    arg.starts_with('-') && !arg.starts_with("--") && arg.ends_with('c')
+}
+
+/// Is_setting reports whether an argument sets an environment variable, as in `NAME=value`.
+fn is_setting(arg: &str) -> bool {
+    arg.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_uppercase() || c == '_')
+    })
 }
 
 /// Line makes text fit one line of a card.
@@ -659,6 +689,16 @@ mod tests {
                 "Running cargo test",
             ),
             ("exec", r#"{"argv":["git","status"]}"#, "Running git status"),
+            (
+                "exec",
+                r#"{"argv":["sh","-eu","-c","python3 bench.py"]}"#,
+                "Running python3 bench.py",
+            ),
+            (
+                "exec",
+                r#"{"argv":["env","SEED=1","python3","-c","print(1)"]}"#,
+                "Running python3 -c print(1)",
+            ),
             ("Bash", r#"{"command":"ls\nls"}"#, "Running ls"),
             (
                 "Bash",

@@ -2032,11 +2032,16 @@ impl Chats {
             let ended = chats.end_watch(&chat_id, &begun.run, ended);
             // Asking GitHub about a pull request can take a while, so the ending is shown first.
             if let Some(job) = ended.filter(|job| job.state != "working") {
-                let git = chats.coding.git(&job.session_id);
-                let job = chats.store.lock().unwrap().set_job_git(&job.id, &git);
-                chats.show_jobs(job.map(Vec::from_iter));
+                chats.check_job(&job.id, &job.session_id);
             }
         });
+    }
+
+    /// Check_job puts what git says about an ended job's branch on its card.
+    fn check_job(&self, id: &str, session_id: &str) {
+        let git = self.coding.git(session_id);
+        let job = self.store.lock().unwrap().set_job_git(id, &git);
+        self.show_jobs(job.map(Vec::from_iter));
     }
 
     fn start_watch(&self, chat_id: &str, run: &RunRef) -> bool {
@@ -2123,9 +2128,14 @@ impl Chats {
         let job = job
             .filter(|job| job.chat_id == chat_id)
             .ok_or_else(|| Failure::new(404, "not_found", "no such job"))?;
-        if job.state == "working" {
+        let working = self.store.lock().unwrap().working_job_runs()?;
+        let run = working
+            .into_iter()
+            .map(|w| w.begun.run)
+            .find(|run| run.session.session_id == job.session_id);
+        if let Some(run) = run.filter(|_| job.state == "working") {
             self.coding
-                .stop(&job.session_id)
+                .stop_run(&run)
                 .map_err(|message| Failure::new(409, "not_stopped", message))?;
         }
         Ok(())
@@ -2144,13 +2154,26 @@ impl Chats {
         if message.is_empty() {
             return None;
         }
-        let id = coding.session_id(text("session")).ok()?;
+        coding.require_session_mutations().ok()?;
         let working = self.store.lock().unwrap().working_job_runs().ok()?;
-        // Turns are listed in the order they were given, so the first is the one in progress.
-        let begun = working
+        let mut mine: Vec<Begun> = working
             .into_iter()
-            .find(|w| w.chat_id == chat_id && w.begun.run.session.session_id == id)?
-            .begun;
+            .filter(|w| w.chat_id == chat_id)
+            .map(|w| w.begun)
+            .collect();
+        let which = text("session");
+        let id = |begun: &Begun| begun.run.session.session_id.clone();
+        if mine.iter().any(|begun| id(begun) == which) {
+            mine.retain(|begun| id(begun) == which);
+        } else {
+            mine.retain(|b| b.name == which || format!("{}/{}", b.repo, b.name) == which);
+        }
+        // Turns are listed in the order they were given, so the first is the one in progress.
+        let begun = mine.first()?.clone();
+        let id = id(&begun);
+        if mine.iter().any(|b| b.run.session.session_id != id) {
+            return None;
+        }
         let outcome = |ok, message: String, data| HostToolOutcome { ok, message, data };
         match coding.steer(&begun.run, message) {
             Ok(None) => None,
@@ -2193,6 +2216,13 @@ impl Chats {
         for working in left.map_err(|e| e.to_string())? {
             self.watch(&working.chat_id, working.begun);
         }
+        let unchecked = self.store.lock().unwrap().unchecked_jobs();
+        let chats = self.clone();
+        std::thread::spawn(move || {
+            for (id, session_id) in unchecked.unwrap_or_default() {
+                chats.check_job(&id, &session_id);
+            }
+        });
         let me = Arc::downgrade(self);
         std::thread::spawn(move || {
             while let Some(chats) = me.upgrade() {
@@ -3203,6 +3233,11 @@ mod tests {
         store
             .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
             .unwrap();
+        // It also went away just after an earlier job ended, before reading its branch.
+        rusqlite::Connection::open(&copy)
+            .unwrap()
+            .execute("UPDATE jobs SET git = NULL", [])
+            .unwrap();
         let again = open("copy.db");
         assert_eq!(again.jobs(&chat).unwrap()[2].state, "working");
         again.follow_jobs().unwrap();
@@ -3211,6 +3246,10 @@ mod tests {
         eventually("the restarted Covalent to see the ending", || {
             again.jobs(&chat).unwrap()[2].state == "finished"
         });
+        eventually("the unchecked job's branch to be read", || {
+            again.jobs(&chat).unwrap()[1].git.is_some()
+        });
+        assert!(again.jobs(&chat).unwrap()[0].git.is_none());
         let job = again.jobs(&chat).unwrap().remove(2);
         assert_eq!(job.result.as_deref(), Some("Starts twice as fast"));
         assert_eq!(job.evidence.as_deref(), Some("2.1 s before, 1.0 s after"));

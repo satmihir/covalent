@@ -308,7 +308,7 @@ impl Coding {
         }
     }
 
-    fn require_session_mutations(&self) -> Result<(), String> {
+    pub(crate) fn require_session_mutations(&self) -> Result<(), String> {
         if self.chat_schema == ChatToolSchema::Unknown {
             return Err("Covalent could not verify this chat's coding tool schema. This chat can only read re:agent sessions; use a new chat to start, stop, send to, or ask a coding session.".into());
         }
@@ -549,7 +549,7 @@ impl Coding {
 
     /// Send gives a coding session a new message, starting its process if it has none. A
     /// message sent while it works waits for the Run in progress.
-    pub fn send(&self, which: &str, message: &str) -> Result<(Value, Begun), String> {
+    pub fn send(&self, which: &str, message: &str, title: &str) -> Result<(Value, Begun), String> {
         self.require_session_mutations()?;
         if message.trim().is_empty() {
             return Err(
@@ -559,7 +559,7 @@ impl Coding {
         let s = self.find(which)?;
         Self::require_workspace(&s)?;
         let (reactor, seat) = self.reach(&s).map_err(|e| e.message)?;
-        let begun = self.send_to(&reactor, &seat, &s.name, message, "")?;
+        let begun = self.send_to(&reactor, &seat, &s.name, message, title)?;
         let viewable = self.attachable(&s.saved.session_id).is_some();
         let data = json!({"name": s.name, "backend": s.backend, "session_id": s.saved.session_id, "state": "working", "viewable": viewable});
         Ok((data, begun))
@@ -611,10 +611,13 @@ impl Coding {
         }
     }
 
-    /// Session_id finds the session a chat names.
-    pub(crate) fn session_id(&self, which: &str) -> Result<String, String> {
-        self.require_session_mutations()?;
-        Ok(self.find(which)?.saved.session_id)
+    /// Stop_run stops the session a run is in. Unlike `stop` it reads no saved sessions, which
+    /// takes seconds where there are hundreds.
+    pub(crate) fn stop_run(&self, run: &RunRef) -> Result<(), String> {
+        let reactor = self.reactor()?;
+        reactor
+            .stop(&run.session.instance_id)
+            .map_err(|e| e.message)
     }
 
     /// Git reads the worktree of a session once its work ended.
@@ -1666,7 +1669,7 @@ done
         assert_eq!(stopped["git"]["pushed"], false);
         assert_eq!(stopped["git"]["commits_ahead_of_default_branch"], 0);
 
-        let (_, follow_up) = coding.send("fix-it", "FOLLOW_UP: carry on").unwrap();
+        let (_, follow_up) = coding.send("fix-it", "FOLLOW_UP: carry on", "").unwrap();
         assert_eq!(
             coding.ended(&follow_up),
             Some(Ended {
@@ -1700,7 +1703,7 @@ done
         };
         eventually("the idle process to exit", || !open());
         assert_eq!(coding.status("fix-it").unwrap()["state"], "waiting");
-        coding.send("fix-it", "FOLLOW_UP: once more").unwrap();
+        coding.send("fix-it", "FOLLOW_UP: once more", "").unwrap();
         eventually("the resumed session to answer", || {
             let page = read_saved_entries(&id, None, 100).unwrap();
             page.entries
@@ -1795,7 +1798,7 @@ done
         assert_eq!(coding.ended(&begun), None, "a stopped Run needs no notice");
         assert_eq!(coding.status(id).unwrap()["state"], "stopped");
 
-        let (_, next) = coding.send("me/proj/ship", "carry on").unwrap();
+        let (_, next) = coding.send("me/proj/ship", "carry on", "").unwrap();
         let ended = coding.ended(&next).unwrap();
         assert_eq!(ended.text, "Claude Code session ship reports: Done.");
         eventually("the idle process to exit", || {
@@ -1856,7 +1859,7 @@ done
         assert_eq!(status["session_id"], idle);
         assert_eq!(status["effort"], "high");
         assert!(status["note"].as_str().unwrap().contains("before"));
-        let (_, begun) = first.send("native-1", "carry on").unwrap();
+        let (_, begun) = first.send("native-1", "carry on", "").unwrap();
         assert!(first.ended(&begun).unwrap().reply.is_some());
         assert_eq!(claude_calls(&root), ["resume"]);
 
@@ -1880,7 +1883,7 @@ done
         let folder = root.join("elsewhere");
         std::fs::create_dir(&folder).unwrap();
         let id = in_terminal(&folder);
-        let refused = coding.send(&id, "hello").unwrap_err();
+        let refused = coding.send(&id, "hello", "").unwrap_err();
         assert!(refused.contains("open somewhere else"), "{refused}");
         // Listing sessions asks a working process what it does, which would keep it awake.
         let open = || {
@@ -1888,7 +1891,7 @@ done
             saved.iter().any(|s| s.session_id == id && s.open)
         };
         eventually("the terminal's process to exit", || !open());
-        let (sent, begun) = coding.send(&id, "hello").unwrap();
+        let (sent, begun) = coding.send(&id, "hello", "").unwrap();
         assert_eq!(sent["session_id"], id);
         assert_eq!(
             coding.ended(&begun).unwrap().reply.as_deref(),

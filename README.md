@@ -96,9 +96,9 @@ putting something in front of it, and then these matter:
 - **The access token is the only lock.** Whoever has it can read every chat
   and its files, and can start coding sessions.
 - **Coding sessions are not sandboxed.** A session runs commands as you, with
-  your git and `gh` credentials. The chat reads the task back and waits for
-  your yes before starting one, but that is the model following its
-  instructions, not a barrier.
+  your git and `gh` credentials. The chat starts one as soon as you ask,
+  with no confirmation. The session keeps to its own branch because it is
+  told to, not because anything stops it.
 - **Spending is not capped.** Work starts as soon as you ask for it. The card in
   the chat shows it, with a Stop button.
 - **Keep it to your own devices.** [Tailscale Serve](#using-it-from-a-phone)
