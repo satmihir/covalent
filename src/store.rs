@@ -79,7 +79,7 @@ pub struct NoticeContext {
 
 /// Store keeps chats and their displayed messages in one SQLite file.
 pub struct Store {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl Store {
@@ -161,6 +161,7 @@ impl Store {
                 context TEXT NOT NULL
             );",
         )?;
+        conn.execute_batch(crate::jobs::SCHEMA)?;
         // Columns added after the first release; SQLite has no ADD COLUMN IF NOT EXISTS.
         for (table, column, kind) in [
             ("chats", "model", "TEXT"),

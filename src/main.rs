@@ -7,6 +7,7 @@ mod confirmation;
 mod files;
 mod google;
 mod http;
+mod jobs;
 #[cfg(test)]
 mod mcp_chat_tests;
 mod personalization;
@@ -315,7 +316,7 @@ async fn serve() -> Result<(), String> {
     let chats = chats::Chats::new(store, launch);
     // Coding sessions that went on without the server are followed again from here. Chats work
     // without them, so a failure is only said.
-    if let Err(error) = chats.coding().reactor() {
+    if let Err(error) = chats.follow_jobs() {
         eprintln!("covalent: {error}");
     }
     let app = http::router(chats, voice, &web, &hosts, token);

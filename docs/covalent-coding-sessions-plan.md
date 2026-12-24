@@ -363,7 +363,5 @@ the size of workspace consent. Milestone 19 is mostly Covalent glue.
 - Whether the branch is the plain name or carries a prefix.
 - Whether `reagent chat` in a terminal should also listen on its Session's
   socket, so a chat could ask a Session you are sitting at. Not planned.
-- Whether `session_send` should offer steering a Run in progress, now that the
-  socket makes `steer` available, or stay with stop-then-send.
 - Whether Gemini models may be named for a coding Session. Chats exclude them
   only because of web search, which coding Sessions do not use.

@@ -1,7 +1,7 @@
-import { memo, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { Fragment, memo, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { api, describe, type Action, type Attachment, type Image, type Message, type Preview, type Source } from "./api";
+import { api, describe, type Action, type Attachment, type Image, type Job, type Message, type Preview, type Source } from "./api";
 import { kind, size } from "./fileView";
 import {
   CheckIcon,
@@ -15,6 +15,8 @@ import {
   StopIcon,
   TerminalIcon,
 } from "./icons";
+import { placeJobs } from "./job";
+import { JobCard } from "./JobCard";
 import { nativeApp } from "./nativeApp";
 import { liveSessions } from "./sessionView";
 import { ConfirmationPanel } from "./ConfirmationPanel";
@@ -25,6 +27,8 @@ import { widgetAnswerPresentation, messageConfirmation, pendingConfirmation, isC
 type Props = {
   chatId: string | null;
   messages: Message[];
+  /** jobs are the chat's job cards, each shown under the reply that started it. */
+  jobs: Job[];
   previews: Record<string, Preview>;
   /** fileUrl is where one of the chat's files, or an older chat's picture, is served. */
   fileUrl: (path: string) => string;
@@ -73,7 +77,9 @@ function questionLead(message: Message): string {
   return message.text.endsWith(suffix) ? message.text.slice(0, -suffix.length) : message.text;
 }
 
-function CodingReply({ notice, onViewed, onClose }: { notice: Message; onViewed: (id: string) => void; onClose: () => void }) {
+type ReplyRef = Pick<Message, "id" | "chat_id">;
+
+function CodingReply({ notice, onViewed, onClose }: { notice: ReplyRef; onViewed: (id: string) => void; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const body = useRef<HTMLDivElement>(null);
   const titleId = useId();
@@ -141,6 +147,18 @@ function SessionNotice({ message, onViewed }: { message: Message; onViewed: (id:
           {open && <CodingReply notice={message} onViewed={onViewed} onClose={() => setOpen(false)} />}
         </>
       )}
+    </div>
+  );
+}
+
+/** JobEnded says that a job further up ended, once the chat has moved past its card. */
+function JobEnded({ job }: { job: Job }) {
+  const words = { working: "is still working", finished: "finished", failed: "failed", stopped: "stopped", lost: "was lost" };
+  const show = () => document.getElementById(`job-${job.id}`)?.scrollIntoView({ block: "center" });
+  return (
+    <div className="row session-notice">
+      {job.title}: {words[job.state]}
+      <button type="button" className="coding-reply-link" onClick={show}>Show</button>
     </div>
   );
 }
@@ -481,12 +499,19 @@ function ReadAloud({ active, onClick }: { active: boolean; onClick: () => void }
   );
 }
 
-export function Thread({ chatId, messages, previews, fileUrl, onOpenFile, onRetry, onSpeak, speaking, onCodingReplyViewed, confirmationDisabled, confirmationAttempts, widgetDrafts, onConfirmation, onCheckConfirmation, mcpConsent, onMcpDecision, onMcpRetry }: Props) {
+export function Thread({ chatId, messages, jobs, previews, fileUrl, onOpenFile, onRetry, onSpeak, speaking, onCodingReplyViewed, confirmationDisabled, confirmationAttempts, widgetDrafts, onConfirmation, onCheckConfirmation, mcpConsent, onMcpDecision, onMcpRetry }: Props) {
   const { review, attempt, blocked } = mcpConsent;
   const runId = (review?.approval ?? attempt?.request.approval)?.run.run_id;
   const scroller = useRef<HTMLDivElement>(null);
   const stuck = useRef(true);
   const hideAnswer = widgetAnswerPresentation(messages);
+  const { under, loose, notices } = placeJobs(messages, jobs);
+  const [openReply, setOpenReply] = useState<ReplyRef | null>(null);
+  const cards = (list: Job[] | undefined) => list?.map((job) => (
+    <div key={job.id} className="row">
+      <JobCard job={job} onOpenReply={(job) => job.notice_id && setOpenReply({ id: job.notice_id, chat_id: job.chat_id })} />
+    </div>
+  ));
 
   useLayoutEffect(() => {
     stuck.current = true;
@@ -496,7 +521,7 @@ export function Thread({ chatId, messages, previews, fileUrl, onOpenFile, onRetr
   useLayoutEffect(() => {
     const el = scroller.current;
     if (el && stuck.current) el.scrollTop = el.scrollHeight;
-  }, [messages, previews, chatId, review, blocked]);
+  }, [messages, jobs, previews, chatId, review, blocked]);
 
   return (
     <div
@@ -509,7 +534,9 @@ export function Thread({ chatId, messages, previews, fileUrl, onOpenFile, onRetr
     >
       <div className="thread-inner">
         {messages.map((m) =>
-          hideAnswer(m) ? null : m.role === "notice" ? (
+          hideAnswer(m) || notices.get(m.id)?.hidden ? null : notices.has(m.id) ? (
+            <JobEnded key={m.id} job={notices.get(m.id)!.job} />
+          ) : m.role === "notice" ? (
             <SessionNotice key={m.id} message={m} onViewed={onCodingReplyViewed} />
           ) : m.role === "user" ? (
             <div key={m.id} className="row user">
@@ -522,7 +549,8 @@ export function Thread({ chatId, messages, previews, fileUrl, onOpenFile, onRetr
               )}
             </div>
           ) : (
-            <div key={m.id} className="row assistant">
+            <Fragment key={m.id}>
+            <div className="row assistant">
               {m.status === "pending" &&
               previews[m.id] &&
               (previews[m.id].text || previews[m.id].searching || previews[m.id].generating || previews[m.id].activity.length > 0) ? (
@@ -568,8 +596,12 @@ export function Thread({ chatId, messages, previews, fileUrl, onOpenFile, onRetr
                 <p className="mcp-effect-warning" role="alert">The server may have acted. Check it before trying again.</p>
               )}
             </div>
+            {cards(under.get(m.id))}
+            </Fragment>
           ),
         )}
+        {cards(loose)}
+        {openReply && <CodingReply notice={openReply} onViewed={onCodingReplyViewed} onClose={() => setOpenReply(null)} />}
         {/* A review can arrive before the Run's admitted event, and needs no preview text. */}
         {!messages.some((m) => m.id === runId && (m.status !== "pending" || m.mcp_effect_unknown)) && (
           review ? (

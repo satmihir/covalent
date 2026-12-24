@@ -5,6 +5,7 @@ import {
   describe,
   type Chat,
   type CodingStatus,
+  type Job,
   type Message,
   type Model,
   type Preview,
@@ -24,6 +25,7 @@ import { accept } from "./attachments";
 import { Files } from "./Files";
 import { nativeApp, VOICE_ENDED } from "./nativeApp";
 import { touched } from "./fileView";
+import { latest, upsertJob } from "./job";
 import { FolderIcon, Logo, MenuIcon, NewChatIcon, SidebarIcon } from "./icons";
 import { disclosure, McpServers, useMcpNotice } from "./McpServers";
 import { ModelPicker } from "./ModelPicker";
@@ -115,6 +117,9 @@ export function App() {
     updateReads();
   }, [reads]);
   const [messages, setMessages] = useState<Message[]>([]);
+  const [jobs, setJobs] = useState<Job[]>([]);
+  // Cards that changed while a snapshot was on its way are newer than it.
+  const jobEvents = useRef<Job[]>([]);
   // Unsaved widget answers belong to this page session, not the mounted thread.
   const widgetDrafts = useRef(new Map<string, Record<string, string | string[]>>());
   const [draft, setDraft] = useState("");
@@ -280,6 +285,8 @@ export function App() {
       setChatId(id);
       const inFlight = id === null ? undefined : sends.current.get(id);
       setMessages(inFlight ?? []);
+      setJobs([]);
+      jobEvents.current = [];
       setSending(!!inFlight);
       setReadyChat(null);
       setOpenChat(null);
@@ -302,6 +309,7 @@ export function App() {
       try {
         const revision = settingsRevision.current;
         const merge = mergeMcp();
+        const seen = jobEvents.current.length;
         const snapshot = await api.chat(id);
         if (current.current !== id || selection.current !== target) return null;
         if (snapshot.chat.archived_at_ms != null) {
@@ -321,6 +329,7 @@ export function App() {
           const waiting = (sends.current.get(id) ?? []).filter((m) => !known.has(m.id.replace(/^local:/, "")));
           return [...reconcile(snapshot.messages, list, id), ...waiting];
         });
+        setJobs(latest(snapshot.jobs ?? [], jobEvents.current.slice(seen)));
         showPreviews(snapshot.previews);
         if (connected.current && epoch === connectionEpoch.current) setReadyChat(id);
         return snapshot;
@@ -538,6 +547,11 @@ export function App() {
           consent.select(null);
           closeVoiceMode();
           void load(event.chat_id);
+        }
+      } else if (event.type === "job") {
+        if (event.job.chat_id === current.current) {
+          jobEvents.current.push(event.job);
+          setJobs((list) => upsertJob(list, event.job));
         }
       } else if (event.type === "coding_status") {
         void refreshCodingStatus();
@@ -1095,6 +1109,7 @@ export function App() {
           <Thread
             chatId={chatId}
             messages={messages}
+            jobs={jobs}
             previews={previews}
             fileUrl={(path) => (openChat?.workspace && chatId ? api.fileUrl(chatId, path) : api.imageUrl(path))}
             onOpenFile={folder ? openFile : undefined}

@@ -6,12 +6,12 @@ use std::collections::BTreeMap;
 
 pub const PROMPT: &str = "\n\nWhen one ordinary Yes/No conversation answer is useful, use \
     show_confirmation once, after gathering information. Include all context the user must \
-    agree to (including the complete coding read-back when applicable). Do not execute the \
+    agree to. Do not execute the \
     proposed action before their answer. After success finish with exactly the returned \
     fallback_text and wait for the next user message. Ask open-ended questions normally. \
     Requested follow-ups on an existing, already-approved coding session do not need \
     show_confirmation or a new read-back; execute session_send, session_ask, session_status \
-    or session_read directly. New session starts and user-requested stops still need confirmation. \
+    or session_read directly. Neither do session starts and stops the user asks for. \
     This is not a tool approval: never use it for workspace, trust, or permission requests.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]

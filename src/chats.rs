@@ -3,19 +3,24 @@ use crate::coding::{Begun, ChatToolSchema, Ended};
 use crate::confirmation::{self, Source as AnswerSource, Target, Value as AnswerValue};
 use crate::files::Attachment;
 use crate::google::{Google, Signed};
+use crate::jobs::Job;
 use crate::personalization::{Personalization, CLEARED, MESSAGE};
 use crate::store::{Chat, Image, Message, NoticeContext, Store};
 use reagent::session_api::{
     self, ApiError, CommandState, EntryContent, EntryCursor, EventCursor, EventKind, HistoryMode,
-    HostTool, McpApprovalRef, McpConsentApi, McpConsentReceipt, McpConsentRequest, McpDecision,
-    McpHostServer, PlanMode, PreviewCursor, PreviewPage, ReasoningEffort, RunKind, RunRef,
-    RunState, SessionApi, SessionChange, SessionOptions, SessionSnapshot,
+    HostTool, HostToolCall, HostToolOutcome, McpApprovalRef, McpConsentApi, McpConsentReceipt,
+    McpConsentRequest, McpDecision, McpHostServer, PlanMode, PreviewCursor, PreviewPage,
+    ReasoningEffort, RunKind, RunRef, RunState, SessionApi, SessionChange, SessionOptions,
+    SessionSnapshot,
 };
 use serde::Serialize;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 use tokio::sync::broadcast;
 
 /// PROMPT is the instruction every chat Session opens with, in place of re:agent's own.
@@ -69,6 +74,9 @@ const SPOKEN: &str = "The user said this message aloud in voice mode, so it may 
 
 /// MAX_ATTACHMENTS bounds the files one message can bring, and so the note that lists them.
 const MAX_ATTACHMENTS: usize = 10;
+
+/// JOB_EVENTS is how long one wait for coding sessions' events lasts.
+const JOB_EVENTS: Duration = Duration::from_secs(2);
 
 /// HEARD bounds the notice sections within the Session API's 4 KiB note.
 const HEARD: usize = 3000;
@@ -220,6 +228,8 @@ pub enum Event {
     Connections,
     /// McpConsent is an invalidation hint; only the consent endpoint returns review details.
     McpConsent { chat_id: String, pending: bool },
+    /// Job carries one of a chat's job cards each time it changes.
+    Job { job: Job },
     /// CodingStatus tells clients to reload the sidebar's coding status snapshot.
     CodingStatus,
     /// Preview carries reply text the model wrote since the previous preview of that message.
@@ -395,6 +405,8 @@ pub struct Chats {
     /// watching records the exact coding runs admitted by each chat. Lock before the store when
     /// both are needed, so a snapshot can't see a run disappear before its reply is recorded.
     watching: Mutex<HashMap<String, Vec<RunRef>>>,
+    /// following is true once job cards follow what reactor sees.
+    following: AtomicBool,
     live: Mutex<HashMap<String, LiveChat>>,
     /// sends serializes admission per chat and protects the globally unique request IDs.
     sends: Mutex<HashMap<SendKey, Arc<Mutex<()>>>>,
@@ -434,6 +446,7 @@ impl Chats {
             me: me.clone(),
             store: Mutex::new(store),
             watching: Mutex::new(HashMap::new()),
+            following: AtomicBool::new(false),
             live: Mutex::new(HashMap::new()),
             sends: Mutex::new(HashMap::new()),
             titles: Mutex::new(HashSet::new()),
@@ -1981,6 +1994,14 @@ impl Chats {
         let coding = self.coding.for_chat(tool_schema);
         let (me, chat_id) = (self.me.clone(), chat_id.to_owned());
         api.set_host_tools(move |call| {
+            if call.name == "session_send" {
+                let steered = me
+                    .upgrade()
+                    .and_then(|chats| chats.steer(&chat_id, &coding, call));
+                if let Some(outcome) = steered {
+                    return outcome;
+                }
+            }
             let (outcome, begun) = crate::tools::answer(&coding, call);
             if let (Some(begun), Some(chats)) = (begun, me.upgrade()) {
                 chats.watch(&chat_id, begun);
@@ -1990,15 +2011,31 @@ impl Chats {
     }
 
     /// Watch says when this exact coding turn ends in the chat whose tool call issued it.
-    /// A Run the user stopped needs no notice. A restart forgets active watches, not session history.
+    /// A Run the user stopped needs no notice. A restart watches the runs of unended jobs again.
     fn watch(self: &Arc<Self>, chat_id: &str, begun: Begun) {
+        // The run has begun already, so its card and notice do not wait on reactor's events.
+        if let Err(error) = self.follow_jobs() {
+            eprintln!("covalent: follow coding work: {error}");
+        }
         if !self.start_watch(chat_id, &begun.run) {
             return;
         }
+        let job = self
+            .store
+            .lock()
+            .unwrap()
+            .begin_job(chat_id, &begun, now_ms());
+        self.show_jobs(job.map(|job| vec![job]));
         let (chats, chat_id) = (self.clone(), chat_id.to_owned());
         std::thread::spawn(move || {
             let ended = chats.coding.ended(&begun);
-            chats.end_watch(&chat_id, &begun.run, ended);
+            let ended = chats.end_watch(&chat_id, &begun.run, ended);
+            // Asking GitHub about a pull request can take a while, so the ending is shown first.
+            if let Some(job) = ended.filter(|job| job.state != "working") {
+                let git = chats.coding.git(&job.session_id);
+                let job = chats.store.lock().unwrap().set_job_git(&job.id, &git);
+                chats.show_jobs(job.map(Vec::from_iter));
+            }
         });
     }
 
@@ -2017,9 +2054,22 @@ impl Chats {
         true
     }
 
-    pub(crate) fn end_watch(&self, chat_id: &str, run: &RunRef, ended: Option<Ended>) {
+    /// End_watch records how a run ended, None when it was stopped, and returns its job.
+    pub(crate) fn end_watch(
+        &self,
+        chat_id: &str,
+        run: &RunRef,
+        ended: Option<Ended>,
+    ) -> Option<Job> {
         let mut watching = self.watching.lock().unwrap();
-        let notice = ended.and_then(|ended| self.record_notice(chat_id, run, ended));
+        let notice = ended
+            .as_ref()
+            .and_then(|ended| self.record_notice(chat_id, run, ended));
+        let job = self
+            .store
+            .lock()
+            .unwrap()
+            .end_job_run(chat_id, run, ended.as_ref(), now_ms());
         let removed = if let Some(runs) = watching.get_mut(chat_id) {
             let before = runs.len();
             runs.retain(|r| r != run);
@@ -2038,18 +2088,160 @@ impl Chats {
                 messages: vec![message],
             });
         }
+        let job = job.unwrap_or_else(|error| {
+            eprintln!("covalent: record the end of a job in {chat_id}: {error}");
+            None
+        });
+        self.show_jobs(Ok(Vec::from_iter(job.clone())));
         if removed || has_reply {
             let _ = self.events.send(Event::CodingStatus);
+        }
+        job
+    }
+
+    /// Show_jobs sends changed cards to every open page.
+    fn show_jobs(&self, jobs: rusqlite::Result<Vec<Job>>) {
+        match jobs {
+            Ok(jobs) => {
+                for job in jobs {
+                    let _ = self.events.send(Event::Job { job });
+                }
+            }
+            Err(error) => eprintln!("covalent: update a job's card: {error}"),
+        }
+    }
+
+    /// Jobs returns a chat's job cards, oldest first.
+    pub fn jobs(&self, chat_id: &str) -> Result<Vec<Job>, Failure> {
+        Ok(self.store.lock().unwrap().jobs(chat_id)?)
+    }
+
+    /// Stop_job stops the session a card's work is in, as its Stop button asks, and returns
+    /// once its process has ended.
+    pub fn stop_job(&self, chat_id: &str, id: &str) -> Result<(), Failure> {
+        let job = self.store.lock().unwrap().job(id)?;
+        let job = job
+            .filter(|job| job.chat_id == chat_id)
+            .ok_or_else(|| Failure::new(404, "not_found", "no such job"))?;
+        if job.state == "working" {
+            self.coding
+                .stop(&job.session_id)
+                .map_err(|message| Failure::new(409, "not_stopped", message))?;
+        }
+        Ok(())
+    }
+
+    /// Steer gives a message to the turn this chat's job is in, or returns None when there is
+    /// no such turn and the message needs one of its own.
+    fn steer(
+        &self,
+        chat_id: &str,
+        coding: &crate::coding::Coding,
+        call: &HostToolCall,
+    ) -> Option<HostToolOutcome> {
+        let text = |key: &str| call.arguments[key].as_str().unwrap_or("").trim();
+        let message = text("message");
+        if message.is_empty() {
+            return None;
+        }
+        let id = coding.session_id(text("session")).ok()?;
+        let working = self.store.lock().unwrap().working_job_runs().ok()?;
+        // Turns are listed in the order they were given, so the first is the one in progress.
+        let begun = working
+            .into_iter()
+            .find(|w| w.chat_id == chat_id && w.begun.run.session.session_id == id)?
+            .begun;
+        let outcome = |ok, message: String, data| HostToolOutcome { ok, message, data };
+        match coding.steer(&begun.run, message) {
+            Ok(None) => None,
+            Ok(Some(())) => Some(outcome(
+                true,
+                String::new(),
+                json!({"name": begun.name, "backend": begun.backend, "session_id": id, "state": "working",
+                    "viewable": coding.attachable(&id).is_some(),
+                    "delivery": "It reads this in its current turn, once the tool calls it is making finish."}),
+            )),
+            Err(message) => Some(outcome(false, message, Value::Null)),
+        }
+    }
+
+    /// Follow_jobs keeps job cards current from now on: it takes the sessions' own reports,
+    /// watches again the runs a restart left unended, and follows reactor's events.
+    pub fn follow_jobs(self: &Arc<Self>) -> Result<(), String> {
+        let reactor = self.coding.reactor()?;
+        if self.following.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let me = Arc::downgrade(self);
+        let taken = reactor.on_tool(move |call| {
+            let result = crate::jobs::report(&call.name, &call.arguments);
+            crate::jobs::answer(result.map(|report| {
+                if let Some(chats) = me.upgrade() {
+                    let jobs = chats
+                        .store
+                        .lock()
+                        .unwrap()
+                        .job_report(&call.session, &report);
+                    chats.show_jobs(jobs);
+                }
+            }))
+        });
+        if let Err(error) = taken {
+            eprintln!("covalent: coding sessions cannot report: {}", error.message);
+        }
+        let left = self.store.lock().unwrap().working_job_runs();
+        for working in left.map_err(|e| e.to_string())? {
+            self.watch(&working.chat_id, working.begun);
+        }
+        let me = Arc::downgrade(self);
+        std::thread::spawn(move || {
+            while let Some(chats) = me.upgrade() {
+                let cursor = chats.store.lock().unwrap().job_cursor().unwrap_or(0);
+                drop(chats);
+                let events = reactor.events(cursor, &reactor::Labels::new(), JOB_EVENTS);
+                let Some(chats) = me.upgrade() else { return };
+                match events {
+                    Ok(events) => chats.show_actions(&events),
+                    Err(error) => {
+                        eprintln!("covalent: follow coding work: {}", error.message);
+                        std::thread::sleep(JOB_EVENTS);
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// Show_actions puts the latest tool call of each run on its job's card.
+    fn show_actions(&self, events: &[reactor::Event]) {
+        let Some(last) = events.last() else { return };
+        let mut actions: HashMap<&str, String> = HashMap::new();
+        for event in events.iter().filter(|event| event.kind == "tool_call") {
+            let text = |key: &str| event.payload[key].as_str();
+            if let (Some(run), Some(name), Some(args)) =
+                (text("run"), text("name"), text("arguments"))
+            {
+                if let Some(action) = crate::jobs::action(name, args) {
+                    actions.insert(run, action);
+                }
+            }
+        }
+        let store = self.store.lock().unwrap();
+        for (run, action) in actions {
+            self.show_jobs(store.set_job_action(run, &action));
+        }
+        if let Err(error) = store.set_job_cursor(last.seq) {
+            eprintln!("covalent: follow coding work: {error}");
         }
     }
 
     /// Record_notice saves an observation whose row is still a notice, not a reply.
-    fn record_notice(&self, chat_id: &str, run: &RunRef, ended: Ended) -> Option<Message> {
+    fn record_notice(&self, chat_id: &str, run: &RunRef, ended: &Ended) -> Option<Message> {
         let message = Message {
             id: reagent::types::new_id(),
             chat_id: chat_id.into(),
             role: "notice".into(),
-            text: ended.text,
+            text: ended.text.clone(),
             status: "complete".into(),
             reason: None,
             created_at_ms: now_ms(),
@@ -2777,6 +2969,10 @@ fn chat_tool_schema(tools: &[HostTool]) -> ChatToolSchema {
         return ChatToolSchema::Unknown;
     };
     let base = ["repo", "name", "task", "model", "effort"];
+    // Chats from before job cards could not name one.
+    let titled = properties
+        .get("title")
+        .is_some_and(|title| title["type"] == "string");
     if starts.next().is_some()
         || tool.read_only
         || !schema.as_object().is_some_and(|schema| schema.len() == 4)
@@ -2803,7 +2999,7 @@ fn chat_tool_schema(tools: &[HostTool]) -> ChatToolSchema {
     match properties.get("backend") {
         None if properties.len() == base.len() && requires(&base) => ChatToolSchema::Legacy,
         Some(backend)
-            if properties.len() == base.len() + 1
+            if properties.len() == base.len() + 1 + usize::from(titled)
                 // Some saved chats required explicit model and effort; new ones allow CLI defaults.
                 && (requires(&base) || requires(&base[..3]))
                 && backend.as_object().is_some_and(|property| {
@@ -2914,7 +3110,193 @@ pub fn now_ms() -> i64 {
 mod tests {
     use super::*;
     include!("confirmation_chat_tests.rs");
-    use serde_json::{json, Value};
+
+    /// A job's card follows it from the reply that started it to its ending, through guidance
+    /// given mid-turn, the session's own reports and a restart of Covalent.
+    #[test]
+    fn a_job_card_follows_its_work_through_steering_reports_and_a_restart() {
+        use crate::coding::tests::{coding, eventually, isolated};
+
+        let Some(root) = isolated(
+            "chats::tests::a_job_card_follows_its_work_through_steering_reports_and_a_restart",
+        ) else {
+            return;
+        };
+        let coding = coding(&root);
+        let open = |file: &str| {
+            let launch = Launch {
+                model: Some("gpt-6.1-sol".into()),
+                effort: Some("low".into()),
+                title_model: None,
+                title_effort: None,
+                scripted: None,
+                data: coding.data.clone(),
+                images: false,
+                mcp_servers: vec![],
+                google: None,
+            };
+            let store = Store::open(&root.join(file)).unwrap();
+            Chats::with_coding(store, launch, coding.clone())
+        };
+        let chats = open("covalent.db");
+        let chat = chats.create(None, None).unwrap().id;
+        let send = |prompt: &str| {
+            chats.send(&chat, prompt, prompt, false, &[]).unwrap();
+            eventually("the chat's reply", || {
+                let rows = chats.get(&chat).unwrap().1;
+                rows.iter().all(|m| m.status != "pending")
+            });
+        };
+        let jobs = || chats.jobs(&chat).unwrap();
+        let notices = || {
+            let rows = chats.get(&chat).unwrap().1;
+            rows.iter().filter(|m| m.role == "notice").count()
+        };
+
+        send("START_TEST_SESSION");
+        eventually("the first job to end", || {
+            jobs()
+                .iter()
+                .all(|j| j.state == "finished" && j.git.is_some())
+        });
+        let first = jobs().remove(0);
+        let rows = chats.get(&chat).unwrap().1;
+        let reply = rows.iter().find(|m| m.role == "assistant").unwrap();
+        assert_eq!(first.message_id.as_ref(), Some(&reply.id));
+        assert_eq!(
+            (first.name.as_str(), first.repo.as_str()),
+            ("fix-it", "me/proj")
+        );
+        assert_eq!(first.title, "first");
+        assert_eq!(first.note.as_deref(), Some("Done."));
+        assert!(first.has_reply);
+        assert_eq!(first.git.as_ref().unwrap()["branch"], "fix-it");
+
+        // Work asked for after the ending is a new job; guidance given while it works is not,
+        // and reaches the turn in progress.
+        send("HOLD_TEST_SESSION");
+        eventually("the session to work", || {
+            coding.status("fix-it").unwrap()["state"] == "working"
+        });
+        send("SEND_TEST_SESSION");
+        assert_eq!(jobs().len(), 2);
+        assert_eq!(jobs()[1].state, "working");
+        std::fs::write(root.join("release-held-model"), "").unwrap();
+        eventually("the steered job to end", || jobs()[1].state == "finished");
+        let history = coding.read("fix-it", None).unwrap()["history"].to_string();
+        assert!(history.contains("user: SECOND_TEST_TURN"), "{history}");
+        assert_eq!(notices(), 2, "the guidance had no turn of its own");
+        assert_eq!(jobs()[0], first);
+
+        // Another Covalent opens the store as it was while a turn worked.
+        std::fs::remove_file(root.join("release-held-model")).unwrap();
+        let (_, begun) = coding
+            .start("me/proj", "report", "REPORT_ME", "gpt-6.1-sol", "high")
+            .unwrap();
+        chats.watch(&chat, begun);
+        eventually("the session's update", || {
+            jobs()[2].doing.as_deref() == Some("Measuring")
+        });
+        assert_eq!((jobs()[2].done, jobs()[2].total), (Some(1), Some(3)));
+        let copy = root.join("copy.db");
+        let store = rusqlite::Connection::open(root.join("covalent.db")).unwrap();
+        store
+            .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+            .unwrap();
+        let again = open("copy.db");
+        assert_eq!(again.jobs(&chat).unwrap()[2].state, "working");
+        again.follow_jobs().unwrap();
+        assert!(again.coding_status().unwrap()[&chat].active);
+        std::fs::write(root.join("release-held-model"), "").unwrap();
+        eventually("the restarted Covalent to see the ending", || {
+            again.jobs(&chat).unwrap()[2].state == "finished"
+        });
+        let job = again.jobs(&chat).unwrap().remove(2);
+        assert_eq!(job.result.as_deref(), Some("Starts twice as fast"));
+        assert_eq!(job.evidence.as_deref(), Some("2.1 s before, 1.0 s after"));
+
+        // The card's Stop ends the work at once and leaves no notice.
+        std::fs::remove_file(root.join("release-held-model")).unwrap();
+        let (_, begun) = coding
+            .start("me/proj", "stop-me", "HOLD_ME", "gpt-6.1-sol", "high")
+            .unwrap();
+        chats.watch(&chat, begun);
+        let job = jobs().remove(3);
+        assert_eq!(chats.stop_job("other", &job.id).unwrap_err().status, 404);
+        chats.stop_job(&chat, &job.id).unwrap();
+        eventually("the job to stop", || jobs()[3].state == "stopped");
+        assert_eq!(jobs()[3].notice_id, None);
+        chats.stop_job(&chat, &job.id).unwrap();
+        eventually("the sessions' processes to exit", || {
+            let saved = reagent::session_api::saved_sessions().unwrap();
+            saved.iter().all(|s| s.origin == "covalent" || !s.open)
+        });
+    }
+
+    /// Claude Code's work has the same card, and guidance reaches its turn in progress.
+    #[test]
+    fn a_claude_code_job_has_a_card_and_takes_guidance_mid_turn() {
+        use crate::coding::tests::{coding, eventually, isolated};
+
+        let Some(root) =
+            isolated("chats::tests::a_claude_code_job_has_a_card_and_takes_guidance_mid_turn")
+        else {
+            return;
+        };
+        let coding = coding(&root);
+        let launch = Launch {
+            model: Some("gpt-6.1-sol".into()),
+            effort: Some("low".into()),
+            title_model: None,
+            title_effort: None,
+            scripted: None,
+            data: coding.data.clone(),
+            images: false,
+            mcp_servers: vec![],
+            google: None,
+        };
+        let store = Store::open(&root.join("covalent.db")).unwrap();
+        let chats = Chats::with_coding(store, launch, coding.clone());
+        let chat = chats.create(None, None).unwrap().id;
+        let other = chats.create(None, None).unwrap().id;
+        let (_, begun) = coding
+            .start_claude(
+                ("me/proj", "ship-it", "HOLD_ME", "Ship it"),
+                "",
+                "",
+                &Default::default(),
+            )
+            .unwrap();
+        chats.watch(&chat, begun);
+        eventually("the session to work", || {
+            coding.status("ship-it").unwrap()["state"] == "working"
+        });
+        let job = || chats.jobs(&chat).unwrap().remove(0);
+        assert_eq!(
+            (job().title.as_str(), job().state.as_str()),
+            ("Ship it", "working")
+        );
+
+        let call = HostToolCall {
+            name: "session_send".into(),
+            arguments: json!({"session": "ship-it", "message": "Keep it small"}),
+            cancelled: Default::default(),
+        };
+        assert!(chats.steer(&other, &coding, &call).is_none());
+        let told = chats.steer(&chat, &coding, &call).unwrap();
+        assert!(told.ok, "{}", told.message);
+        eventually("the job to end", || job().state == "finished");
+        assert_eq!(chats.jobs(&chat).unwrap().len(), 1);
+        assert_eq!(job().note.as_deref(), Some("Done."));
+        assert_eq!(job().backend, "claude-code");
+        // With its turn over, the same message needs a turn of its own.
+        assert!(chats.steer(&chat, &coding, &call).is_none());
+        coding.stop("ship-it").ok();
+        eventually("the sessions' processes to exit", || {
+            let saved = reagent::session_api::saved_sessions().unwrap();
+            saved.iter().all(|s| s.origin == "covalent" || !s.open)
+        });
+    }
 
     #[test]
     fn mcp_guidance_reaches_only_chats_with_selected_servers() {
@@ -3104,13 +3486,23 @@ mod tests {
             json!(["repo", "name", "task", "model", "effort"]);
         assert_eq!(schema(&ambiguous), ChatToolSchema::Native);
 
+        // Chats from before job cards declared the same start without a title.
+        let mut untitled = ambiguous.clone();
+        untitled["host_tools"][0]["input_schema"]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("title");
+        assert_eq!(schema(&untitled), ChatToolSchema::Native);
+
         // A missing marker can also be an unknown shape. Only the old required fields
         // and closed property set positively identify a legacy declaration.
         let mut legacy = start.clone();
-        legacy["input_schema"]["properties"]
-            .as_object_mut()
-            .unwrap()
-            .remove("backend");
+        for later in ["backend", "title"] {
+            legacy["input_schema"]["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove(later);
+        }
         ambiguous["host_tools"] = json!([legacy]);
         assert_eq!(schema(&ambiguous), ChatToolSchema::Unknown);
         ambiguous["host_tools"][0]["input_schema"]["required"] =
@@ -3130,7 +3522,12 @@ mod tests {
         };
         let coding = coding(&root);
         let (start, _) = coding
-            .start_claude("me/proj", "ship-it", "HOLD_ME", "", "", &Default::default())
+            .start_claude(
+                ("me/proj", "ship-it", "HOLD_ME", ""),
+                "",
+                "",
+                &Default::default(),
+            )
             .unwrap();
         let native_id = start["session_id"].as_str().unwrap();
         let native_state = || coding.status(native_id).unwrap()["state"].clone();
@@ -3329,7 +3726,12 @@ mod tests {
         };
         let coding = coding(&root);
         let (started, _) = coding
-            .start_claude("me/proj", "ship-it", "HOLD_ME", "", "", &Default::default())
+            .start_claude(
+                ("me/proj", "ship-it", "HOLD_ME", ""),
+                "",
+                "",
+                &Default::default(),
+            )
             .unwrap();
         let native_id = started["session_id"].as_str().unwrap();
         let native_state = || coding.status(native_id).unwrap()["state"].clone();
