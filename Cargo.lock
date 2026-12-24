@@ -257,6 +257,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "distill",
  "futures-util",
  "http-body-util",
  "reactor",
@@ -337,6 +338,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "distill"
+version = "0.1.0"
+source = "git+https://github.com/satmihir/distill?rev=ca2821ff0de6eacf57d6138adc247693dbb82ac0#ca2821ff0de6eacf57d6138adc247693dbb82ac0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

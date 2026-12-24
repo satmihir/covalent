@@ -303,10 +303,46 @@ than as Covalent's rules. A chat is told once per change, new or already open:
 the text stays in its history, so later turns neither repeat it nor disturb the
 provider's cached prompt. Clearing every field tells each chat, once, to
 disregard the earlier personalization. Empty fields add nothing, title requests
-never see them, and the free text fields are capped at 4000 bytes each. If
-re:agent compacts a very long chat automatically, the personalization survives
-only as its summary keeps it. After recovery from an interrupted reply, Covalent
-sends the current personalization again.
+never see them, and the free text fields are capped at 4000 bytes each. When a
+very long chat is summarized, by re:agent on its own or to recover from an
+interrupted reply, Covalent sends the current personalization again with your
+next message.
+
+## Memory
+
+A chat can pin a fact about you with its `remember` tool, and every other chat
+then knows it. The bar is high, because the facts go into every chat: they take
+at most 4096 bytes together, and a full memory takes a new one only in place of
+an old one. A chat saves without asking. Its reply shows what it saved, with
+Undo, which also brings back a fact the new one replaced.
+
+Memory, at the bottom of the sidebar, lists the facts and lets you edit and
+delete them. They reach a chat the way personalization does, once per change,
+so a chat that read a fact is told when it is gone. Chats opened before this
+feature are told the facts but cannot save any, as a chat's tools are fixed when
+it opens.
+
+A chat can also search what was said in all other chats with its `search_memory`
+tool. Chats from before this feature can be found, but cannot search.
+
+There are two ways to forget, and neither can be undone:
+
+- **Forget what was said.** Memory searches past messages too, and forgets the
+  ones you pick: no chat finds them again. They stay readable in their own chat.
+  Deleting a pinned fact searches for the messages it may have come from.
+- **Delete a chat,** from its menu in the sidebar. This erases its messages,
+  files, re:agent Session and traces. Facts it pinned stay until you delete
+  them in Memory. What another chat found in it stays in that
+  chat, as do previews of its pictures in re:agent's shared cache, and copies in
+  your backups. A chat that is replying has to finish first.
+
+After each reply, the title model also reads your message for lasting facts and
+collects evidence for them, such as the days you mentioned them on. This is one
+more small request per message, and nothing is pinned by it yet. The command
+`covalent candidates` prints the facts and what would be pinned.
+
+All of it is in `memory/` in Covalent's data folder, kept by
+[Distill](https://github.com/satmihir/distill).
 
 ## Web search
 
@@ -369,10 +405,15 @@ progress finish as text. Pauses are found in the browser by a speech detector
 serves itself under `/vad/`; voice mode loads them the first time it opens.
 Use headphones if the reply's sound makes it stop itself.
 
-While voice mode is open it keeps the screen on, where the browser allows it,
-so a phone does not lock mid-conversation. If the microphone is taken away (the
-phone locks anyway, another app comes to the front, or a call comes in), voice
-mode pauses and says so; tap the circle to start it again.
+The native iPhone app keeps the screen on during an active voice conversation
+in the foreground, including quiet gaps. Ending voice mode restores normal
+Auto-Lock. You can still lock the phone manually, and background voice behavior
+is unchanged.
+
+In a browser, voice mode keeps the screen on where the browser allows it. If
+the microphone is taken away (the phone locks anyway, another app comes to the
+front, or a call comes in), voice mode pauses and says so; tap the circle to
+start it again.
 
 Voice sends recordings, and the text of each reply read aloud, to OpenAI, also
 in chats whose model is Claude. It is billed to the API key, apart from any

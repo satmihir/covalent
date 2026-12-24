@@ -81,7 +81,15 @@ export type Action = {
   /** session is the re:agent coding Session a session_start or session_send reached, whose
    *  live view this row links to. Absent for other tools, other backends and older rows. */
   session?: string;
+  /** memory is the ID of the fact a remember call pinned, for its Undo. */
+  memory?: string;
 };
+
+/** Fact is one thing pinned for every chat; at_ms is when it was saved or last edited. */
+export type Fact = { id: string; text: string; at_ms: number };
+
+/** Said is a message that a search of every chat found; date is its day, as YYYY-MM-DD. */
+export type Said = { id: string; chat_id: string; chat: string | null; date: string; speaker: "user" | "assistant"; text: string };
 
 /** Attachment is a file the user sent with a message, saved in the chat's folder. */
 export type Attachment = { path: string; size: number };
@@ -203,8 +211,11 @@ export type ServerEvent =
   | PreviewEvent
   | { type: "activity"; chat_id: string; message_id: string; activity: Action[] }
   | { type: "archived"; chat_id: string }
+  | { type: "deleted"; chat_id: string }
   | { type: "coding_status" }
   | { type: "job"; job: Job }
+  /** memory says the pinned facts changed. */
+  | { type: "memory" }
   /** connections says the servers chats can have changed. */
   | { type: "connections" }
   | { type: "mcp_servers"; chat_id: string; mcp_disabled: string[] }
@@ -324,6 +335,15 @@ export const api = {
     request<{ personalization: Personalization }>("PUT", "/api/personalization", fields).then(
       (d) => d.personalization,
     ),
+  memory: () => request<{ facts: Fact[] }>("GET", "/api/memory").then((d) => d.facts),
+  editFact: (id: string, text: string) => request<unknown>("PUT", `/api/memory/${id}`, { text }),
+  /** forgetFact deletes a fact and the one it replaced. */
+  forgetFact: (id: string) => request<unknown>("DELETE", `/api/memory/${id}`),
+  /** undoFact takes back the saving of a fact, and brings back the one it replaced. */
+  undoFact: (id: string) => request<unknown>("POST", `/api/memory/${id}/undo`),
+  searchHistory: (query: string) => request<{ results: Said[] }>("POST", "/api/history/search", { query }).then((d) => d.results),
+  /** forgetMessages keeps messages from ever being found again; their chats still show them. */
+  forgetMessages: (ids: string[]) => request<unknown>("POST", "/api/history/forget", { ids }),
   connections: () => request<{ google: GoogleConnection }>("GET", "/api/connections").then((d) => d.google),
   /** connectGoogle starts a sign-in and returns the Google page to open. */
   connectGoogle: (services: string[]) =>
@@ -336,6 +356,8 @@ export const api = {
     request<{ chat: Chat }>("POST", `/api/chats/${id}/mcp-servers`, { server, enabled }).then((d) => d.chat),
   switchModel: (id: string, model: string, effort: string) =>
     request<{ chat: Chat }>("POST", `/api/chats/${id}/model`, { model, effort }).then((d) => d.chat),
+  /** deleteChat erases a chat for good. */
+  deleteChat: (id: string) => request<object>("DELETE", `/api/chats/${id}`),
   archive: (id: string) => request<object>("POST", `/api/chats/${id}/archive`),
   /** send posts a message, naming files already uploaded; a spoken one asks for a reply meant
    *  to be heard. */

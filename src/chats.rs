@@ -17,7 +17,8 @@ use crate::confirmation::{self, Source as AnswerSource, Target, Value as AnswerV
 use crate::files::Attachment;
 use crate::google::{Google, Signed};
 use crate::jobs::Job;
-use crate::personalization::{Personalization, CLEARED, MESSAGE};
+use crate::memory::Memory;
+use crate::personalization::{told, Personalization, CLEARED, MESSAGE};
 use crate::store::{Chat, Image, Message, NoticeContext, Store};
 use reagent::session_api::{
     self, ApiError, CommandState, EntryContent, EntryCursor, EventCursor, EventKind, HistoryMode,
@@ -225,6 +226,19 @@ impl Launch {
     }
 }
 
+/// Said is a message that a search found, with the title of its chat.
+#[derive(Clone, Debug, Serialize)]
+pub struct Said {
+    pub id: String,
+    pub chat_id: String,
+    pub chat: Option<String>,
+    /// date is the day it was said, as YYYY-MM-DD.
+    pub date: String,
+    /// speaker is `user` or `assistant`.
+    pub speaker: &'static str,
+    pub text: String,
+}
+
 /// Event is one change the browser hears about over server-sent events.
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -247,6 +261,10 @@ pub enum Event {
     McpConsent { chat_id: String, pending: bool },
     /// Job carries one of a chat's job cards each time it changes.
     Job { job: Job },
+    /// Deleted removes a chat for good from every open page.
+    Deleted { chat_id: String },
+    /// Memory tells clients that the pinned facts changed.
+    Memory,
     /// CodingStatus tells clients to reload the sidebar's coding status snapshot.
     CodingStatus,
     /// Preview carries reply text the model wrote since the previous preview of that message.
@@ -444,6 +462,7 @@ pub struct Chats {
     previews: Mutex<HashMap<String, (String, Preview)>>,
     events: broadcast::Sender<Event>,
     launch: Launch,
+    memory: Memory,
     /// coding answers the coding tools' calls from every chat.
     coding: crate::coding::Coding,
     push: Arc<crate::push::Push>,
@@ -463,7 +482,7 @@ impl Chats {
         launch: Launch,
         coding: crate::coding::Coding,
     ) -> Arc<Self> {
-        Arc::new_cyclic(|me| Self {
+        let chats = Arc::new_cyclic(|me| Self {
             me: me.clone(),
             store: Mutex::new(store),
             watching: Mutex::new(HashMap::new()),
@@ -484,8 +503,21 @@ impl Chats {
             events: broadcast::channel(1024).0,
             coding,
             push: crate::push::Push::new(launch.data.clone()),
+            memory: Memory::open(&launch.data),
             launch,
-        })
+        });
+        // Chats from before they could be searched, and what a crash kept from being added.
+        chats.keep(None);
+        chats
+    }
+
+    /// Keep lets one chat, or every chat, be searched as far as it has come.
+    fn keep(&self, chat_id: Option<&str>) {
+        let turns = self.store.lock().unwrap().turns(chat_id);
+        match turns {
+            Ok(turns) => self.memory.keep(&turns),
+            Err(error) => eprintln!("covalent: keep a chat for searching: {error}"),
+        }
     }
 
     /// Coding is how these chats reach coding Sessions.
@@ -891,6 +923,56 @@ impl Chats {
             }
         }
         let _ = self.events.send(Event::Archived {
+            chat_id: chat_id.into(),
+        });
+        let _ = self.events.send(Event::CodingStatus);
+        Ok(())
+    }
+
+    /// Delete erases an idle chat: its messages, folder, Session and traces, and what searches
+    /// find of it. Its database rows go last, so that one cut short can be asked for again.
+    pub fn delete(&self, chat_id: &str) -> Result<(), Failure> {
+        let gate = self.chat_gate(chat_id);
+        let _admission = gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let (chat, messages) = self.get(chat_id)?;
+        let busy = |message: &str| Failure::new(409, "busy", message);
+        if messages.iter().any(|m| m.status == "pending") {
+            return Err(busy("Stop the reply before deleting this chat."));
+        }
+        if self.watching.lock().unwrap().contains_key(chat_id) {
+            let message = "Stop this chat's coding work, or let it finish, before deleting it.";
+            return Err(busy(message));
+        }
+        if self.titles.lock().unwrap().contains(chat_id) {
+            let message = "This chat is still being named. Try again in a moment.";
+            return Err(busy(message));
+        }
+        let opening = self.live.lock().unwrap().remove(chat_id);
+        if let Some(opening) = opening {
+            opening.close()?;
+        }
+        let ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
+        self.memory.forget_turns(&ids)?;
+        let said: Vec<String> = messages
+            .iter()
+            .filter(|m| m.role == "user" && !m.text.trim().is_empty())
+            .map(|m| m.text.clone())
+            .collect();
+        let helpers = [TITLE_PROMPT, crate::widget_voice::PROMPT, distill::OBSERVE];
+        let mut erased = crate::erase::session(chat_id, chat.created_at_ms, &said, &helpers);
+        match self.launch.workspace(&chat) {
+            Some(folder) => erased = erased.and_then(|()| crate::erase::remove(&folder)),
+            None => {
+                for image in messages.iter().flat_map(|m| &m.images) {
+                    if let Some(name) = image_name(&image.name) {
+                        let _ = std::fs::remove_file(self.launch.data.join("images").join(name));
+                    }
+                }
+            }
+        }
+        erased.map_err(|message| Failure::new(500, "not_deleted", message))?;
+        self.store.lock().unwrap().delete_chat(chat_id)?;
+        let _ = self.events.send(Event::Deleted {
             chat_id: chat_id.into(),
         });
         let _ = self.events.send(Event::CodingStatus);
@@ -1403,7 +1485,7 @@ impl Chats {
         // prefix stays put. It can be longer than re:agent allows a note to be.
         let (personal, sent, note, offered) = {
             let store = self.store.lock().unwrap();
-            let personal = store.personalization()?.context();
+            let personal = told(&store.personalization()?, self.memory.context());
             let pending = store
                 .personalization_pending(chat_id)?
                 .into_iter()
@@ -1745,6 +1827,130 @@ impl Chats {
         Ok(p)
     }
 
+    /// Memory lists the facts pinned for every chat.
+    pub fn memory(&self) -> Result<Vec<distill::Fact>, Failure> {
+        self.memory.list()
+    }
+
+    /// Edit_memory changes a pinned fact's text.
+    pub fn edit_memory(&self, id: &str, text: &str) -> Result<(), Failure> {
+        self.memory.edit(id, text, now_ms())?;
+        let _ = self.events.send(Event::Memory);
+        Ok(())
+    }
+
+    /// Forget removes a pinned fact; a chat that already read it is told so with its next message.
+    pub fn forget(&self, id: &str) -> Result<(), Failure> {
+        self.memory.remove(id)?;
+        let _ = self.events.send(Event::Memory);
+        Ok(())
+    }
+
+    /// Undo_memory takes back what a chat pinned, and brings back the fact it replaced.
+    pub fn undo_memory(&self, id: &str) -> Result<(), Failure> {
+        self.memory.undo(id)?;
+        let _ = self.events.send(Event::Memory);
+        Ok(())
+    }
+
+    /// Remember answers a chat's `remember` call, noting the reply that made it.
+    fn remember(&self, chat_id: &str, call: &HostToolCall) -> HostToolOutcome {
+        let turn = self.store.lock().unwrap().replying(chat_id);
+        let source = distill::Source {
+            session: chat_id.into(),
+            turn: turn.unwrap_or(None),
+        };
+        let outcome = self.memory.answer(call, source, now_ms());
+        if outcome.ok {
+            let _ = self.events.send(Event::Memory);
+        }
+        outcome
+    }
+
+    /// Search_memory finds what was said about something in every chat, for the Memory screen.
+    pub fn search_memory(&self, query: &str) -> Result<Vec<Said>, Failure> {
+        self.said(distill::Search {
+            query,
+            since_ms: None,
+            until_ms: None,
+            except: None,
+            limit: 50,
+        })
+    }
+
+    /// Forget_turns takes messages out of what searches find. The chats still show them.
+    pub fn forget_turns(&self, ids: &[String]) -> Result<usize, Failure> {
+        self.memory.forget_turns(ids)
+    }
+
+    fn said(&self, search: distill::Search) -> Result<Vec<Said>, Failure> {
+        let found = crate::memory::fitted(self.memory.search(&search)?, search.query);
+        let store = self.store.lock().unwrap();
+        found
+            .into_iter()
+            .map(|found| {
+                let turn = found.turn;
+                Ok(Said {
+                    chat: store.chat(&turn.session)?.and_then(|chat| chat.title),
+                    date: store.day(turn.at_ms)?,
+                    speaker: crate::memory::speaker(turn.role),
+                    chat_id: turn.session,
+                    id: turn.id,
+                    text: turn.text,
+                })
+            })
+            .collect()
+    }
+
+    /// Look_back answers a chat's `search_memory` call from the other chats.
+    fn look_back(&self, chat_id: &str, call: &HostToolCall) -> HostToolOutcome {
+        let argument = |name: &str| {
+            let value = call.arguments[name].as_str().map(str::trim);
+            value.filter(|value| !value.is_empty())
+        };
+        let day = |name: &str, after: bool| match argument(name) {
+            None => Ok(None),
+            Some(day) => match self.store.lock().unwrap().day_start(day, after)? {
+                Some(ms) => Ok(Some(ms - i64::from(after))),
+                None => Err(Failure::new(
+                    400,
+                    "invalid_argument",
+                    format!("{name} must be a day written YYYY-MM-DD"),
+                )),
+            },
+        };
+        let found = (|| {
+            self.said(distill::Search {
+                query: argument("query").unwrap_or_default(),
+                since_ms: day("since", false)?,
+                until_ms: day("until", true)?,
+                except: Some(chat_id),
+                limit: 20,
+            })
+        })();
+        match found {
+            Ok(found) => {
+                let results: Vec<_> = found
+                    .iter()
+                    .map(|said| {
+                        serde_json::json!({"date": said.date, "speaker": said.speaker,
+                            "chat": said.chat, "text": said.text})
+                    })
+                    .collect();
+                HostToolOutcome {
+                    ok: true,
+                    message: String::new(),
+                    data: serde_json::json!({ "results": results }),
+                }
+            }
+            Err(error) => HostToolOutcome {
+                ok: false,
+                message: error.message,
+                data: serde_json::Value::Null,
+            },
+        }
+    }
+
     /// Upload saves a file the user is about to send into the chat's folder.
     pub fn upload(&self, chat_id: &str, name: &str, bytes: &[u8]) -> Result<Attachment, Failure> {
         let chat = self
@@ -2056,6 +2262,16 @@ impl Chats {
                         data: Value::Null,
                     },
                 };
+            }
+            if call.name == crate::memory::REMEMBER {
+                if let Some(chats) = me.upgrade() {
+                    return chats.remember(&chat_id, call);
+                }
+            }
+            if call.name == crate::memory::SEARCH {
+                if let Some(chats) = me.upgrade() {
+                    return chats.look_back(&chat_id, call);
+                }
             }
             if call.name == "session_send" {
                 let steered = me
@@ -2610,6 +2826,23 @@ impl Chats {
             }
             Err(error) => eprintln!("covalent: record reply {}: {error}", run.run_id),
         }
+        drop(store);
+        self.keep(Some(chat_id));
+        self.gather(chat_id, &run.run_id);
+    }
+
+    /// Gather reads what the user said before a reply for evidence, in the background.
+    fn gather(self: &Arc<Self>, chat_id: &str, reply_id: &str) {
+        let turns = self.store.lock().unwrap().turns(Some(chat_id));
+        let turns = turns.unwrap_or_default();
+        let said = turns
+            .into_iter()
+            .take_while(|turn| turn.id != reply_id)
+            .filter(|turn| turn.role == distill::Role::User)
+            .last();
+        let Some(turn) = said else { return };
+        let chats = self.clone();
+        std::thread::spawn(move || crate::evidence::gather(&chats.launch, &chats.memory, &turn));
     }
 
     /// Preview records a pending reply's new text and announces it under the same lock,
@@ -2672,6 +2905,17 @@ impl Chats {
             let (ended, added) = match api.read_events(events.clone(), 100, wait, None) {
                 Ok(page) => {
                     events = page.next_cursor;
+                    // A summary may leave out what the chat was told about the user, so the next
+                    // message says it again. This Run's own message comes after the summary.
+                    let summarized = page.events.iter().any(|e| {
+                        matches!(&e.change, EventKind::PreTurnCompaction { run: r, status, .. } if r == run && status == "completed")
+                    });
+                    if summarized {
+                        let store = self.store.lock().unwrap();
+                        if let Err(error) = store.invalidate_personalization(chat_id) {
+                            eprintln!("covalent: tell {chat_id} about the user again: {error}");
+                        }
+                    }
                     let ended = page.end_of_opening || page.events.iter().any(|e| {
                         matches!(&e.change, EventKind::RunChanged { run: r, state: RunState::Terminal, .. } if r == run)
                     });

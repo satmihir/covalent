@@ -49,7 +49,11 @@ type Props = {
   mcpConsent: McpConsentView;
   onMcpDecision: (review: McpReview, decision: McpDecision) => void;
   onMcpRetry: (attempt: NonNullable<McpConsentView["attempt"]>) => void;
+  memory: Pinned;
 };
+
+/** Pinned says which facts are still in memory, null until that is known, and takes one back. */
+type Pinned = { ids: Set<string> | null; onUndo: (id: string) => void };
 
 export const Reply = memo(function Reply({ text }: { text: string }) {
   return (
@@ -285,6 +289,8 @@ const VERBS: Record<string, [string, string, string]> = {
   session_ask: ["Asking", "Asked", "ask"],
   session_stop: ["Stopping", "Stopped", "stop"],
   show_confirmation: ["Asking for confirmation", "Asked for confirmation", "ask for confirmation"],
+  remember: ["Saving to memory:", "Saved to memory:", "save to memory:"],
+  search_memory: ["Searching earlier chats for", "Searched earlier chats for", "search earlier chats for"],
   show_widget: ["Preparing a question", "Asked a question", "prepare a question"],
   mcp_list: ["Discovering MCP tools", "Discovered MCP tools", "discover MCP tools"],
   mcp_describe: ["Reading an MCP tool description", "Read an MCP tool description", "read an MCP tool description"],
@@ -327,14 +333,26 @@ function SessionLink({ id, label }: { id: string; label: string }) {
   );
 }
 
+/** MemoryUndo takes back a fact a reply saved, or says that memory no longer has it. */
+function MemoryUndo({ id, memory }: { id: string; memory: Pinned }) {
+  if (!memory.ids) return null;
+  if (!memory.ids.has(id)) return <span className="memory-gone">No longer in memory</span>;
+  return (
+    <button className="memory-undo" onClick={() => memory.onUndo(id)}>
+      Undo
+    </button>
+  );
+}
+
 type ActionRowProps = {
   action: Action;
   onOpenFile?: (path: string) => void;
   /** sessionLabel names the row's live view link, which is shown only when it is given. */
   sessionLabel?: string;
+  memory?: Pinned;
 };
 
-export function ActionRow({ action, onOpenFile, sessionLabel }: ActionRowProps) {
+export function ActionRow({ action, onOpenFile, sessionLabel, memory }: ActionRowProps) {
   const text = label(action);
   const target = action.target;
   return (
@@ -363,14 +381,15 @@ export function ActionRow({ action, onOpenFile, sessionLabel }: ActionRowProps) 
       )}
       {action.tool === "read_file" && action.state === "failed" && action.error && <span> — {action.error}{action.operation === "partial_observation" && " (some results unavailable)"}</span>}
       {action.session && sessionLabel && <SessionLink id={action.session} label={sessionLabel} />}
+      {action.memory && memory && <MemoryUndo id={action.memory} memory={memory} />}
     </li>
   );
 }
 
-type ActivityProps = { actions: Action[]; live: boolean; onOpenFile?: (path: string) => void };
+type ActivityProps = { actions: Action[]; live: boolean; onOpenFile?: (path: string) => void; memory: Pinned };
 
 /** Activity lists a reply's tool calls: all of them while it works, folded to one line after. */
-function Activity({ actions, live, onOpenFile }: ActivityProps) {
+function Activity({ actions, live, onOpenFile, memory }: ActivityProps) {
   const [open, setOpen] = useState(false);
   const failed = actions.filter((a) => a.state === "failed").length;
   const summary =
@@ -378,19 +397,21 @@ function Activity({ actions, live, onOpenFile }: ActivityProps) {
   // The iPhone app has no tabs to open a live view in.
   const sessions = nativeApp ? [] : liveSessions(actions);
   const labels = new Map(sessions.map((s) => [s.id, s.label]));
-  const rows = (
+  const saved = actions.filter((a) => a.memory);
+  const rows = (shown: Action[]) => (
     <ul className="actions">
-      {actions.map((action) => (
+      {shown.map((action) => (
         <ActionRow
           key={action.call_id}
           action={action}
           onOpenFile={onOpenFile}
           sessionLabel={action.session ? labels.get(action.session) : undefined}
+          memory={memory}
         />
       ))}
     </ul>
   );
-  if (live) return <div className="activity">{rows}</div>;
+  if (live) return <div className="activity">{rows(actions)}</div>;
   return (
     <div className="activity">
       <div className="activity-head">
@@ -400,8 +421,11 @@ function Activity({ actions, live, onOpenFile }: ActivityProps) {
         </button>
         {/* Folded, the rows are hidden, so each session they reached keeps its link here. */}
         {!open && sessions.map((s) => <SessionLink key={s.id} id={s.id} label={s.label} />)}
+        {!open && actions.length === 1 && saved[0]?.memory && <MemoryUndo id={saved[0].memory} memory={memory} />}
       </div>
-      {open && rows}
+      {open && rows(actions)}
+      {/* What went into memory stays in sight, as it was saved without asking. */}
+      {!open && actions.length > 1 && saved.length > 0 && rows(saved)}
     </div>
   );
 }
@@ -499,7 +523,7 @@ function ReadAloud({ active, onClick }: { active: boolean; onClick: () => void }
   );
 }
 
-export function Thread({ chatId, messages, jobs, previews, fileUrl, onOpenFile, onRetry, onSpeak, speaking, onCodingReplyViewed, confirmationDisabled, confirmationAttempts, widgetDrafts, onConfirmation, onCheckConfirmation, mcpConsent, onMcpDecision, onMcpRetry }: Props) {
+export function Thread({ chatId, messages, jobs, previews, fileUrl, onOpenFile, onRetry, onSpeak, speaking, onCodingReplyViewed, confirmationDisabled, confirmationAttempts, widgetDrafts, onConfirmation, onCheckConfirmation, mcpConsent, onMcpDecision, onMcpRetry, memory }: Props) {
   const { review, attempt, blocked } = mcpConsent;
   const runId = (review?.approval ?? attempt?.request.approval)?.run.run_id;
   const scroller = useRef<HTMLDivElement>(null);
@@ -555,14 +579,14 @@ export function Thread({ chatId, messages, jobs, previews, fileUrl, onOpenFile, 
               previews[m.id] &&
               (previews[m.id].text || previews[m.id].searching || previews[m.id].generating || previews[m.id].activity.length > 0) ? (
                 <>
-                  {previews[m.id].activity.length > 0 && <Activity actions={previews[m.id].activity} live onOpenFile={onOpenFile} />}
+                  {previews[m.id].activity.length > 0 && <Activity actions={previews[m.id].activity} live onOpenFile={onOpenFile} memory={memory} />}
                   {previews[m.id].generating && <Generating />}
                   {previews[m.id].text && <Reply text={previews[m.id].text} />}
                   {previews[m.id].searching && <Searching />}
                 </>
               ) : (
                 <>
-                  {m.activity.length > 0 && <Activity actions={m.activity} live={false} onOpenFile={onOpenFile} />}
+                  {m.activity.length > 0 && <Activity actions={m.activity} live={false} onOpenFile={onOpenFile} memory={memory} />}
                   {m.images.length > 0 && <Images images={m.images} fileUrl={fileUrl} />}
                   {messageConfirmation(m) ? (
                     <>

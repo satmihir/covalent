@@ -1835,9 +1835,155 @@ button {
   color: var(--button-text);
 }
 
+.personalization-actions .danger {
+  color: var(--danger);
+}
+
+.personalization-actions .danger:disabled {
+  color: var(--faint);
+  cursor: default;
+}
+
 .personalization-actions .primary:disabled {
   opacity: 0.5;
   cursor: default;
+}
+
+.memory-empty {
+  margin: 0 0 16px;
+  font-size: 14px;
+}
+
+.memory-facts {
+  margin: 0 0 16px;
+  padding: 0;
+  list-style: none;
+}
+
+.memory-facts li {
+  padding: 12px 0;
+  border-top: 1px solid var(--border);
+}
+
+.memory-facts p {
+  margin: 0 0 6px;
+  font-size: 14px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.memory-facts textarea {
+  width: 100%;
+  margin-bottom: 8px;
+}
+
+.memory-foot {
+  display: flex;
+  gap: 14px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.memory-foot time {
+  flex: 1;
+}
+
+.memory-foot button,
+.memory-undo {
+  flex-shrink: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  text-decoration: underline;
+  text-decoration-color: var(--faint);
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.memory-foot button:hover,
+.memory-undo:hover {
+  color: var(--text);
+}
+
+.memory-deleted {
+  margin: 0 0 16px;
+  font-size: 13px;
+}
+
+.memory-foot span {
+  flex: 1;
+}
+
+.history {
+  margin-bottom: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+  font-size: 14px;
+}
+
+.history h3 {
+  margin: 0 0 4px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.history-search {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.history-search input {
+  flex: 1;
+  min-width: 0;
+}
+
+.history-search button {
+  padding: 8px 16px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text);
+  font-size: 14px;
+}
+
+.history-search button:disabled {
+  color: var(--faint);
+}
+
+.history-results {
+  max-height: 40vh;
+  margin: 0 0 12px;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.history-results li {
+  padding: 10px 0;
+  border-top: 1px solid var(--border);
+}
+
+.history-results label {
+  flex-direction: row;
+  align-items: flex-start;
+  margin-bottom: 6px;
+  font-weight: 400;
+}
+
+.history-results label span {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  overflow-wrap: anywhere;
+}
+
+.memory-gone {
+  flex-shrink: 0;
+  color: var(--faint);
 }
 
 .connections-address {

@@ -1,7 +1,7 @@
 import type { RefObject } from "react";
 import type { Chat } from "./api";
 import type { CodingDot } from "./codingStatus";
-import { ArchiveIcon, ConnectIcon, Logo, NewChatIcon, ProfileIcon } from "./icons";
+import { ArchiveIcon, ConnectIcon, DeleteIcon, MemoryIcon, Logo, NewChatIcon, ProfileIcon } from "./icons";
 
 type Props = {
   chats: Chat[];
@@ -14,7 +14,9 @@ type Props = {
   onSelect: (id: string) => void;
   onNew: () => void;
   onArchive: (id: string) => void;
+  onDelete: (id: string) => void;
   onPersonalize: () => void;
+  onMemory: () => void;
   onConnections: () => void;
   onClose: () => void;
 };
@@ -36,7 +38,7 @@ const CODING_LABEL: Record<CodingDot, string> = {
   idle: "No coding in progress; all replies seen",
 };
 
-export function Sidebar({ chats, codingDots, currentId, sidebarRef, persistent, open, collapsed, onSelect, onNew, onArchive, onPersonalize, onConnections, onClose }: Props) {
+export function Sidebar({ chats, codingDots, currentId, sidebarRef, persistent, open, collapsed, onSelect, onNew, onArchive, onDelete, onPersonalize, onMemory, onConnections, onClose }: Props) {
   const midnight = new Date().setHours(0, 0, 0, 0);
   const groups: { label: string; chats: Chat[] }[] = [];
   for (const chat of chats) {
@@ -96,6 +98,14 @@ export function Sidebar({ chats, codingDots, currentId, sidebarRef, persistent, 
                     >
                       <ArchiveIcon />
                     </button>
+                    <button
+                      className="row-action"
+                      onClick={() => onDelete(chat.id)}
+                      title="Delete"
+                      aria-label={`Delete ${chat.title ?? "chat"}`}
+                    >
+                      <DeleteIcon />
+                    </button>
                   </div>
                 );
               })}
@@ -107,6 +117,10 @@ export function Sidebar({ chats, codingDots, currentId, sidebarRef, persistent, 
           <button className="profile-button" onClick={onConnections}>
             <ConnectIcon />
             <span>Connections</span>
+          </button>
+          <button className="profile-button" onClick={onMemory}>
+            <MemoryIcon />
+            <span>Memory</span>
           </button>
           <button className="profile-button" onClick={onPersonalize}>
             <ProfileIcon />

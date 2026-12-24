@@ -40,6 +40,14 @@ export function ProfileIcon() {
   );
 }
 
+export function MemoryIcon() {
+  return (
+    <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M7 4h10v16l-5-4-5 4z" {...stroke} />
+    </svg>
+  );
+}
+
 export function ConnectIcon() {
   return (
     <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
@@ -103,6 +111,14 @@ export function ArchiveIcon() {
     <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
       <rect x="3" y="4" width="18" height="5" rx="1.5" {...stroke} />
       <path d="M5 9v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9M10 13h4" {...stroke} />
+    </svg>
+  );
+}
+
+export function DeleteIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5" {...stroke} />
     </svg>
   );
 }

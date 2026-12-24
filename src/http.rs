@@ -12,7 +12,7 @@ use axum::http::{header, uri::Authority, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{any, get, post, put};
 use axum::{Form, Json, Router};
 use reagent::session_api::{McpApprovalRef, McpDecision, RunRef, SessionRef};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -148,8 +148,13 @@ pub fn router(
             "/api/personalization",
             get(personalization).put(set_personalization),
         )
+        .route("/api/memory", get(memory))
+        .route("/api/memory/{id}", put(edit_memory).delete(forget))
+        .route("/api/memory/{id}/undo", post(undo_memory))
+        .route("/api/history/search", post(search_memory))
+        .route("/api/history/forget", post(forget_turns))
         .route("/api/chats", get(list).post(create))
-        .route("/api/chats/{id}", get(chat))
+        .route("/api/chats/{id}", get(chat).delete(delete_chat))
         .route("/api/coding-status", get(coding_status))
         .route("/api/chats/{id}/coding-replies/{notice}", get(coding_reply))
         .route("/api/chats/{id}/messages", post(send))
@@ -518,6 +523,56 @@ async fn personalization(State(chats): State<Arc<Chats>>) -> impl IntoResponse {
     blocking(move || Ok(json!({"personalization": chats.personalization()?}))).await
 }
 
+async fn memory(State(chats): State<Arc<Chats>>) -> impl IntoResponse {
+    blocking(move || Ok(json!({"facts": chats.memory()?}))).await
+}
+
+#[derive(Deserialize)]
+struct FactText {
+    text: String,
+}
+
+async fn edit_memory(
+    State(chats): State<Arc<Chats>>,
+    Path(id): Path<String>,
+    Json(body): Json<FactText>,
+) -> impl IntoResponse {
+    blocking(move || Ok(json!({"edited": chats.edit_memory(&id, &body.text)?}))).await
+}
+
+async fn forget(State(chats): State<Arc<Chats>>, Path(id): Path<String>) -> impl IntoResponse {
+    blocking(move || Ok(json!({"forgotten": chats.forget(&id)?}))).await
+}
+
+async fn undo_memory(State(chats): State<Arc<Chats>>, Path(id): Path<String>) -> impl IntoResponse {
+    blocking(move || Ok(json!({"undone": chats.undo_memory(&id)?}))).await
+}
+
+#[derive(Deserialize)]
+struct Sought {
+    query: String,
+}
+
+/// Search_memory takes the words in the body, which keeps them out of logged addresses.
+async fn search_memory(
+    State(chats): State<Arc<Chats>>,
+    Json(body): Json<Sought>,
+) -> impl IntoResponse {
+    blocking(move || Ok(json!({"results": chats.search_memory(&body.query)?}))).await
+}
+
+#[derive(Deserialize)]
+struct TurnIds {
+    ids: Vec<String>,
+}
+
+async fn forget_turns(
+    State(chats): State<Arc<Chats>>,
+    Json(body): Json<TurnIds>,
+) -> impl IntoResponse {
+    blocking(move || Ok(json!({"forgotten": chats.forget_turns(&body.ids)?}))).await
+}
+
 /// Set_personalization replaces every field; a field left out is saved empty.
 async fn set_personalization(
     State(chats): State<Arc<Chats>>,
@@ -600,6 +655,14 @@ async fn switch_model(
     blocking(move || {
         let chat = chats.switch_model(&id, &body.model, body.effort.as_deref())?;
         Ok(json!({ "chat": chat }))
+    })
+    .await
+}
+
+async fn delete_chat(State(chats): State<Arc<Chats>>, Path(id): Path<String>) -> impl IntoResponse {
+    blocking(move || {
+        chats.delete(&id)?;
+        Ok(json!({}))
     })
     .await
 }
@@ -1456,6 +1519,10 @@ mod tests {
                         json!({"type":"response.completed","response":{"id":"fixture","status":"completed","model":"gpt-6.1-sol","output":output,"usage":{"input_tokens":5,"output_tokens":2}}})
                     };
                     let delta = |text: &str| json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":text});
+                    if body["instructions"] == distill::OBSERVE {
+                        send(done("{}", false));
+                        return;
+                    }
                     let log = if title { "titles.log" } else { "requests.log" };
                     let mut log = std::fs::OpenOptions::new()
                         .create(true)
