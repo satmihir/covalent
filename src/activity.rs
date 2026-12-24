@@ -293,7 +293,7 @@ fn text(bytes: &ContentBytes) -> String {
 fn target(tool: &str, arguments: &[u8]) -> Option<String> {
     let key = match tool {
         "mcp_list" | "mcp_describe" | "mcp_call" => return None,
-        "search_text" | "repo_find" => "query",
+        "search_text" | "repo_find" | crate::memory::SEARCH => "query",
         "generate_image" => "output_path",
         "repo_clone" => "repo",
         crate::memory::REMEMBER => "fact",

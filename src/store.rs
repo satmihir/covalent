@@ -87,6 +87,7 @@ impl Store {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "foreign_keys", true)?;
+        conn.pragma_update(None, "secure_delete", true)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS chats (
                 id TEXT PRIMARY KEY,
@@ -460,6 +461,75 @@ impl Store {
             })
         })
         .collect()
+    }
+
+    /// Turns lists what was said in one chat or, without one, in all of them, in order. Coding
+    /// notices are left out: nobody said them.
+    pub fn turns(&self, chat_id: Option<&str>) -> rusqlite::Result<Vec<distill::Turn>> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, chat_id, role, created_at_ms, text FROM messages
+             WHERE role IN ('user', 'assistant') AND status != 'pending'
+                AND (?1 IS NULL OR chat_id = ?1) ORDER BY rowid",
+        )?;
+        let rows = statement.query_map([chat_id], |row| {
+            let role: String = row.get(2)?;
+            Ok(distill::Turn {
+                id: row.get(0)?,
+                session: row.get(1)?,
+                role: if role == "user" {
+                    distill::Role::User
+                } else {
+                    distill::Role::Assistant
+                },
+                at_ms: row.get(3)?,
+                text: row.get(4)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Day_start gives the first millisecond of a day written YYYY-MM-DD, or of the one after
+    /// it, where this server is; None if there is no such day.
+    pub fn day_start(&self, day: &str, after: bool) -> rusqlite::Result<Option<i64>> {
+        self.conn.query_row(
+            "SELECT CASE WHEN date(?1) = ?1 THEN unixepoch(?1, ?2, 'utc') * 1000 END",
+            [day, if after { "+1 day" } else { "+0 days" }],
+            |row| row.get(0),
+        )
+    }
+
+    /// Day writes the day of a time where this server is, as YYYY-MM-DD.
+    pub fn day(&self, at_ms: i64) -> rusqlite::Result<String> {
+        self.conn.query_row(
+            "SELECT date(?1 / 1000, 'unixepoch', 'localtime')",
+            [at_ms],
+            |row| row.get(0),
+        )
+    }
+
+    /// Delete_chat removes a chat and every row about it. SQLite overwrites what it deletes, as
+    /// Open asks of it, so that the text does not stay in the file.
+    pub fn delete_chat(&mut self, chat_id: &str) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        // Rows go before the ones they refer to.
+        const MESSAGES: &str = "(SELECT id FROM messages WHERE chat_id = ?1)";
+        for (table, rows) in [
+            (
+                "job_runs",
+                "job_id IN (SELECT id FROM jobs WHERE chat_id = ?1)".to_owned(),
+            ),
+            ("jobs", "chat_id = ?1".to_owned()),
+            ("widget_voice_clarifications", "chat_id = ?1".to_owned()),
+            ("conversation_confirmations", "chat_id = ?1".to_owned()),
+            ("coding_replies", format!("notice_id IN {MESSAGES}")),
+            ("coding_notices", format!("notice_id IN {MESSAGES}")),
+            ("personalization_offers", format!("reply_id IN {MESSAGES}")),
+            ("messages", "chat_id = ?1".to_owned()),
+            ("chats", "id = ?1".to_owned()),
+        ] {
+            tx.execute(&format!("DELETE FROM {table} WHERE {rows}"), [chat_id])?;
+        }
+        tx.commit()
     }
 
     /// Replying returns the ID of the reply a chat is writing now, if it is writing one.

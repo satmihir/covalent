@@ -4,6 +4,8 @@ mod attach;
 mod chats;
 mod coding;
 mod confirmation;
+mod erase;
+mod evidence;
 mod files;
 mod google;
 mod http;
@@ -57,6 +59,14 @@ fn main() {
                 eprintln!("covalent: {error}");
                 std::process::exit(1);
             }
+        }
+        return;
+    }
+    // `covalent candidates` prints the facts that are gathering evidence.
+    if args.first().is_some_and(|arg| arg == "candidates") {
+        if let Err(error) = data_dir().and_then(|data| evidence::print(&data, chats::now_ms())) {
+            eprintln!("covalent: {error}");
+            std::process::exit(1);
         }
         return;
     }

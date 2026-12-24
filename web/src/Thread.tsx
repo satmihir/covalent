@@ -290,6 +290,7 @@ const VERBS: Record<string, [string, string, string]> = {
   session_stop: ["Stopping", "Stopped", "stop"],
   show_confirmation: ["Asking for confirmation", "Asked for confirmation", "ask for confirmation"],
   remember: ["Saving to memory:", "Saved to memory:", "save to memory:"],
+  search_memory: ["Searching earlier chats for", "Searched earlier chats for", "search earlier chats for"],
   show_widget: ["Preparing a question", "Asked a question", "prepare a question"],
   mcp_list: ["Discovering MCP tools", "Discovered MCP tools", "discover MCP tools"],
   mcp_describe: ["Reading an MCP tool description", "Read an MCP tool description", "read an MCP tool description"],
