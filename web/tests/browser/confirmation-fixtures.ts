@@ -156,6 +156,7 @@ export const test = base.extend<{ fixture: ConfirmationFixture }>({
       if (method === "GET" && path === "/api/chats") body = { chats: [fixture.chat] };
       else if (method === "POST" && path === "/api/chats") body = { chat: fixture.chat };
       else if (method === "GET" && path === "/api/coding-status") body = { chats: {} };
+      else if (method === "GET" && path === "/api/jobs") body = { jobs: [] };
       else if (method === "GET" && path === "/api/models") body = {
         models: [{ id: "test-model", provider: "test", family: "Test", version: "1", efforts: ["medium"], effort: "medium", note: "" }],
         default: "test-model", default_effort: "medium",

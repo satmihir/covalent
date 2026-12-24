@@ -11,6 +11,7 @@ mod jobs;
 #[cfg(test)]
 mod mcp_chat_tests;
 mod personalization;
+mod push;
 mod repos;
 mod speakable;
 mod speech;

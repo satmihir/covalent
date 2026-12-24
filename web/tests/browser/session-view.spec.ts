@@ -121,6 +121,7 @@ async function mock(page: Page, fixture: Fixture = { events: [] }) {
     if (method === "GET" && path === "/api/chats") body = { chats: [chat] };
     else if (method === "GET" && path === `/api/chats/${chat.id}`) body = { chat, messages, previews: {} };
     else if (method === "GET" && path === "/api/coding-status") body = { chats: {} };
+    else if (method === "GET" && path === "/api/jobs") body = { jobs: [] };
     else if (method === "GET" && path === "/api/models") body = {
       models: [{ id: "test-model", provider: "test", family: "Test", version: "1", efforts: ["medium"], effort: "medium", note: "" }],
       default: "test-model", default_effort: "medium",

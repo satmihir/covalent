@@ -1,0 +1,81 @@
+.reach {
+  max-width: 460px;
+  min-width: 0;
+  margin: 48px 0;
+  color: var(--text);
+}
+.reach h2 {
+  margin: 0;
+  font-size: 30px;
+  line-height: 1.2;
+  letter-spacing: -0.035em;
+  font-weight: 750;
+}
+.reach-intro {
+  margin: 8px 0 24px;
+  font-size: 17px;
+  color: var(--text);
+}
+.reach-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-height: 74px;
+  padding: 16px 0;
+  border-top: 1px solid var(--border);
+}
+.reach-copy { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.reach-label { font-size: 16px; font-weight: 650; line-height: 1.35; }
+.reach-detail { color: var(--muted); font-size: 14px; line-height: 1.45; }
+.reach-switch, .reach-placeholder {
+  position: relative;
+  flex: 0 0 50px;
+  width: 50px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.reach-switch::before, .reach-placeholder::before {
+  content: "";
+  position: absolute;
+  top: 7px;
+  left: 0;
+  width: 50px;
+  height: 30px;
+  border-radius: 20px;
+  background: var(--track);
+}
+.reach-placeholder::before { background: var(--border); }
+.reach-switch[aria-checked="true"]::before { background: var(--accent); }
+.reach-switch span {
+  position: absolute;
+  top: 10px;
+  left: 3px;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--surface);
+  transition: transform 120ms ease;
+}
+.reach-switch[aria-checked="true"] span { transform: translateX(20px); }
+.reach-switch:focus-visible, .reach-enable:focus-visible, .reach-error button:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.reach-switch:disabled, .reach-enable:disabled { opacity: .6; cursor: wait; }
+.reach-device { min-height: 60px; padding-top: 16px; }
+.reach-device .reach-status { margin: 0; }
+.reach-enable {
+  padding: 10px 16px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--button);
+  color: var(--button-text);
+  font-weight: 600;
+  min-height: 44px;
+}
+.reach-status, .reach-error { margin: 16px 0 0; font-size: 14px; line-height: 1.5; color: var(--muted); overflow-wrap: anywhere; }
+.reach-error { color: var(--danger); }
+.reach-error button { border: 0; padding: 4px; background: transparent; color: inherit; text-decoration: underline; }
+@media (max-width: 420px) {
+  .reach h2 { font-size: 25px; }
+}
+@media (prefers-reduced-motion: reduce) { .reach-switch span { transition: none; } }

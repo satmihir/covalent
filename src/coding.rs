@@ -22,7 +22,10 @@ pub(crate) const REPLY: usize = 2000;
 pub(crate) const READ: usize = 12_000;
 
 /// NOTE goes with every message a chat sends to a coding Session, which nobody is watching.
-pub(crate) const NOTE: &str =
+pub(crate) const NOTE: &str = "This message comes from Covalent, a chat the user may be speaking to from their phone; they are not watching this terminal. Work in this worktree on its own branch and commit your work there. Push and open a pull request only when asked, and never merge. Use job_update as you start and when changing steps; set similar true only when the counted steps take about equally long. Use job_ask only for a choice belonging to the owner where a wrong guess would waste real work; continue independent work or end the turn. Use job_chart for measured figures over attempts or a comparison, and job_items for a list of things being worked through. Use job_finish just before your final reply. Start your final reply with two short plain lines for the chat notice: summarize the work, checks and gaps, then 'Next:' with a concrete next step or question. Put details afterward.";
+
+/// The previous card note remains in saved histories.
+const CARD_NOTE: &str =
     "This message comes from Covalent, a chat the user may be speaking to from \
     their phone; they are not watching this terminal. Work in this worktree on its own branch \
     and commit your work there. Push and open a pull request only when the message asks for \
@@ -240,6 +243,12 @@ impl Coding {
         self.adopt_old_claude(&reactor);
         *held = Some(reactor.clone());
         Ok(reactor)
+    }
+
+    /// Look up a workspace only in the already-open reactor, without opening or adopting sessions.
+    pub(crate) fn known_workspace(&self, seat: &str) -> Option<PathBuf> {
+        let reactor = self.reactor.lock().unwrap().clone()?;
+        reactor.status(seat).ok().map(|info| info.workspace)
     }
 
     /// Adopt_old_claude hands reactor the Claude Code sessions Covalent ran itself before it
@@ -811,6 +820,12 @@ impl Coding {
         }
     }
 
+    /// Resolve a stop target using the same names as session_stop.
+    pub(crate) fn stop_target_id(&self, which: &str) -> Result<String, String> {
+        self.require_session_mutations()?;
+        Ok(self.find(which)?.saved.session_id)
+    }
+
     /// Find picks one session by its name, `repo/name`, or session ID. An exact ID wins.
     fn find(&self, which: &str) -> Result<Listed, String> {
         let which = which.trim();
@@ -1078,6 +1093,7 @@ fn describe(entry: &EntryView) -> String {
             };
             let said = text(t)
                 .replace(NOTE, "")
+                .replace(CARD_NOTE, "")
                 .replace(OLD_NOTE, "")
                 .replace(VIEW_NOTE, "");
             format!("{who}: {}", clip(said.trim_end(), 1500))

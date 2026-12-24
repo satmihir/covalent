@@ -19,10 +19,11 @@ going, give it more to do, or stop it, without touching a keyboard.
   the iPhone app it keeps going with the phone locked.
 - **Steer coding agents by voice.** "Start a session in my-app to fix the flaky
   login test and open a pull request." The agent works in its own git worktree,
-  keeps going after the reply, and survives a restart of Covalent. "What are my
-  sessions doing?" tells you what git shows, not only what the agent says it
-  did. The agent is [re:agent](https://github.com/satmihir/re-agent), which is
-  built in, or Claude Code if you have it installed.
+  keeps going after the reply, and survives a restart of Covalent. Follow jobs
+  on their cards or the Work page, answer a choice, and steer or stop them.
+  "What are my sessions doing?" tells you what git shows, not only what the
+  agent says it did. The agent is [re:agent](https://github.com/satmihir/re-agent),
+  which is built in, or Claude Code if you have it installed.
 - **Pick the model for each chat.** OpenAI and Claude models, each with its
   reasoning effort, from one grid, on a ChatGPT plan or your own API keys.
   Switch in the middle of a chat and the history comes along.
@@ -34,6 +35,8 @@ going, give it more to do, or stop it, without touching a keyboard.
   and files stay there. Covalent sends what the model or voice needs to the
   provider you chose. If you opt in to [MCP tools](#lan-mcp-tools), tool
   metadata and results, including image previews, can also reach the model provider.
+  If you turn on notifications, encrypted messages go through your browser's
+  push service.
 
 ## Is it for you?
 
@@ -409,6 +412,23 @@ once. The token is all that stands between Covalent and whatever can reach it,
 so keep Covalent to your own devices all the same: never publish it with
 `tailscale funnel`, which puts it on the public internet.
 
+### Notifications
+
+On **Work**, under **When should I reach you?**, choose **Turn on notifications**
+on each device and allow them when the browser asks. The switches there choose
+whether to send a notification when a job needs you, finishes, or runs well
+over its estimate. A job you stop does not send a finished notification. The
+page must be reached over HTTPS, or on the machine running Covalent. On an
+iPhone, open Covalent in Safari and add it to the Home Screen first; the native
+iPhone app's own view does not support push.
+
+A notification names the job and gives its question, result, or new time. A
+question notification offers its first two choices as buttons; tapping it opens
+the job. Messages are encrypted and sent through the push service of the
+browser's maker. Covalent keeps subscriptions, preferences and its push key in
+`push.db` in the data folder. Removing that file means turning notifications on
+again on each device.
+
 ### The iPhone app (in progress)
 
 `ios/` holds a native app that shows Covalent's own page, so the chat is the
@@ -543,16 +563,41 @@ it cannot tell which repository you mean or what the task is. Unless you ask
 for a pull request, the session commits on its branch without pushing, and it
 never merges. The chat does not turn a follow-up into a new session.
 
-Each piece of work shows as a **card** under the reply that started it: what
-you asked for, what the session is doing now, how long it has run, and a Stop
-button. When the work ends, the card says what you got and how the session
-knows, and beside that what Covalent read on the branch itself: commits, whether
-it is pushed, and its pull request. The card is drawn from Covalent's own
-record, so it stays right without the chat asking the session anything, and
-after a restart. Sessions are given two tools for it, `job_update` and
-`job_finish`; one that never calls them, or was started before they existed,
-still shows its latest tool call and the first lines of its final reply. Work
-asked for after a card ended gets a card of its own.
+Each piece of work is a **job**, shown as a card under the reply that started
+it: what you asked for, what the session is doing, and a Stop button. When the
+work ends, the card says what you got and how the session knows, and beside that
+what Covalent read on the branch itself: commits, whether it is pushed, and its
+pull request. The card is drawn from Covalent's own record, so it stays current
+without the chat asking the session anything, and after a restart. A session
+that never reports, or was started before the job tools existed, still shows
+its latest tool call and the first lines of its final reply. Work asked for
+after a card ended gets a card of its own.
+
+A job can ask when a choice is yours. Answer with a button on its card, on
+**Work**, on the job's own page, or from a notification; you can also choose
+**Something else** and write your own answer. In a new chat you can type or say
+the answer there instead. Chats opened before this was added keep their old
+tools, so use the buttons there. The question stays open while you chat, and
+several jobs can each have one; if your answer could go to more than one, name
+the session. The session can keep doing independent work while it waits, or
+resume the same job when you answer. Only one answer counts across devices.
+
+When the session counts comparable steps and enough have finished, Covalent
+uses their actual durations to show a range of time left. Without a sound basis
+for an estimate it shows the count, or says it is too early to guess, rather
+than making one up. It says when the work is taking longer than expected. A job
+can also show charts of attempts or comparisons, and lists of items and their
+states, as the session reports them.
+
+**See the work** opens the job's page, with its question, charts and lists,
+history, and **Show code** for changes in its worktree. The field **Steer it,
+or ask why** sends the session a message; if the job has ended, the message
+starts another job in that session. **Work** gathers jobs from unarchived chats,
+puts questions needing you first, and shows running and recent finished work.
+Each job links back to its page.
+
+Sessions can report through `job_update` and `job_finish`, ask with `job_ask`,
+and share charts and lists with `job_chart` and `job_items`.
 
 For an already-approved coding session, user-requested follow-ups execute
 directly: `session_send` for more instructions or an answer, `session_ask` for
@@ -573,8 +618,9 @@ existing coding session.
 
 Besides `reagent_settings`, the chat has `repo_find` and `repo_clone` (through
 `gh`), `session_start`, `session_list`, `session_status`, `session_read`,
-`session_send`, `session_ask` and `session_stop`. For a progress check, the chat
-can read the session's status and git facts without messaging the agent.
+`session_send`, `session_ask`, `session_stop` and `job_answer`. For a progress
+check, the chat can read the session's status and git facts without messaging
+the agent.
 
 Clones live in `repos/<owner>/<name>/` and worktrees in
 `worktrees/<owner>/<repo>/<name>/` in
@@ -594,7 +640,8 @@ moved on. Agents are asked to lead
 with a summary of changes and checks, then a `Next:` line suggesting one step
 or asking for a decision. The notice excerpts that report; it doesn't verify
 success. The chat may briefly mention it after a later answer if relevant.
-Nothing sends a message or starts speaking on its own. Only notices
+Apart from optional push notifications, nothing sends a message or starts
+speaking on its own. Only notices
 that fit the turn's context are offered; notices too long ever to fit are
 shortened for the model and marked as such, while the full notice remains in
 the thread. They stop being pending once that reply finishes normally, whether

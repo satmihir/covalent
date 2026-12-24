@@ -3,11 +3,18 @@
 //! model checking in. reactor's events say what happened; the session's own reports, through
 //! the tools below, say what it means.
 
+mod left;
+mod lists;
+pub(crate) mod outbox;
+mod timing;
+pub(crate) use lists::ListedJob;
+mod shown;
+
 use crate::coding::{Begun, Ended, Outcome, BACKEND, CLAUDE_CODE};
 use crate::store::Store;
 use reagent::session_api::{HostTool, HostToolOutcome, RunRef, SessionRef};
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 /// LINE bounds each line of text a card shows.
@@ -24,7 +31,7 @@ pub(crate) const SCHEMA: &str = "
         name TEXT NOT NULL,
         repo TEXT NOT NULL,
         title TEXT NOT NULL,
-        state TEXT NOT NULL CHECK (state IN ('working','finished','failed','stopped','lost')),
+        state TEXT NOT NULL CHECK (state IN ('working','waiting','finished','failed','stopped','lost')),
         doing TEXT,
         done INTEGER,
         total INTEGER,
@@ -35,10 +42,15 @@ pub(crate) const SCHEMA: &str = "
         git TEXT,
         notice_id TEXT REFERENCES messages(id),
         started_at_ms INTEGER NOT NULL,
-        ended_at_ms INTEGER
+        ended_at_ms INTEGER,
+        question TEXT,
+        time_left TEXT,
+        time_track TEXT,
+        charts TEXT NOT NULL DEFAULT '[]',
+        items TEXT NOT NULL DEFAULT '[]'
     );
     CREATE INDEX IF NOT EXISTS jobs_by_chat ON jobs(chat_id);
-    CREATE UNIQUE INDEX IF NOT EXISTS jobs_working ON jobs(chat_id, seat) WHERE state = 'working';
+    CREATE UNIQUE INDEX IF NOT EXISTS jobs_working ON jobs(chat_id, seat) WHERE state IN ('working','waiting');
     CREATE TABLE IF NOT EXISTS job_runs (
         job_id TEXT NOT NULL REFERENCES jobs(id),
         run_id TEXT NOT NULL,
@@ -49,11 +61,245 @@ pub(crate) const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS job_events (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         cursor INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS job_history (
+        job_id TEXT NOT NULL REFERENCES jobs(id),
+        at_ms INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        text TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS job_history_by_job ON job_history(job_id);
+    CREATE TABLE IF NOT EXISTS job_questions (
+        job_id TEXT NOT NULL REFERENCES jobs(id),
+        id TEXT NOT NULL,
+        PRIMARY KEY (job_id, id)
+    );
+    CREATE TABLE IF NOT EXISTS job_outbox (
+        request_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, job_id TEXT NOT NULL,
+        text TEXT NOT NULL, state TEXT NOT NULL CHECK (state IN ('pending', 'sent')),
+        at_ms INTEGER NOT NULL,
+        steer_run TEXT,
+        retry_key TEXT,
+        stop_requested INTEGER NOT NULL DEFAULT 0,
+        prior_runs TEXT NOT NULL DEFAULT '[]'
+    );
+    CREATE TABLE IF NOT EXISTS job_messages (
+        request_id TEXT PRIMARY KEY, source_job TEXT NOT NULL, text TEXT NOT NULL,
+        target_job TEXT
     );";
+
+/// Upgrade old databases without changing the names referenced by job_runs.
+pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    let sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'jobs'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if sql.as_deref().is_some_and(|s| !s.contains("'waiting'")) {
+        let foreign_keys: i64 = conn.pragma_query_value(None, "foreign_keys", |r| r.get(0))?;
+        conn.pragma_update(None, "foreign_keys", false)?;
+        let result = (|| {
+            let tx = conn.unchecked_transaction()?;
+            let create = SCHEMA
+                .split(';')
+                .next()
+                .unwrap()
+                .replace("IF NOT EXISTS jobs (", "jobs_new (");
+            tx.execute_batch(&create)?;
+            let old_columns: Vec<String> = tx
+                .prepare("SELECT name FROM pragma_table_info('jobs')")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let new_columns: Vec<String> = tx
+                .prepare("SELECT name FROM pragma_table_info('jobs_new')")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let common = new_columns
+                .iter()
+                .filter(|c| old_columns.contains(c))
+                .map(|c| format!("\"{}\"", c))
+                .collect::<Vec<_>>()
+                .join(",");
+            tx.execute_batch(&format!("INSERT INTO jobs_new ({common}) SELECT {common} FROM jobs; DROP TABLE jobs; ALTER TABLE jobs_new RENAME TO jobs;"))?;
+            tx.commit()
+        })();
+        conn.pragma_update(None, "foreign_keys", foreign_keys != 0)?;
+        result?;
+    }
+    conn.execute_batch(SCHEMA)?;
+    let has_track: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name = 'time_track')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_track {
+        conn.execute_batch("ALTER TABLE jobs ADD COLUMN time_track TEXT")?;
+    }
+    for (name, declaration) in [
+        ("steer_run", "TEXT"),
+        ("retry_key", "TEXT"),
+        ("stop_requested", "INTEGER NOT NULL DEFAULT 0"),
+        ("prior_runs", "TEXT NOT NULL DEFAULT '[]'"),
+    ] {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('job_outbox') WHERE name = ?1)",
+            [name],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            conn.execute_batch(&format!(
+                "ALTER TABLE job_outbox ADD COLUMN {name} {declaration}"
+            ))?;
+        }
+    }
+    // Existing installations may already have the old partial index.
+    conn.execute_batch("DROP INDEX IF EXISTS jobs_working; CREATE UNIQUE INDEX jobs_working ON jobs(chat_id, seat) WHERE state IN ('working','waiting');")?;
+    Ok(())
+}
+
+fn json_column<T: serde::de::DeserializeOwned>(
+    row: &Row,
+    index: usize,
+) -> rusqlite::Result<Option<T>> {
+    let text: Option<String> = row.get(index)?;
+    text.map(|s| {
+        serde_json::from_str(&s).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(
+                index,
+                rusqlite::types::Type::Text,
+                Box::new(e),
+            )
+        })
+    })
+    .transpose()
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct History {
+    pub at_ms: i64,
+    pub kind: String,
+    pub text: String,
+}
+
+/// The ending shown to the owner, not a result reported before a failed or lost turn.
+fn ending_text(job: &Job) -> String {
+    if !matches!(job.state.as_str(), "failed" | "lost") {
+        if let Some(result) = &job.result {
+            return result.clone();
+        }
+    }
+    if let Some(note) = job.note.as_deref().filter(|note| !note.is_empty()) {
+        let text = note
+            .strip_prefix("ended with ")
+            .and_then(|rest| rest.split_once(": "))
+            .filter(|(code, _)| {
+                !code.is_empty() && code.bytes().all(|c| c.is_ascii_lowercase() || c == b'_')
+            })
+            .map_or(note, |(_, text)| text);
+        let mut chars = text.chars();
+        return match chars.next() {
+            Some(first) => first.to_uppercase().chain(chars).collect(),
+            None => String::new(),
+        };
+    }
+    match job.state.as_str() {
+        "failed" => "Failed",
+        "lost" => "Lost track of it",
+        "stopped" => "Stopped",
+        _ => "Finished",
+    }
+    .into()
+}
+
+/// Reopen and discard atomically. Only an explicitly uncertain pending delivery
+/// may bypass the steer guard; a normal delivery failure must not do so.
+fn reopen_question(
+    conn: &Connection,
+    job_id: &str,
+    question_id: &str,
+    uncertain: bool,
+) -> rusqlite::Result<bool> {
+    let changed = conn.execute("UPDATE jobs SET question = json_set(question, '$.state', CASE WHEN state IN ('working','waiting') THEN 'open' ELSE 'withdrawn' END, '$.answer', NULL, '$.answered_at_ms', NULL) WHERE id = ?1 AND json_extract(question, '$.id') = ?2 AND json_extract(question, '$.state') = 'answered' AND (?3 OR NOT EXISTS (SELECT 1 FROM job_outbox WHERE request_id = 'answer-' || ?2 AND steer_run IS NOT NULL))", params![job_id, question_id, uncertain])? != 0;
+    conn.execute("DELETE FROM job_outbox WHERE request_id = 'answer-' || ?1 AND state = 'pending' AND (?2 OR steer_run IS NULL)", params![question_id, uncertain])?;
+    if changed {
+        conn.execute("DELETE FROM job_history WHERE rowid = (SELECT rowid FROM job_history WHERE job_id = ?1 AND kind = 'answered' ORDER BY rowid DESC LIMIT 1)", [job_id])?;
+    }
+    Ok(changed)
+}
+
+fn add_history(
+    conn: &Connection,
+    job_id: &str,
+    kind: &str,
+    text: &str,
+    at_ms: i64,
+) -> rusqlite::Result<()> {
+    conn.execute("INSERT INTO job_history (job_id, at_ms, kind, text)
+        SELECT ?1, max(?4, coalesce((SELECT at_ms FROM job_history WHERE job_id = ?1 ORDER BY rowid DESC LIMIT 1), ?4)), ?2, ?3
+        WHERE NOT EXISTS (SELECT 1 FROM job_history WHERE rowid = (SELECT rowid FROM job_history WHERE job_id = ?1 ORDER BY rowid DESC LIMIT 1) AND kind = ?2 AND text = ?3)", params![job_id, kind, text, at_ms])?;
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Question {
+    pub id: String,
+    pub text: String,
+    pub options: Vec<Choice>,
+    pub state: String,
+    pub answer: Option<String>,
+    pub asked_at_ms: i64,
+    pub answered_at_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Choice {
+    pub label: String,
+    pub cost: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Left {
+    pub low_ms: i64,
+    pub high_ms: i64,
+    pub at_ms: i64,
+    pub slipped: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Chart {
+    pub title: String,
+    pub kind: String,
+    pub unit: Option<String>,
+    pub goal: Option<f64>,
+    pub points: Vec<Point>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Point {
+    pub label: String,
+    pub value: f64,
+    pub outcome: Option<String>,
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Items {
+    pub title: String,
+    pub rows: Vec<Item>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Item {
+    pub text: String,
+    pub state: String,
+    pub detail: Option<String>,
+}
 
 /// Job is one card. A job goes on over the turns its chat adds while it works; work asked for
 /// after it ended is a new job, so an ended card stays a true record.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Job {
     pub id: String,
     pub chat_id: String,
@@ -87,12 +333,16 @@ pub struct Job {
     pub has_reply: bool,
     pub started_at_ms: i64,
     pub ended_at_ms: Option<i64>,
+    pub question: Option<Question>,
+    pub left: Option<Left>,
+    pub charts: Vec<Chart>,
+    pub items: Vec<Items>,
 }
 
 const JOB: &str = "SELECT id, chat_id, message_id, session_id, backend, name, repo, title, state,
     doing, done, total, action, result, evidence, note, git, notice_id,
     EXISTS (SELECT 1 FROM coding_replies r WHERE r.notice_id = jobs.notice_id),
-    started_at_ms, ended_at_ms FROM jobs";
+    started_at_ms, ended_at_ms, question, time_left, charts, items FROM jobs";
 
 fn job(row: &Row) -> rusqlite::Result<Job> {
     let git: Option<String> = row.get(16)?;
@@ -118,6 +368,10 @@ fn job(row: &Row) -> rusqlite::Result<Job> {
         has_reply: row.get(18)?,
         started_at_ms: row.get(19)?,
         ended_at_ms: row.get(20)?,
+        question: json_column(row, 21)?,
+        left: json_column(row, 22)?,
+        charts: json_column(row, 23)?.unwrap_or_default(),
+        items: json_column(row, 24)?.unwrap_or_default(),
     })
 }
 
@@ -133,6 +387,84 @@ pub(crate) struct Working {
 }
 
 impl Store {
+    pub fn add_history(
+        &self,
+        job_id: &str,
+        kind: &str,
+        text: &str,
+        at_ms: i64,
+    ) -> rusqlite::Result<()> {
+        add_history(&self.conn, job_id, kind, text, at_ms)
+    }
+
+    pub fn history(&self, job_id: &str) -> rusqlite::Result<Vec<History>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT at_ms, kind, text FROM job_history WHERE job_id = ?1 ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map([job_id], |r| {
+            Ok(History {
+                at_ms: r.get(0)?,
+                kind: r.get(1)?,
+                text: r.get(2)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Whether this job previously had this question, including replaced questions.
+    pub fn knows_job_question(&self, job_id: &str, question_id: &str) -> rusqlite::Result<bool> {
+        self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM job_questions WHERE job_id = ?1 AND id = ?2)",
+            params![job_id, question_id],
+            |row| row.get(0),
+        )
+    }
+
+    /// Atomically claim the open question. The caller delivers the answer only on true.
+    pub fn answer_question(
+        &self,
+        job_id: &str,
+        question_id: &str,
+        answer: &str,
+        now: i64,
+    ) -> rusqlite::Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let changed = tx.execute("UPDATE jobs SET question = json_set(question, '$.state', 'answered', '$.answer', ?3, '$.answered_at_ms', ?4) WHERE id = ?1 AND json_extract(question, '$.id') = ?2 AND json_extract(question, '$.state') = 'open'", params![job_id, question_id, answer, now])? != 0;
+        if changed {
+            add_history(&tx, job_id, "answered", &line(answer), now)?;
+            tx.execute("INSERT INTO job_outbox (request_id, chat_id, job_id, text, state, at_ms, prior_runs)
+                SELECT 'answer-' || ?2, chat_id, id, '[Question reference: answer-' || ?2 || ']' || char(10) || char(10) || 'The user answered your question.' || char(10) || 'Question: ' || json_extract(question, '$.text') || char(10) || 'Answer: ' || ?3, 'pending', ?4, (SELECT json_group_array(r.run_id) FROM job_runs r JOIN jobs prior ON prior.id = r.job_id WHERE prior.seat = jobs.seat AND prior.session_id = jobs.session_id AND r.state != 'working') FROM jobs WHERE id = ?1",
+                params![job_id, question_id, answer, now])?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    pub fn reopen_question(&self, job_id: &str, question_id: &str) -> rusqlite::Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let changed = reopen_question(&tx, job_id, question_id, false)?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Stop a job with no active turn, if it is still waiting.
+    pub fn stop_waiting_job(&self, id: &str, now: i64) -> rusqlite::Result<Option<Job>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let changed = tx.execute("UPDATE jobs SET state = 'stopped', ended_at_ms = ?2, time_left = NULL, question = CASE WHEN json_extract(question, '$.state') = 'open' OR EXISTS (SELECT 1 FROM job_outbox WHERE job_id = ?1 AND request_id = 'answer-' || json_extract(question, '$.id') AND state = 'pending') THEN json_set(question, '$.state', 'withdrawn', '$.answer', NULL, '$.answered_at_ms', NULL) ELSE question END WHERE id = ?1 AND state = 'waiting'", params![id, now])?;
+        if changed != 0 {
+            tx.execute(
+                "DELETE FROM job_outbox WHERE job_id = ?1 AND state = 'pending' AND NOT EXISTS (SELECT 1 FROM job_messages m WHERE m.request_id = job_outbox.request_id)",
+                [id],
+            )?;
+        }
+        let job = if changed != 0 { by_id(&tx, id)? } else { None };
+        if let Some(job) = &job {
+            add_history(&tx, id, "ended", &ending_text(job), now)?;
+        }
+        tx.commit()?;
+        Ok(job)
+    }
+
     /// Jobs lists a chat's jobs, oldest first.
     pub fn jobs(&self, chat_id: &str) -> rusqlite::Result<Vec<Job>> {
         let mut rows = self
@@ -154,7 +486,7 @@ impl Store {
         let known: Option<String> = tx
             .query_row(
                 "SELECT j.id FROM jobs j LEFT JOIN job_runs r ON r.job_id = j.id AND r.run_id = ?3
-                 WHERE j.chat_id = ?1 AND j.seat = ?2 AND (j.state = 'working' OR r.run_id IS NOT NULL)
+                 WHERE j.chat_id = ?1 AND j.seat = ?2 AND (j.state IN ('working','waiting') OR r.run_id IS NOT NULL)
                  ORDER BY r.run_id IS NULL",
                 params![chat_id, session.instance_id, begun.run.run_id],
                 |row| row.get(0),
@@ -180,6 +512,7 @@ impl Store {
                         now
                     ],
                 )?;
+                add_history(&tx, &id, "started", &line(&begun.title), now)?;
                 id
             }
         };
@@ -190,7 +523,7 @@ impl Store {
         if added > 0 {
             // What the session said it finished was the turn before this one.
             tx.execute(
-                "UPDATE jobs SET result = NULL, evidence = NULL WHERE id = ?1",
+                "UPDATE jobs SET result = NULL, evidence = NULL, time_track = CASE WHEN state = 'waiting' THEN NULL ELSE time_track END, time_left = CASE WHEN state = 'waiting' THEN NULL ELSE time_left END, state = 'working', ended_at_ms = NULL, git = NULL WHERE id = ?1",
                 [&id],
             )?;
         }
@@ -246,15 +579,41 @@ impl Store {
              WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM job_runs WHERE job_id = ?1 AND state = 'working')",
             params![id, now],
         )?;
-        let job = by_id(&tx, &id)?;
+        let mut job = by_id(&tx, &id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        if job.state != "working" {
+            tx.execute("UPDATE jobs SET time_left = NULL WHERE id = ?1", [&id])?;
+            let pending: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM job_outbox o WHERE job_id = ?1 AND state = 'pending' AND NOT EXISTS (SELECT 1 FROM job_messages m WHERE m.request_id = o.request_id))",
+                [&id],
+                |r| r.get(0),
+            )?;
+            if job.state == "finished"
+                && (pending || job.question.as_ref().is_some_and(|q| q.state == "open"))
+            {
+                tx.execute(
+                    "UPDATE jobs SET state = 'waiting', ended_at_ms = NULL WHERE id = ?1",
+                    [&id],
+                )?;
+            } else {
+                if job.state != "finished" {
+                    tx.execute("UPDATE jobs SET question = json_set(question, '$.state', 'withdrawn', '$.answer', NULL, '$.answered_at_ms', NULL) WHERE id = ?1 AND (json_extract(question, '$.state') = 'open' OR EXISTS (SELECT 1 FROM job_outbox WHERE job_id = ?1 AND request_id = 'answer-' || json_extract(question, '$.id') AND state = 'pending'))", [&id])?;
+                    tx.execute(
+                        "DELETE FROM job_outbox WHERE job_id = ?1 AND state = 'pending' AND NOT EXISTS (SELECT 1 FROM job_messages m WHERE m.request_id = job_outbox.request_id)",
+                        [&id],
+                    )?;
+                }
+                add_history(&tx, &id, "ended", &ending_text(&job), now)?;
+            }
+            job = by_id(&tx, &id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        }
         tx.commit()?;
-        Ok(job)
+        Ok(Some(job))
     }
 
     /// Set_job_git keeps what git said about an ended job's worktree.
     pub fn set_job_git(&self, id: &str, git: &Value) -> rusqlite::Result<Option<Job>> {
         self.conn.execute(
-            "UPDATE jobs SET git = ?2 WHERE id = ?1 AND state != 'working'",
+            "UPDATE jobs SET git = ?2 WHERE id = ?1 AND state NOT IN ('working','waiting')",
             params![id, git.to_string()],
         )?;
         by_id(&self.conn, id)
@@ -266,7 +625,7 @@ impl Store {
     /// its branch may have moved on from the others.
     pub(crate) fn unchecked_jobs(&self) -> rusqlite::Result<Vec<(String, String)>> {
         let mut rows = self.conn.prepare(
-            "SELECT id, session_id FROM jobs j WHERE git IS NULL AND state != 'working'
+            "SELECT id, session_id FROM jobs j WHERE git IS NULL AND state NOT IN ('working','waiting')
              AND NOT EXISTS (SELECT 1 FROM jobs l WHERE l.session_id = j.session_id AND l.rowid > j.rowid)",
         )?;
         let unchecked = rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
@@ -315,21 +674,61 @@ impl Store {
     }
 
     /// Job_report keeps what a session said of its own work through one of its tools.
-    pub fn job_report(&self, seat: &str, report: &Report) -> rusqlite::Result<Vec<Job>> {
+    pub fn job_report(&self, seat: &str, report: &Report) -> Result<Vec<Job>, JobReportError> {
         match report {
-            Report::Update { doing, count } => {
-                let (done, total) = count.unzip();
-                self.update_jobs(
-                    "UPDATE jobs SET doing = ?2, done = ?3, total = ?4
-                     WHERE seat = ?1 AND state = 'working' RETURNING id",
-                    params![seat, doing, done, total],
-                )
+            Report::Update {
+                doing,
+                count,
+                similar,
+            } => Ok(self.count_jobs(seat, doing, *count, *similar, crate::chats::now_ms())?),
+            Report::Ask { question, options } => {
+                let now = crate::chats::now_ms();
+                let q = Question {
+                    id: reagent::types::new_id(),
+                    text: question.clone(),
+                    options: options.clone(),
+                    state: "open".into(),
+                    answer: None,
+                    asked_at_ms: now,
+                    answered_at_ms: None,
+                };
+                let tx = self.conn.unchecked_transaction()?;
+                let id: Option<String> = tx.query_row("SELECT j.id FROM job_runs r JOIN jobs j ON j.id = r.job_id WHERE j.seat = ?1 AND j.state = 'working' AND r.state = 'working' ORDER BY r.rowid LIMIT 1", [seat], |r| r.get(0)).optional()?;
+                let mut jobs = Vec::new();
+                if let Some(id) = id {
+                    // A question persisted before this table existed must also remain known
+                    // when it is replaced for the first time after upgrading.
+                    if let Some(previous) = by_id(&tx, &id)?.and_then(|job| job.question) {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO job_questions (job_id, id) VALUES (?1, ?2)",
+                            params![id, previous.id],
+                        )?;
+                    }
+                    tx.execute(
+                        "INSERT INTO job_questions (job_id, id) VALUES (?1, ?2)",
+                        params![id, q.id],
+                    )?;
+                    tx.execute(
+                        "UPDATE jobs SET question = ?2 WHERE id = ?1",
+                        params![
+                            id,
+                            serde_json::to_string(&q).expect("question is serializable")
+                        ],
+                    )?;
+                    add_history(&tx, &id, "asked", question, now)?;
+                    if let Some(job) = by_id(&tx, &id)? {
+                        jobs.push(job);
+                    }
+                }
+                tx.commit()?;
+                Ok(jobs)
             }
-            Report::Finish { result, evidence } => self.update_jobs(
+            Report::Finish { result, evidence } => Ok(self.update_jobs(
                 "UPDATE jobs SET result = ?2, evidence = ?3
                  WHERE seat = ?1 AND state = 'working' RETURNING id",
                 params![seat, result, evidence],
-            ),
+            )?),
+            Report::Chart(_) | Report::Items(_) => shown::save(&self.conn, seat, report),
         }
     }
 
@@ -364,6 +763,19 @@ impl Store {
     }
 }
 
+/// A report may be refused by validation or fail while saving.
+#[derive(Debug)]
+pub enum JobReportError {
+    Refused(String),
+    Database(rusqlite::Error),
+}
+
+impl From<rusqlite::Error> for JobReportError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
 /// Report is what a session says of its own work.
 #[derive(Debug, PartialEq)]
 pub enum Report {
@@ -371,15 +783,25 @@ pub enum Report {
         doing: String,
         /// count is how many of how many are done.
         count: Option<(u32, u32)>,
+        similar: bool,
     },
     Finish {
         result: String,
         evidence: Option<String>,
     },
+    Ask {
+        question: String,
+        options: Vec<Choice>,
+    },
+    Chart(Chart),
+    Items(Items),
 }
 
 const UPDATE: &str = "job_update";
 const FINISH: &str = "job_finish";
+const ASK: &str = "job_ask";
+const CHART: &str = "job_chart";
+const ITEMS: &str = "job_items";
 
 /// Tools are what every coding session is given to report with. A session started before them
 /// has none, and its card shows only what reactor saw.
@@ -391,13 +813,18 @@ pub(crate) fn tools() -> Vec<HostTool> {
         read_only: true,
     };
     vec![
+        HostTool { name: CHART.into(), description: shown::CHART_DESCRIPTION.into(), input_schema: shown::chart_schema(), read_only: true },
+        HostTool { name: ITEMS.into(), description: shown::ITEMS_DESCRIPTION.into(), input_schema: shown::items_schema(), read_only: true },
+        tool(ASK, "Ask only when a choice belongs to the owner and a wrong guess would waste real work. Continue work independent of the answer, or end your turn; this does not block you. The question may be at most 2000 characters; each option label and cost may be at most 300 characters.",
+            json!({"question":{"type":"string"}, "options":{"type":"array","minItems":2,"maxItems":4,"items":{"type":"object","properties":{"label":{"type":"string"},"cost":{"type":"string"}},"required":["label"],"additionalProperties":false}}}), &["question", "options"]),
         tool(
             UPDATE,
-            "Update the card the user is watching. Call it as you start, and when you move to a different step; not on a timer or for every command. When you repeat something a known number of times, such as test runs, call it with done and total after each one.",
+            "Update the card the user is watching. Call it as you start, and when you move to a different step; not on a timer or for every command. When you repeat something a known number of times, such as test runs, call it with done and total after each one. Set similar to true only when the counted steps take about equally long.",
             json!({
                 "doing":{"type":"string","description":"What you are doing now, in one short plain line for someone not reading the code, such as: Measuring how long a cold start takes."},
                 "done":{"type":"integer","minimum":0,"description":"How many steps or repeats are done, when you know how many there are. Give it with total."},
-                "total":{"type":"integer","minimum":1,"description":"How many there are in all."}
+                "total":{"type":"integer","minimum":1,"description":"How many there are in all."},
+                "similar":{"type":"boolean","description":"True only when the counted steps take about equally long."}
             }),
             &["doing"],
         ),
@@ -421,12 +848,84 @@ pub(crate) fn report(name: &str, args: &Value) -> Result<Report, String> {
     };
     let count = |key: &str| args[key].as_u64().and_then(|n| u32::try_from(n).ok());
     match name {
+        CHART => shown::chart(args).map(Report::Chart),
+        ITEMS => shown::items(args).map(Report::Items),
+        ASK => {
+            if args
+                .as_object()
+                .is_none_or(|o| o.keys().any(|k| k != "question" && k != "options"))
+            {
+                return Err("provide only question and options".into());
+            }
+            let question = args
+                .get("question")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("question must be nonempty text")?;
+            if question.chars().count() > 2000 {
+                return Err("question must be at most 2000 characters".into());
+            }
+            let choices = args
+                .get("options")
+                .and_then(Value::as_array)
+                .filter(|v| (2..=4).contains(&v.len()))
+                .ok_or("options must contain two to four choices")?;
+            let mut options: Vec<Choice> = Vec::new();
+            for choice in choices {
+                if choice
+                    .as_object()
+                    .is_none_or(|o| o.keys().any(|k| k != "label" && k != "cost"))
+                {
+                    return Err("each option may have only a label and optional cost".into());
+                }
+                let label = choice
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("each option needs a nonempty label")?;
+                if label.chars().count() > 300 {
+                    return Err("option label must be at most 300 characters".into());
+                }
+                if options
+                    .iter()
+                    .any(|c| c.label.to_lowercase() == label.to_lowercase())
+                {
+                    return Err("option labels must be different, ignoring case".into());
+                }
+                let cost = match choice.get("cost") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => {
+                        let cost = s.trim();
+                        if cost.chars().count() > 300 {
+                            return Err("option cost must be at most 300 characters".into());
+                        }
+                        (!cost.is_empty()).then(|| cost.to_owned())
+                    }
+                    _ => return Err("option cost must be text".into()),
+                };
+                options.push(Choice {
+                    label: label.to_owned(),
+                    cost,
+                });
+            }
+            Ok(Report::Ask {
+                question: question.to_owned(),
+                options,
+            })
+        }
         UPDATE => Ok(Report::Update {
             doing: said("doing").ok_or("doing is empty")?,
             // Half a count, or one past its end, says nothing worth showing.
             count: count("done")
                 .zip(count("total"))
                 .filter(|(done, total)| *total > 0 && done <= total),
+            similar: match args.get("similar") {
+                None => false,
+                Some(Value::Bool(v)) => *v,
+                _ => return Err("similar must be true or false".into()),
+            },
         }),
         FINISH => Ok(Report::Finish {
             result: said("result").ok_or("result is empty")?,
@@ -562,6 +1061,576 @@ mod tests {
             text: "re:agent session faster-start reports: Half the time.".into(),
             reply: None,
         }
+    }
+
+    #[test]
+    fn timing_tracks_counts_reopens_slips_and_clears_on_wait_and_end() {
+        let (dir, mut store) = store();
+        let job = store.begin_job("a", &begun("1"), 1_000).unwrap();
+        for (i, now) in [1_000, 1_500, 2_000].into_iter().enumerate() {
+            let result = store
+                .count_jobs("seat", "counting", Some((i as u32, 8)), false, now)
+                .unwrap();
+            assert!(result[0].left.is_none());
+        }
+        let result = store
+            .count_jobs("seat", "counting", Some((2, 8)), true, 2_000)
+            .unwrap();
+        assert!(!result[0].left.as_ref().unwrap().slipped);
+        let track: left::Track = store
+            .conn
+            .query_row(
+                "SELECT time_track FROM jobs WHERE id = ?1",
+                [&job.id],
+                |r| json_column(r, 0).map(Option::unwrap),
+            )
+            .unwrap();
+        let at = track.slips_at().unwrap();
+        assert!(store.slipped_jobs(at - 1).unwrap().is_empty());
+        drop(store);
+        let store = Store::open(&dir.path().join("covalent.db")).unwrap();
+        let changed = store.slipped_jobs(at).unwrap();
+        assert_eq!(changed.len(), 1);
+        assert!(changed[0].left.as_ref().unwrap().slipped);
+        assert!(store.slipped_jobs(at + 1).unwrap().is_empty());
+        drop(store);
+        let mut store = Store::open(&dir.path().join("covalent.db")).unwrap();
+        assert!(store.job(&job.id).unwrap().unwrap().left.unwrap().slipped);
+        let ask = report(
+            "job_ask",
+            &json!({"question":"Which?", "options":[{"label":"A"},{"label":"B"}]}),
+        )
+        .unwrap();
+        store.job_report("seat", &ask).unwrap();
+        let waiting = store
+            .end_job_run(
+                "a",
+                &begun("1").run,
+                Some(&ended(Outcome::Completed)),
+                at + 10,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(waiting.state, "waiting");
+        assert!(waiting.left.is_none());
+        let resumed = store.begin_job("a", &begun("2"), at + 20).unwrap();
+        assert!(resumed.left.is_none());
+        let result = store
+            .count_jobs("seat", "new count", Some((3, 8)), true, at + 30)
+            .unwrap();
+        assert!(result[0].left.is_none());
+        store
+            .count_jobs("seat", "new count", Some((5, 8)), true, at + 1_030)
+            .unwrap();
+        let stopped = store
+            .end_job_run("a", &begun("2").run, None, at + 1_040)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stopped.state, "stopped");
+        assert!(stopped.left.is_none());
+    }
+
+    #[test]
+    fn outbox_prior_runs_migrate_existing_database_once() {
+        let (dir, mut store) = store();
+        let job = store.begin_job("a", &begun("old-run"), 1).unwrap();
+        store
+            .queue_message("message-old", "a", &job.id, "old pending", 2)
+            .unwrap();
+        assert!(store
+            .pending_delivery("message-old")
+            .unwrap()
+            .unwrap()
+            .prior_runs
+            .is_empty());
+        store
+            .end_job_run(
+                "a",
+                &begun("old-run").run,
+                Some(&ended(Outcome::Completed)),
+                3,
+            )
+            .unwrap();
+        store
+            .conn
+            .execute_batch("ALTER TABLE job_outbox DROP COLUMN prior_runs")
+            .unwrap();
+        drop(store);
+        let store = Store::open(&dir.path().join("covalent.db")).unwrap();
+        migrate(&store.conn).unwrap();
+        assert!(store
+            .pending_delivery("message-old")
+            .unwrap()
+            .unwrap()
+            .prior_runs
+            .is_empty());
+        store
+            .queue_message("message-new", "a", &job.id, "new pending", 4)
+            .unwrap();
+        assert_eq!(
+            store
+                .pending_delivery("message-new")
+                .unwrap()
+                .unwrap()
+                .prior_runs,
+            vec!["old-run"]
+        );
+    }
+
+    #[test]
+    fn timing_migration_adds_column_to_waiting_schema_once() {
+        let (dir, store) = store();
+        store
+            .conn
+            .execute_batch("ALTER TABLE jobs DROP COLUMN time_track")
+            .unwrap();
+        drop(store);
+        let store = Store::open(&dir.path().join("covalent.db")).unwrap();
+        migrate(&store.conn).unwrap();
+        let columns: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('jobs') WHERE name = 'time_track'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(columns, 1);
+    }
+
+    #[test]
+    fn shown_reports_replace_persist_and_refuse_atomically() {
+        let (dir, mut store) = store();
+        let first = store.begin_job("a", &begun("1"), 1).unwrap();
+        let make_chart = |title: &str, value: i64| {
+            report(
+                "job_chart",
+                &json!({
+                    "title": title, "kind": "attempts", "unit": "ms", "goal": 200,
+                    "points": [{"label": "start", "value": value, "outcome": "kept"}]
+                }),
+            )
+            .unwrap()
+        };
+        let make_items = |title: &str, state: &str| {
+            report(
+                "job_items",
+                &json!({
+                    "title": title, "rows": [{"text": "item", "state": state}]
+                }),
+            )
+            .unwrap()
+        };
+        let chart = make_chart("one", 420);
+        assert_eq!(store.job_report("seat", &chart).unwrap().len(), 1);
+        assert!(store.job_report("seat", &chart).unwrap().is_empty());
+        for title in ["two", "three", "four"] {
+            store.job_report("seat", &make_chart(title, 1)).unwrap();
+        }
+        let changed = store.job_report("seat", &make_chart("two", 100)).unwrap();
+        assert_eq!(
+            changed[0]
+                .charts
+                .iter()
+                .map(|c| c.title.as_str())
+                .collect::<Vec<_>>(),
+            ["one", "two", "three", "four"]
+        );
+        assert_eq!(changed[0].charts[1].points[0].value, 100.0);
+        let before = store.job(&first.id).unwrap().unwrap();
+        let refused = store
+            .job_report("seat", &make_chart("five", 1))
+            .unwrap_err();
+        assert!(
+            matches!(refused, JobReportError::Refused(ref message) if message.contains("4 charts"))
+        );
+        assert_eq!(before, store.job(&first.id).unwrap().unwrap());
+        assert!(report(
+            "job_chart",
+            &json!({"title":"bad", "kind":"attempts", "points":[{"label":"a", "value":1}]})
+        )
+        .is_err());
+        assert!(report(
+            "job_items",
+            &json!({"title":"bad", "rows":[{"text":"a", "state":"maybe"}]})
+        )
+        .is_err());
+        assert_eq!(before, store.job(&first.id).unwrap().unwrap());
+        for title in ["one", "two", "three", "four"] {
+            store
+                .job_report("seat", &make_items(title, "doing"))
+                .unwrap();
+        }
+        store
+            .job_report("seat", &make_items("two", "done"))
+            .unwrap();
+        let before = store.job(&first.id).unwrap().unwrap();
+        assert_eq!(before.items[1].rows[0].state, "done");
+        assert!(matches!(
+            store.job_report("seat", &make_items("five", "todo")),
+            Err(JobReportError::Refused(_))
+        ));
+        assert_eq!(before, store.job(&first.id).unwrap().unwrap());
+        // A refusal by the second working job must not partially update the first.
+        let second = store.begin_job("b", &begun("2"), 2).unwrap();
+        let charts = serde_json::to_string(&before.charts).unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE jobs SET charts = ?2 WHERE id = ?1",
+                params![second.id, charts],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute("UPDATE jobs SET charts = '[]' WHERE id = ?1", [&first.id])
+            .unwrap();
+        assert!(matches!(
+            store.job_report("seat", &make_chart("five", 1)),
+            Err(JobReportError::Refused(_))
+        ));
+        assert!(store.job(&first.id).unwrap().unwrap().charts.is_empty());
+        drop(store);
+        let store = Store::open(&dir.path().join("covalent.db")).unwrap();
+        assert_eq!(
+            store.job(&second.id).unwrap().unwrap().charts,
+            before.charts
+        );
+        assert_eq!(store.job(&first.id).unwrap().unwrap().items, before.items);
+    }
+
+    #[test]
+    fn old_schema_is_migrated_without_losing_runs_or_foreign_keys() {
+        let (dir, store) = store();
+        store
+            .conn
+            .pragma_update(None, "foreign_keys", false)
+            .unwrap();
+        store.conn.execute_batch("DROP TABLE job_history; DROP TABLE job_runs; DROP TABLE job_events; DROP TABLE jobs;
+            CREATE TABLE jobs (id TEXT PRIMARY KEY NOT NULL, chat_id TEXT NOT NULL REFERENCES chats(id), message_id TEXT REFERENCES messages(id), seat TEXT NOT NULL, session_id TEXT NOT NULL, backend TEXT NOT NULL, name TEXT NOT NULL, repo TEXT NOT NULL, title TEXT NOT NULL, state TEXT NOT NULL CHECK (state IN ('working','finished','failed','stopped','lost')), doing TEXT, done INTEGER, total INTEGER, action TEXT, result TEXT, evidence TEXT, note TEXT, git TEXT, notice_id TEXT REFERENCES messages(id), started_at_ms INTEGER NOT NULL, ended_at_ms INTEGER);
+            CREATE INDEX jobs_by_chat ON jobs(chat_id);
+            CREATE UNIQUE INDEX jobs_working ON jobs(chat_id, seat) WHERE state = 'working';
+            CREATE TABLE job_runs (job_id TEXT NOT NULL REFERENCES jobs(id), run_id TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'working', PRIMARY KEY(job_id, run_id));
+            INSERT INTO jobs (id,chat_id,seat,session_id,backend,name,repo,title,state,started_at_ms) VALUES ('old','a','seat','s','re:agent','name','repo','title','working',1);
+            INSERT INTO job_runs (job_id,run_id) VALUES ('old','run');").unwrap();
+        drop(store);
+        let mut store = Store::open(&dir.path().join("covalent.db")).unwrap();
+        assert_eq!(store.job("old").unwrap().unwrap().title, "title");
+        assert_eq!(store.working_job_runs().unwrap().len(), 1);
+        let run = begun("run").run;
+        assert_eq!(
+            store
+                .end_job_run("a", &run, Some(&ended(Outcome::Completed)), 4)
+                .unwrap()
+                .unwrap()
+                .state,
+            "finished"
+        );
+        let problems: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(problems, 0);
+        migrate(&store.conn).unwrap();
+        assert_eq!(store.job("old").unwrap().unwrap().state, "finished");
+    }
+
+    #[test]
+    fn ask_preserves_unicode_and_refuses_overlong_fields_without_changing_the_job() {
+        let (_dir, mut store) = store();
+        let job = store.begin_job("a", &begun("long-ask"), 1).unwrap();
+        let question = "界".repeat(2000);
+        let prefix = "é".repeat(299);
+        let a = format!("{prefix}A");
+        let b = format!("{prefix}B");
+        let cost = "🌱".repeat(300);
+        let args = json!({"question":format!(" {question} "), "options":[
+            {"label":format!(" {a} "), "cost":format!(" {cost} ")},
+            {"label":b, "cost":" \t "}
+        ]});
+        let ask = report(ASK, &args).unwrap();
+        let saved = store.job_report("seat", &ask).unwrap().remove(0);
+        let q = saved.question.as_ref().unwrap();
+        assert_eq!(q.text, question);
+        assert_eq!(q.options[0].label, a);
+        assert_eq!(q.options[1].label, b);
+        assert_eq!(q.options[0].cost.as_deref(), Some(cost.as_str()));
+        assert_eq!(q.options[1].cost, None);
+        let bad = [
+            (
+                json!({"question":"界".repeat(2001), "options":[{"label":"A"},{"label":"B"}]}),
+                "question",
+                "2000",
+            ),
+            (
+                json!({"question":"?", "options":[{"label":"é".repeat(301)},{"label":"B"}]}),
+                "label",
+                "300",
+            ),
+            (
+                json!({"question":"?", "options":[{"label":"A", "cost":"🌱".repeat(301)},{"label":"B"}]}),
+                "cost",
+                "300",
+            ),
+        ];
+        for (args, field, limit) in bad {
+            let error = report(ASK, &args).unwrap_err();
+            assert!(error.contains(field) && error.contains(limit), "{error}");
+            assert_eq!(store.job(&job.id).unwrap().unwrap(), saved);
+        }
+        let duplicate =
+            json!({"question":"?", "options":[{"label":" ÉCLAIR "},{"label":"éclair"}]});
+        assert!(report(ASK, &duplicate).unwrap_err().contains("different"));
+
+        // The original question and selected label reach the session together, uncut.
+        assert!(store.answer_question(&job.id, &q.id, &a, 2).unwrap());
+        let pending = store
+            .pending_delivery(&format!("answer-{}", q.id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            pending.text,
+            format!("[Question reference: answer-{}]\n\nThe user answered your question.\nQuestion: {question}\nAnswer: {a}", q.id)
+        );
+    }
+
+    #[test]
+    fn ended_history_uses_owner_facing_note_not_a_failed_result() {
+        for (outcome, state, note, expected) in [
+            (
+                Outcome::Failed,
+                "failed",
+                "ended with provider_error: provider returned HTTP 400: invalid request",
+                "Provider returned HTTP 400: invalid request",
+            ),
+            (
+                Outcome::Unknown,
+                "lost",
+                "ended with session_lost: connection disappeared",
+                "Connection disappeared",
+            ),
+            (
+                Outcome::Completed,
+                "finished",
+                "ended with done: all checks passed",
+                "All checks passed",
+            ),
+        ] {
+            let (_dir, mut store) = store();
+            store.begin_job("a", &begun("1"), 1).unwrap();
+            if state != "finished" {
+                let finish =
+                    report("job_finish", &json!({"result":"An unverified success"})).unwrap();
+                store.job_report("seat", &finish).unwrap();
+            }
+            let ended = Ended {
+                outcome,
+                text: format!("re:agent session faster-start {note}"),
+                reply: None,
+            };
+            let job = store
+                .end_job_run("a", &begun("1").run, Some(&ended), 2)
+                .unwrap()
+                .unwrap();
+            assert_eq!(job.state, state);
+            assert_eq!(job.note.as_deref(), Some(note));
+            let history = store.history(&job.id).unwrap();
+            assert_eq!(
+                (
+                    history.last().unwrap().kind.as_str(),
+                    history.last().unwrap().text.as_str()
+                ),
+                ("ended", expected)
+            );
+            let mut no_note = job.clone();
+            no_note.note = None;
+            let fallback = match state {
+                "failed" => "Failed",
+                "lost" => "Lost track of it",
+                _ => "Finished",
+            };
+            assert_eq!(ending_text(&no_note), fallback);
+            no_note.state = "stopped".into();
+            no_note.result = None;
+            assert_eq!(ending_text(&no_note), "Stopped");
+        }
+    }
+
+    #[test]
+    fn pending_answer_keeps_completed_job_and_is_removed_on_stop() {
+        let (_dir, mut store) = store();
+        let job = store.begin_job("a", &begun("pending"), 10).unwrap();
+        let ask = report(
+            "job_ask",
+            &json!({"question":"Choose?", "options":[{"label":"A"},{"label":"B"}]}),
+        )
+        .unwrap();
+        let q = store
+            .job_report("seat", &ask)
+            .unwrap()
+            .remove(0)
+            .question
+            .unwrap();
+        assert!(store.answer_question(&job.id, &q.id, "A", 11).unwrap());
+        let pending = store
+            .pending_delivery(&format!("answer-{}", q.id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            pending.text,
+            format!("[Question reference: answer-{}]\n\nThe user answered your question.\nQuestion: Choose?\nAnswer: A", q.id)
+        );
+        let job = store
+            .end_job_run(
+                "a",
+                &begun("pending").run,
+                Some(&ended(Outcome::Completed)),
+                12,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.state, "waiting");
+        assert_eq!(job.ended_at_ms, None);
+        let job = store.stop_waiting_job(&job.id, 13).unwrap().unwrap();
+        assert_eq!(job.question.unwrap().state, "withdrawn");
+        assert!(store.pending_deliveries().unwrap().is_empty());
+    }
+
+    #[test]
+    fn questions_wait_replace_withdraw_answer_and_history() {
+        let (dir, mut store) = store();
+        let job = store.begin_job("a", &begun("1"), 10).unwrap();
+        store.begin_job("b", &begun("2"), 11).unwrap();
+        for bad in [
+            json!({}),
+            json!({"question":"?", "options":[{"label":"a"}]}),
+            json!({"question":"?", "options":[{"label":"a"},{"label":"A"}]}),
+            json!({"question":" ", "options":[{"label":"a"},{"label":"b"}]}),
+            json!({"question":"?", "options":[{"label":"a","cost":3},{"label":"b"}]}),
+        ] {
+            assert!(report("job_ask", &bad).is_err());
+        }
+        let ask = report(
+            "job_ask",
+            &json!({"question":"Which?", "options":[{"label":"A", "cost":"more"},{"label":"B"}]}),
+        )
+        .unwrap();
+        let first = store.job_report("seat", &ask).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].id, job.id);
+        assert!(store.jobs("b").unwrap()[0].question.is_none());
+        let q1 = first[0].question.as_ref().unwrap();
+        let q2 = store
+            .job_report("seat", &ask)
+            .unwrap()
+            .remove(0)
+            .question
+            .unwrap();
+        assert_ne!(q1.id, q2.id);
+        assert!(!store.answer_question(&job.id, &q1.id, "A", 12).unwrap());
+        let done = ended(Outcome::Completed);
+        let waiting = store
+            .end_job_run("a", &begun("1").run, Some(&done), 20)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (waiting.state.as_str(), waiting.ended_at_ms),
+            ("waiting", None)
+        );
+        assert_eq!(store.unchecked_jobs().unwrap().len(), 0);
+        assert!(store.answer_question(&job.id, &q2.id, "A", 21).unwrap());
+        assert!(!store.answer_question(&job.id, &q2.id, "B", 22).unwrap());
+        assert!(store.reopen_question(&job.id, &q2.id).unwrap());
+        assert!(store.answer_question(&job.id, &q2.id, "B", 23).unwrap());
+        let resumed = store.begin_job("a", &begun("3"), 24).unwrap();
+        assert_eq!(resumed.id, job.id);
+        assert_eq!(resumed.state, "working");
+        assert_eq!(resumed.question.unwrap().answer.as_deref(), Some("B"));
+        store
+            .delivery_sent(&format!("answer-{}", q2.id), None, 24)
+            .unwrap();
+        let ended = store
+            .end_job_run("a", &begun("3").run, Some(&done), 25)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ended.state, "finished");
+        store.add_history(&job.id, "ended", "duplicate", 1).unwrap();
+        store.add_history(&job.id, "ended", "duplicate", 1).unwrap();
+        let history = store.history(&job.id).unwrap();
+        assert_eq!(history.iter().filter(|h| h.text == "duplicate").count(), 1);
+        assert!(history.windows(2).all(|w| w[0].at_ms <= w[1].at_ms));
+        drop(store);
+        let store = Store::open(&dir.path().join("covalent.db")).unwrap();
+        assert_eq!(history, store.history(&job.id).unwrap());
+    }
+
+    #[test]
+    fn open_question_is_withdrawn_when_waiting_is_stopped_or_turn_fails() {
+        for mode in ["stop", "fail", "lost"] {
+            let (_dir, mut store) = store();
+            let job = store.begin_job("a", &begun("1"), 1).unwrap();
+            let ask = report(
+                "job_ask",
+                &json!({"question":"Which?", "options":[{"label":"A"},{"label":"B"}]}),
+            )
+            .unwrap();
+            store.job_report("seat", &ask).unwrap();
+            let end = match mode {
+                "fail" => ended(Outcome::Failed),
+                "lost" => ended(Outcome::Unknown),
+                _ => ended(Outcome::Completed),
+            };
+            let mut result = store
+                .end_job_run("a", &begun("1").run, Some(&end), 2)
+                .unwrap()
+                .unwrap();
+            if mode == "stop" {
+                assert_eq!(result.state, "waiting");
+                result = store.stop_waiting_job(&job.id, 3).unwrap().unwrap();
+            }
+            assert_eq!(result.question.unwrap().state, "withdrawn");
+            assert!(result.ended_at_ms.is_some());
+            assert_eq!(
+                store.history(&job.id).unwrap().last().unwrap().kind,
+                "ended"
+            );
+        }
+    }
+
+    #[test]
+    fn pending_steering_does_not_keep_a_finished_job_open() {
+        let (_dir, mut store) = store();
+        let first = store.begin_job("a", &begun("1"), 10).unwrap();
+        store
+            .queue_message("message-one", "a", &first.id, "please check", 11)
+            .unwrap();
+        let done = ended(Outcome::Completed);
+        let finished = store
+            .end_job_run("a", &begun("1").run, Some(&done), 12)
+            .unwrap()
+            .unwrap();
+        assert_eq!(finished.state, "finished");
+        let next = store.begin_job("a", &begun("2"), 13).unwrap();
+        assert_ne!(first.id, next.id);
+        store
+            .delivery_sent("message-one", Some(&next.id), 14)
+            .unwrap();
+        assert_eq!(
+            store
+                .history(&next.id)
+                .unwrap()
+                .iter()
+                .filter(|h| h.kind == "message" && h.text == "please check")
+                .count(),
+            1
+        );
+        assert!(store
+            .history(&first.id)
+            .unwrap()
+            .iter()
+            .all(|h| h.kind != "message"));
     }
 
     #[test]

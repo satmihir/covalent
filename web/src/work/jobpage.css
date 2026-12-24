@@ -1,0 +1,40 @@
+.jobpage { min-height: 100%; background: var(--surface); color: var(--text); overflow-wrap: anywhere; }
+.jobpage-tabs { height: 56px; max-width: 100%; display: flex; align-items: stretch; gap: 28px; padding: 0 30px; overflow-x: auto; overflow-y: hidden; overscroll-behavior-inline: contain; border-bottom: 1px solid var(--border); }
+.jobpage-tabs a { flex: 0 0 auto; min-width: 0; max-width: 220px; display: inline-flex; align-items: center; color: var(--text); text-decoration: none; border-bottom: 2px solid transparent; }
+.jobpage-tabs a > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.jobpage-tabs .jobpage-current { font-weight: 600; border-bottom-color: var(--text); }
+.jobpage-tabs .jobpage-all { color: var(--accent); font-weight: 600; }
+.jobpage-dot { display: inline-block; flex: 0 0 8px; width: 8px; height: 8px; margin-inline-start: 7px; border-radius: 50%; background: var(--needs); vertical-align: middle; }
+.jobpage-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(260px, 350px); align-items: stretch; min-height: calc(100vh - 56px); }
+.jobpage-main { min-width: 0; padding: 24px 34px 48px; }
+.jobpage-side { min-width: 0; padding: 24px 18px; border-left: 1px solid var(--border); display: flex; flex-direction: column; justify-content: flex-end; }
+.jobpage-side .jobpage-steer { position: sticky; bottom: 18px; }
+.jobpage-title-row { display: flex; align-items: flex-start; gap: 16px; justify-content: space-between; }
+.jobpage-header h1 { min-width: 0; font-size: 28px; line-height: 1.16; letter-spacing: -0.025em; margin: 0 0 8px; }
+.jobpage-status { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.jobpage-needs { color: var(--needs); }
+.jobpage-doing { color: var(--muted); margin: 4px 0 8px; }
+.jobpage-header .time-progress { margin-top: 10px; }
+.jobpage-question { background: var(--wash); border-radius: 18px; padding: 18px 20px; margin-top: 20px; min-width: 0; }
+.jobpage-chart { margin: 24px 0; min-width: 0; }
+.jobpage-outcome { margin: 24px 0; }
+.jobpage-outcome h2 { font-size: 18px; margin: 0 0 8px; }
+.jobpage-outcome p { margin: 8px 0; }
+.jobpage-outcome .jobpage-git { color: var(--muted); font-size: 0.9em; }
+.jobpage-history { margin: 24px 0; }
+.jobpage-stop { flex: none; }
+.jobpage-stop button, .jobpage-message button { border: 1px solid var(--border); border-radius: 12px; background: var(--surface); color: var(--text); padding: 8px 18px; }
+.jobpage-stop-error { color: var(--danger); margin: 4px 0; }
+.jobpage-message { padding: 28px 34px; }
+.jobpage a:focus-visible, .jobpage button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+@media (max-width: 700px) {
+  .jobpage-tabs { padding: 0 16px; gap: 18px; }
+  .jobpage-layout { display: block; padding-bottom: var(--jobpage-footer-height, 90px); }
+  .jobpage-main { padding: 20px 16px 24px; }
+  .jobpage-header h1 { font-size: 24px; }
+  .jobpage-header h1.jobpage-title-long { font-size: 18px; line-height: 1.3; }
+  .jobpage-question { padding: 16px; }
+  .jobpage-side { position: fixed; z-index: 5; inset-inline: 0; bottom: 0; display: block; max-height: 45dvh; overflow-y: auto; border-left: 0; border-top: 1px solid var(--border); padding: 10px 16px max(10px, env(safe-area-inset-bottom)); background: var(--surface); }
+  .jobpage-side .jobpage-steer { position: static; }
+  .jobpage-message { padding: 24px 16px; }
+}

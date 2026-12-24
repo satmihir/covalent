@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
 import { api, describe, type Job } from "./api";
-import { CheckIcon, CloseIcon, StopIcon } from "./icons";
 import { checked, nowText, outcome, stateText } from "./job";
 import { nativeApp } from "./nativeApp";
+import { Question } from "./work/Question";
+import { Progress, TimeLeft } from "./work/TimeLeft";
+import { ChartView } from "./work/ChartView";
 
 type Props = {
   job: Job;
@@ -24,8 +26,10 @@ function useNow(running: boolean): number {
 
 /** JobCard shows one piece of work a coding session was given, from its start to its ending. */
 export function JobCard({ job, onOpenReply }: Props) {
-  const working = job.state === "working";
-  const now = useNow(working);
+  const working = job.state === "working" || job.state === "waiting";
+  const now = useNow(job.state === "working");
+  const [answeredId, setAnsweredId] = useState<string | null>(null);
+  const needsYou = job.question?.state === "open" && job.question.id !== answeredId;
   const [stopping, setStopping] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -48,19 +52,19 @@ export function JobCard({ job, onOpenReply }: Props) {
   return (
     <article className={`job ${job.state}`} id={`job-${job.id}`} aria-label={`Job: ${job.title}`}>
       <header>
-        <span className="job-mark" aria-hidden>
-          {job.state === "finished" ? <CheckIcon /> : working ? <span className="action-spinner" /> : job.state === "stopped" ? <StopIcon /> : <CloseIcon />}
-        </span>
         <h3>{job.title}</h3>
-        <span className="job-state">{stateText(job, now)}</span>
+        <a className="job-work-link" href={`/j/${encodeURIComponent(job.id)}`}>See the work</a>
       </header>
+      <div className="job-status-line">
+        {(needsYou || job.state !== "working") && <span className={`job-state${needsYou ? " job-needs" : ""}`}>{needsYou ? "Needs you" : job.state === "waiting" && answeredId === job.question?.id ? "Waiting" : stateText(job, now)}</span>}
+        {working && <TimeLeft job={job} />}
+        {working && (job.state === "working" || job.doing || job.action) && <p className="job-line" dir="auto">{nowText(job)}</p>}
+        {job.state === "working" && !needsYou && <span className="job-state">{stateText(job, now)}</span>}
+      </div>
       {working ? (
         <div className="job-now">
-          <p className="job-line">
-            {nowText(job)}
-            {job.done !== null && job.total !== null && <span className="job-count">{job.done} of {job.total} done</span>}
-          </p>
-          {job.doing && job.action && <p className="job-detail">{job.action}</p>}
+          {job.doing && job.action && <p className="job-detail" dir="auto">{job.action}</p>}
+          <Progress job={job} />
         </div>
       ) : (
         <>
@@ -68,6 +72,8 @@ export function JobCard({ job, onOpenReply }: Props) {
           {job.state === "finished" && job.evidence && <p className="job-detail">{job.evidence}</p>}
         </>
       )}
+      {job.charts?.[0] && <div className="job-chart"><ChartView chart={job.charts[0]} size="small" /></div>}
+      {job.question && job.question.state !== "withdrawn" && <div className="job-question"><Question job={job} onAnswered={setAnsweredId} /></div>}
       <footer>
         <span className="job-facts" title={working ? undefined : "Covalent checked the branch itself"}>
           {job.repo && `${job.repo}, `}{job.name}{facts.length > 0 && `: ${facts.join(", ")}`}

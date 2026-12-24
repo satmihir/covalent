@@ -161,7 +161,7 @@ impl Store {
                 context TEXT NOT NULL
             );",
         )?;
-        conn.execute_batch(crate::jobs::SCHEMA)?;
+        crate::jobs::migrate(&conn)?;
         // Columns added after the first release; SQLite has no ADD COLUMN IF NOT EXISTS.
         for (table, column, kind) in [
             ("chats", "model", "TEXT"),

@@ -1,3 +1,16 @@
+mod answer;
+mod delivery_history;
+mod job_answer;
+mod lists;
+mod open_questions;
+#[cfg(test)]
+mod open_questions_tests;
+#[cfg(test)]
+mod recovery_tests;
+mod steer_review;
+#[cfg(test)]
+mod steer_review_tests;
+
 use crate::activity::Action;
 use crate::coding::{Begun, ChatToolSchema, Ended};
 use crate::confirmation::{self, Source as AnswerSource, Target, Value as AnswerValue};
@@ -22,6 +35,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::broadcast;
+
+/// Maximum message and context size admitted to a chat session.
+const CHAT_MESSAGE_LIMIT: usize = 10 << 20;
+const TEXT_TOO_LONG: &str = "That text is too long. Covalent takes up to 2 MB at a time.";
 
 /// PROMPT is the instruction every chat Session opens with, in place of re:agent's own.
 const PROMPT: &str = include_str!("prompt.txt");
@@ -375,12 +392,13 @@ struct LiveChat {
     /// servers are the MCP servers this opening was given.
     servers: Vec<String>,
     api: SessionApi,
+    job_answer: bool,
     receipts: usize,
     input_bytes: usize,
 }
 
 impl LiveChat {
-    fn new(api: SessionApi, servers: Vec<String>) -> Result<Self, Failure> {
+    fn new(api: SessionApi, servers: Vec<String>, job_answer: bool) -> Result<Self, Failure> {
         let mcp_consent = (!servers.is_empty())
             .then(|| api.register_mcp_consent())
             .transpose()?;
@@ -388,6 +406,7 @@ impl LiveChat {
             mcp_consent,
             servers,
             api,
+            job_answer,
             receipts: 0,
             input_bytes: 0,
         })
@@ -407,6 +426,7 @@ pub struct Chats {
     watching: Mutex<HashMap<String, Vec<RunRef>>>,
     /// following is true once job cards follow what reactor sees.
     following: AtomicBool,
+    delivery: Mutex<()>,
     live: Mutex<HashMap<String, LiveChat>>,
     /// sends serializes admission per chat and protects the globally unique request IDs.
     sends: Mutex<HashMap<SendKey, Arc<Mutex<()>>>>,
@@ -426,6 +446,7 @@ pub struct Chats {
     launch: Launch,
     /// coding answers the coding tools' calls from every chat.
     coding: crate::coding::Coding,
+    push: Arc<crate::push::Push>,
     /// me lets a tool call, answered on a Session's thread, reach these chats again.
     me: std::sync::Weak<Chats>,
 }
@@ -447,6 +468,7 @@ impl Chats {
             store: Mutex::new(store),
             watching: Mutex::new(HashMap::new()),
             following: AtomicBool::new(false),
+            delivery: Mutex::new(()),
             live: Mutex::new(HashMap::new()),
             sends: Mutex::new(HashMap::new()),
             titles: Mutex::new(HashSet::new()),
@@ -461,6 +483,7 @@ impl Chats {
             // Previews arrive many times a second; a reader that still falls behind reloads.
             events: broadcast::channel(1024).0,
             coding,
+            push: crate::push::Push::new(launch.data.clone()),
             launch,
         })
     }
@@ -468,6 +491,10 @@ impl Chats {
     /// Coding is how these chats reach coding Sessions.
     pub(crate) fn coding(&self) -> &crate::coding::Coding {
         &self.coding
+    }
+
+    pub(crate) fn push(&self) -> &Arc<crate::push::Push> {
+        &self.push
     }
 
     /// Subscribe returns a receiver for every later Event.
@@ -760,9 +787,10 @@ impl Chats {
         options.mcp_host_servers = self.launch.host_servers(&servers);
         options.mcp_image_results = !servers.is_empty();
         let tool_schema = chat_tool_schema(&options.host_tools);
+        let job_answer = has_job_answer(&options.host_tools);
         let opening = match session_api::open_session(options)
             .map_err(Failure::from)
-            .and_then(|api| LiveChat::new(api, servers))
+            .and_then(|api| LiveChat::new(api, servers, job_answer))
         {
             Ok(opening) => opening,
             Err(error) => {
@@ -1408,11 +1436,24 @@ impl Chats {
         });
         let bound_text = context.as_deref().unwrap_or(text);
         let personal_offer = (personal != sent).then(|| personal.as_deref().unwrap_or(CLEARED));
+        let can_answer = self
+            .live
+            .lock()
+            .unwrap()
+            .get(chat_id)
+            .is_some_and(|live| live.job_answer);
+        let open_questions = {
+            let store = self.store.lock().unwrap();
+            open_questions::context(&store.jobs(chat_id)?, can_answer)
+        };
+        let question_words =
+            open_questions.map(|questions| format!("{questions}\n[User message]\n{bound_text}"));
+        let bound_text = question_words.as_deref().unwrap_or(bound_text);
         let words = match personal_offer {
             Some(told) => format!("{told}\n\n{MESSAGE}\n{bound_text}"),
             None => bound_text.to_owned(),
         };
-        if words.len() > 10 << 20 {
+        if words.len() > CHAT_MESSAGE_LIMIT {
             return Err(Failure::new(
                 400,
                 "invalid_argument",
@@ -1961,11 +2002,13 @@ impl Chats {
         )?;
         // Resume now holds the checkpoint lease. Recovery may rewrite the checkpoint but
         // preserves host_tools. Unreadable or changed declarations cannot authorize mutations.
-        let tool_schema = saved
-            .filter(|before| saved_host_tools(chat_id).as_ref() == Some(before))
-            .map_or(ChatToolSchema::Unknown, |tools| chat_tool_schema(&tools));
+        let verified = saved.filter(|before| saved_host_tools(chat_id).as_ref() == Some(before));
+        let tool_schema = verified
+            .as_deref()
+            .map_or(ChatToolSchema::Unknown, chat_tool_schema);
+        let job_answer = verified.as_deref().is_some_and(has_job_answer);
         self.attach(chat_id, &api, tool_schema);
-        let opening = LiveChat::new(api, servers)?;
+        let opening = LiveChat::new(api, servers, job_answer)?;
         let api = opening.api.clone();
         live.insert(chat_id.into(), opening);
         Ok(api)
@@ -1994,6 +2037,26 @@ impl Chats {
         let coding = self.coding.for_chat(tool_schema);
         let (me, chat_id) = (self.me.clone(), chat_id.to_owned());
         api.set_host_tools(move |call| {
+            if call.name == "job_answer" {
+                return match me.upgrade() {
+                    Some(chats) => chats.answer_from_chat(&chat_id, &coding, &call.arguments),
+                    None => HostToolOutcome {
+                        ok: false,
+                        message: "This chat is no longer available.".into(),
+                        data: Value::Null,
+                    },
+                };
+            }
+            if call.name == "session_stop" {
+                return match me.upgrade() {
+                    Some(chats) => chats.stop_session_from_chat(&coding, call),
+                    None => HostToolOutcome {
+                        ok: false,
+                        message: "This chat is no longer available.".into(),
+                        data: Value::Null,
+                    },
+                };
+            }
             if call.name == "session_send" {
                 let steered = me
                     .upgrade()
@@ -2029,9 +2092,13 @@ impl Chats {
         let (chats, chat_id) = (self.clone(), chat_id.to_owned());
         std::thread::spawn(move || {
             let ended = chats.coding.ended(&begun);
+            let _delivery = chats.delivery.lock().unwrap();
+            chats.review_steers(&chat_id, &begun.run);
             let ended = chats.end_watch(&chat_id, &begun.run, ended);
+            drop(_delivery);
             // Asking GitHub about a pull request can take a while, so the ending is shown first.
-            if let Some(job) = ended.filter(|job| job.state != "working") {
+            if let Some(job) = ended.filter(|job| job.state != "working" && job.state != "waiting")
+            {
                 chats.check_job(&job.id, &job.session_id);
             }
         });
@@ -2109,6 +2176,7 @@ impl Chats {
         match jobs {
             Ok(jobs) => {
                 for job in jobs {
+                    self.push.saw(&job);
                     let _ = self.events.send(Event::Job { job });
                 }
             }
@@ -2124,19 +2192,39 @@ impl Chats {
     /// Stop_job stops the session a card's work is in, as its Stop button asks, and returns
     /// once its process has ended.
     pub fn stop_job(&self, chat_id: &str, id: &str) -> Result<(), Failure> {
+        let _delivery = self.delivery.lock().unwrap();
         let job = self.store.lock().unwrap().job(id)?;
         let job = job
             .filter(|job| job.chat_id == chat_id)
             .ok_or_else(|| Failure::new(404, "not_found", "no such job"))?;
+        if job.state == "waiting" {
+            let stopped = self.store.lock().unwrap().stop_waiting_job(id, now_ms())?;
+            self.show_jobs(Ok(Vec::from_iter(stopped.clone())));
+            if let Some(job) = stopped {
+                if let Some(chats) = self.me.upgrade() {
+                    std::thread::spawn(move || chats.check_job(&job.id, &job.session_id));
+                }
+            }
+            return Ok(());
+        }
         let working = self.store.lock().unwrap().working_job_runs()?;
         let run = working
             .into_iter()
+            .filter(|w| w.chat_id == chat_id)
             .map(|w| w.begun.run)
             .find(|run| run.session.session_id == job.session_id);
         if let Some(run) = run.filter(|_| job.state == "working") {
-            self.coding
-                .stop_run(&run)
-                .map_err(|message| Failure::new(409, "not_stopped", message))?;
+            self.store
+                .lock()
+                .unwrap()
+                .stopped_steers(&run.run_id, true)?;
+            if let Err(message) = self.coding.stop_run(&run) {
+                self.store
+                    .lock()
+                    .unwrap()
+                    .stopped_steers(&run.run_id, false)?;
+                return Err(Failure::new(409, "not_stopped", message));
+            }
         }
         Ok(())
     }
@@ -2198,24 +2286,59 @@ impl Chats {
         let me = Arc::downgrade(self);
         let taken = reactor.on_tool(move |call| {
             let result = crate::jobs::report(&call.name, &call.arguments);
-            crate::jobs::answer(result.map(|report| {
-                if let Some(chats) = me.upgrade() {
-                    let jobs = chats
-                        .store
-                        .lock()
-                        .unwrap()
-                        .job_report(&call.session, &report);
-                    chats.show_jobs(jobs);
+            crate::jobs::answer(result.and_then(|report| {
+                let chats = me
+                    .upgrade()
+                    .ok_or("Covalent cannot save this report right now.")?;
+                let jobs = chats
+                    .store
+                    .lock()
+                    .unwrap()
+                    .job_report(&call.session, &report);
+                match jobs {
+                    Ok(jobs) => {
+                        chats.show_jobs(Ok(jobs));
+                        Ok(())
+                    }
+                    Err(crate::jobs::JobReportError::Refused(message)) => Err(message),
+                    Err(crate::jobs::JobReportError::Database(error)) => {
+                        chats.show_jobs(Err(error));
+                        Err("Covalent could not save this job report; try again.".into())
+                    }
                 }
             }))
         });
         if let Err(error) = taken {
             eprintln!("covalent: coding sessions cannot report: {}", error.message);
         }
+        // Re-evaluate silence-driven lateness even after a server restart. The
+        // weak reference and the unlocked sleep let a Chats instance go away.
+        let timer = Arc::downgrade(self);
+        std::thread::spawn(move || loop {
+            let Some(chats) = timer.upgrade() else { break };
+            let changed = chats.store.lock().unwrap().slipped_jobs(now_ms());
+            chats.show_jobs(changed);
+            drop(chats);
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        });
         let left = self.store.lock().unwrap().working_job_runs();
         for working in left.map_err(|e| e.to_string())? {
             self.watch(&working.chat_id, working.begun);
         }
+        let pending = self
+            .store
+            .lock()
+            .unwrap()
+            .pending_deliveries()
+            .map_err(|e| e.to_string())?;
+        let recovery = self.clone();
+        std::thread::spawn(move || {
+            for id in pending {
+                if let Err(error) = recovery.deliver(&id, true) {
+                    eprintln!("covalent: recover job delivery: {error}");
+                }
+            }
+        });
         let unchecked = self.store.lock().unwrap().unchecked_jobs();
         let chats = self.clone();
         std::thread::spawn(move || {
@@ -3043,6 +3166,23 @@ fn chat_tool_schema(tools: &[HostTool]) -> ChatToolSchema {
     }
 }
 
+/// Only name job_answer when this opening actually declared a usable tool.
+fn has_job_answer(tools: &[HostTool]) -> bool {
+    if chat_tool_schema(tools) == ChatToolSchema::Unknown {
+        return false;
+    }
+    let mut found = tools.iter().filter(|tool| tool.name == "job_answer");
+    let Some(tool) = found.next() else {
+        return false;
+    };
+    let expected = crate::tools::declarations("", false)
+        .into_iter()
+        .find(|t| t.name == "job_answer");
+    found.next().is_none()
+        && expected
+            .is_some_and(|expected| !tool.read_only && tool.input_schema == expected.input_schema)
+}
+
 /// The pinned Session API does not expose host_tools, and checkpoint::load takes a lease
 /// that must be released before resume_session can acquire its own. Read the v2 envelope
 /// independently without opening the legacy lease, with the same payload digest check.
@@ -3140,6 +3280,120 @@ pub fn now_ms() -> i64 {
 mod tests {
     use super::*;
     include!("confirmation_chat_tests.rs");
+
+    #[test]
+    fn timing_thread_publishes_one_silent_slip() {
+        use crate::coding::tests::{coding, eventually, isolated};
+        let Some(root) = isolated("chats::tests::timing_thread_publishes_one_silent_slip") else {
+            return;
+        };
+        let coding = coding(&root);
+        let launch = Launch {
+            model: Some("gpt-6.1-sol".into()),
+            effort: Some("low".into()),
+            title_model: None,
+            title_effort: None,
+            scripted: None,
+            data: coding.data.clone(),
+            images: false,
+            mcp_servers: vec![],
+            google: None,
+        };
+        let chats = Chats::with_coding(
+            Store::open(&root.join("covalent.db")).unwrap(),
+            launch,
+            coding,
+        );
+        let chat = chats.create(None, None).unwrap().id;
+        chats
+            .send(
+                &chat,
+                "START_TEST_SESSION",
+                "START_TEST_SESSION",
+                false,
+                &[],
+            )
+            .unwrap();
+        eventually("the first session to end", || {
+            chats
+                .jobs(&chat)
+                .unwrap()
+                .iter()
+                .any(|j| j.state == "finished")
+                && chats
+                    .get(&chat)
+                    .unwrap()
+                    .1
+                    .iter()
+                    .all(|m| m.status != "pending")
+        });
+        chats
+            .send(&chat, "HOLD_TEST_SESSION", "HOLD_TEST_SESSION", false, &[])
+            .unwrap();
+        eventually("the held job", || {
+            chats
+                .jobs(&chat)
+                .unwrap()
+                .iter()
+                .any(|j| j.state == "working")
+        });
+        chats.follow_jobs().unwrap();
+        let mut events = chats.events.subscribe();
+        let now = now_ms();
+        let id = {
+            let store = chats.store.lock().unwrap();
+            let seat = store
+                .working_job_runs()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.chat_id == chat)
+                .unwrap()
+                .begun
+                .run
+                .session
+                .instance_id;
+            for (done, at) in [(0, now - 1000), (1, now - 900), (2, now - 800)] {
+                store
+                    .count_jobs(&seat, "Counting", Some((done, 8)), true, at)
+                    .unwrap();
+            }
+            store
+                .jobs(&chat)
+                .unwrap()
+                .into_iter()
+                .find(|j| j.state == "working")
+                .unwrap()
+                .id
+        };
+        let mut saw = 0;
+        eventually("the slipped job event", || {
+            while let Ok(event) = events.try_recv() {
+                if let Event::Job { job } = event {
+                    if job.id == id && job.left.is_some_and(|l| l.slipped) {
+                        saw += 1;
+                    }
+                }
+            }
+            saw > 0
+        });
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        while let Ok(event) = events.try_recv() {
+            if let Event::Job { job } = event {
+                if job.id == id && job.left.is_some_and(|l| l.slipped) {
+                    saw += 1;
+                }
+            }
+        }
+        assert_eq!(saw, 1);
+        std::fs::write(root.join("release-held-model"), "").unwrap();
+        eventually("the held job to finish", || {
+            chats
+                .jobs(&chat)
+                .unwrap()
+                .iter()
+                .any(|j| j.id == id && j.state == "finished")
+        });
+    }
 
     /// A job's card follows it from the reply that started it to its ending, through guidance
     /// given mid-turn, the session's own reports and a restart of Covalent.
@@ -3653,6 +3907,7 @@ mod tests {
         let store = Store::open(&dir.join("covalent.db")).unwrap();
         let chats = Chats::with_coding(store, launch, coding.clone());
         let reopened = chats.session(&old_id).unwrap();
+        assert!(!chats.live.lock().unwrap()[&old_id].job_answer);
         // This local control writes a fresh checkpoint from the resumed configuration.
         apply(
             &reopened,
@@ -3691,6 +3946,7 @@ mod tests {
         reopened.close().unwrap();
 
         let new_id = chats.create(None, None).unwrap().id;
+        assert!(chats.live.lock().unwrap()[&new_id].job_answer);
         let saved = checkpoint(&new_id);
         let start = session_start(&saved);
         assert_eq!(
