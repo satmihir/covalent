@@ -40,6 +40,12 @@ export default defineConfig({
       testMatch: ["**/browser/sidebar-baseline.spec.ts", "**/browser/mcp-disclosure.spec.ts", "**/browser/mcp-consent.spec.ts", "**/browser/connections.spec.ts"],
       use: { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true },
     },
+    {
+      name: "bugs",
+      testMatch: "**/browser/bug-*.spec.ts",
+      timeout: 45_000,
+      use: { viewport: { width: 1280, height: 800 } },
+    },
     statusProject("desktop-light", "Desktop Chrome", "light"),
     statusProject("desktop-dark", "Desktop Chrome", "dark"),
     statusProject("mobile", "Pixel 7", "light"),

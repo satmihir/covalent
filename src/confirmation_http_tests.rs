@@ -534,10 +534,10 @@ mod confirmations {
     }
 
     #[tokio::test]
-    async fn malformed_tools_mismatched_fallback_and_multiple_candidates_stay_plain_text() {
-        if !isolated("http::tests::confirmations::malformed_tools_mismatched_fallback_and_multiple_candidates_stay_plain_text", &[]) { return; }
+    async fn malformed_tools_stay_plain_and_last_complete_question_is_published() {
+        if !isolated("http::tests::confirmations::malformed_tools_stay_plain_and_last_complete_question_is_published", &[]) { return; }
         let fallback = format!("{PROMPT}\n\nReply Yes or No.");
-        for calls in [
+        for (index, calls) in [
             vec![
                 tool(
                     "invalid",
@@ -560,17 +560,21 @@ mod confirmations {
             ],
             // Prose alone is never parsed as an interactive question.
             vec![text(&fallback)],
-        ] {
+        ].into_iter().enumerate() {
             let dir = tempfile::tempdir().unwrap();
             let mut responses = vec![text("Confirmation test")];
             responses.extend(calls);
             let (app, _chats) = scripted_app(dir.path(), responses);
             let (_id, snapshot) = begin(&app).await;
             assert_eq!(snapshot["messages"][3]["status"], "complete", "{snapshot}");
-            assert!(
-                snapshot["messages"][3].get("widget").is_none(),
-                "{snapshot}"
-            );
+            if index == 2 || index == 3 {
+                assert_eq!(snapshot["messages"][3]["widget"]["prompt"], PROMPT, "{snapshot}");
+                if index == 2 {
+                    assert!(snapshot["messages"][3]["text"].as_str().unwrap().contains("Actually, do something different."));
+                }
+            } else {
+                assert!(snapshot["messages"][3].get("widget").is_none(), "{snapshot}");
+            }
         }
     }
 

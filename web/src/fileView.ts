@@ -3,7 +3,7 @@ import type { Action } from "./api.ts";
 /** LARGEST_TEXT is the biggest file the panel shows as text; larger ones are downloads. */
 export const LARGEST_TEXT = 1024 * 1024;
 
-const PICTURES = ["png", "jpg", "jpeg", "webp", "gif"];
+const PICTURES = ["png", "jpg", "jpeg", "webp", "gif", "bmp"];
 
 /** Kind says how the panel shows a file: as a picture, as text it still has to decode, or
  *  only as a download. The server serves exactly these pictures inline. */
@@ -36,11 +36,36 @@ export function size(bytes: number): string {
   return `${value < 10 ? value.toFixed(1) : Math.round(value)} ${units[unit]}`;
 }
 
+/** Normalize an activity path without ever resolving outside this chat's folder. */
+export function folderPath(path: string, workspace?: string | null): string | null {
+  if (path.startsWith("/")) {
+    if (!workspace || workspace === "." || workspace === ".." || workspace.includes("/")) return null;
+    const absolute = path.split("/");
+    // A data directory can itself be under a directory named workspaces. Do not skip
+    // over another chat's workspace ID in order to match a nested lookalike.
+    const root = absolute.findIndex((part, i) => part === "workspaces" &&
+      (absolute[i + 1] === workspace || /^[0-9a-f]{16}$/.test(absolute[i + 1] ?? "")));
+    if (root < 0 || absolute[root + 1] !== workspace || absolute.slice(0, root).includes("..")) return null;
+    path = absolute.slice(root + 2).join("/");
+  }
+  const parts: string[] = [];
+  for (const part of path.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (!parts.length) return null;
+      parts.pop();
+    } else parts.push(part);
+  }
+  return parts.length ? parts.join("/") : null;
+}
+
 /** Touched lists the files a reply created or changed, in the order it first touched them. */
-export function touched(activity: Action[]): string[] {
+export function touched(activity: Action[], workspace?: string | null): string[] {
   const writers = ["write_file", "edit_file", "generate_image"];
   const paths = activity
-    .filter((a) => a.state === "done" && a.target && writers.includes(a.tool))
-    .map((a) => a.target as string);
+    .filter((a) => writers.includes(a.tool))
+    .flatMap((a) => a.targets?.length ? a.targets : a.state === "done" && a.target ? [a.target] : [])
+    .map((path) => folderPath(path, workspace))
+    .filter((path): path is string => path !== null);
   return [...new Set(paths)];
 }

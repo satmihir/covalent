@@ -1,6 +1,7 @@
 /** Audio is the browser's side of voice: recording one dictated turn, and playing a reply. */
 
 import { ApiError } from "./api";
+import { SpeechBroken } from "./voiceLoop";
 
 /** RATE matches the server's speech stream: mono 16-bit little-endian PCM. */
 const RATE = 24000;
@@ -109,8 +110,12 @@ export function play(url: string, onAudio?: () => void, shared?: AudioContext): 
     let next = 0;
     let carry: number | null = null;
     let last: AudioBufferSourceNode | null = null;
+    let broken = false;
     for (;;) {
-      const { value, done } = await reader.read();
+      const { value, done } = await reader.read().catch(() => {
+        broken = true;
+        return { value: undefined, done: true as const };
+      });
       if (done || stopped) break;
       // A chunk may split a sample; its first byte waits for the next chunk.
       let bytes = value;
@@ -148,6 +153,8 @@ export function play(url: string, onAudio?: () => void, shared?: AudioContext): 
         ended.onended = () => resolve();
       });
     }
+    // What had arrived is heard first.
+    if (broken) throw new SpeechBroken("Reading aloud failed. Please try again.");
   };
 
   const done = run()

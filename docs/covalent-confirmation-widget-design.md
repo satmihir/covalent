@@ -180,18 +180,21 @@ is conversational behavior, not an execution sandbox.
    Run. Revalidate arguments/outcome equality. Require complete bytes, no
    omitted blocks/payload, no uncertain outcome, and deduplicate by call ID.
    Collect before projecting entries into activity rows.
-4. Require **exactly one distinct successful candidate** and a successful,
-   non-refused completed Run. Require final reply, after outer whitespace trim,
-   to equal that candidate's `fallback_text`. This deliberately narrow rule
-   prevents binding buttons to a question the final answer revised or contradicted.
-   Failed calls followed by one corrected successful call are fine. Two distinct
-   successful calls mean no widget; repeated observations of one call do not.
+4. Require a successful, non-refused completed Run and a fully validated question
+   as its last tool call. Repeated successful questions select the last one;
+   any later tool invocation, even a failed one, prevents the earlier question
+   from becoming actionable. Repeated observations of one call do not reorder it.
+   Final prose need not reproduce `fallback_text`: the validated call defines the
+   question. No tool permission is granted by answering it.
 5. If any check fails, save the normal text/status and no interactive metadata.
    Do not parse text as JSON, infer a question with a classifier, or manufacture
    a replacement answer. Log a bounded reason for debugging, not the full prompt.
    The tool instructions already ensure plain text is available in normal use.
-6. On valid completion, allocate a server ID, persist the canonical final text
+6. On valid completion, allocate a server ID, persist the canonical fallback
    plus widget in the same `finish_message` transaction, then publish `message`.
+   Preserve substantive model closing words ahead of the fallback and show them
+   beside the controls; whitespace-only differences need not be duplicated.
+   The original model words remain in the Session's history.
    Check under the chat gate that no newer validated foreground submission
    intent occurred while this Run finished (using the generation below). If one
    did, persist the widget as `stale`, not `pending`, even if that send failed.
@@ -199,8 +202,9 @@ is conversational behavior, not an execution sandbox.
 There is no live widget preview in v1. Streaming remains readable plain text.
 The activity list may show “Asking for confirmation”; it must not show an
 approval control. Only the finished assistant row gets buttons. Copy and speech
-still receive the ordinary fallback text. This strict final-text rule trades
-some model compliance failures for a small, unambiguous first implementation.
+receive the retained closing words and ordinary fallback text. If the model's
+words conflict with the question, both remain visible; the answer is bound only
+to the validated question, never to a tool permission.
 
 ## 3. Wire and storage contract
 
@@ -850,8 +854,9 @@ source-line references in the baseline inventory are historical, not current.
 | Exactly-once continuation via an outbox and Session reconciliation | More machinery and dependency guarantees than this task needs. A durable claim plus explicit unresolved recovery is honest and bounded. |
 | Multiple simultaneous confirmations or custom labels | Makes typed replies ambiguous and encourages a form engine. Ask one question per foreground turn first. |
 
-Costs of the recommendation: one tool round trip, a strict final-text convention,
-new-chat-only emission, and conservative unresolved/stale states. These are
+Costs of the recommendation: one tool round trip, possible repeated prose when
+the model's closing text differs from the canonical question, new-chat-only
+emission, and conservative unresolved/stale states. These are
 intentional limits, not promises that ordinary model instructions enforce safety.
 
 ## 12. Questions for Mihir

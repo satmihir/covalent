@@ -72,6 +72,8 @@ export type Action = {
   tool: string;
   /** target is the path or search text the call names. */
   target: string | null;
+  /** Files actually changed by a multi-file edit, including a partially failed edit. */
+  targets?: string[];
   state: "working" | "done" | "failed" | "stopped";
   /** operation is what a file tool reported doing, such as "create" or "update". */
   operation: string | null;

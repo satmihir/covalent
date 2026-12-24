@@ -1,9 +1,11 @@
-import { useId, useState, type RefObject } from "react";
+import { useEffect, useId, useState, type RefObject } from "react";
 import type { GenericWidget, ConfirmationValue } from "./confirmation";
 import { widgetDefaults, widgetFields, widgetValue, type WidgetComponent, type WidgetValue } from "./widget";
 
 type Props = {
   widget: GenericWidget;
+  draftKey: string;
+  drafts: Map<string, WidgetValue>;
   disabled: boolean;
   statusId: string;
   promptId: string;
@@ -12,18 +14,25 @@ type Props = {
 };
 
 /** Fixed native controls only. Model text never becomes markup, styles, links, or handlers. */
-export function WidgetForm({ widget, disabled, statusId, promptId, status, onAnswer }: Props) {
+export function WidgetForm({ widget, draftKey, drafts, disabled, statusId, promptId, status, onAnswer }: Props) {
   const id = useId();
   // ConfirmationPanel keys this form by widget ID: resyncs must not overwrite edits.
-  const [answers, setAnswers] = useState<WidgetValue>(() => widgetDefaults(widget.spec));
+  const [answers, setAnswers] = useState<WidgetValue>(() => drafts.get(draftKey) ?? widgetDefaults(widget.spec));
   const [error, setError] = useState(false);
+  useEffect(() => {
+    if (widget.state === "resolved") drafts.delete(draftKey);
+  }, [widget.state, drafts, draftKey]);
   const fields = widgetFields(widget.spec);
   const direct = fields.length === 1 && fields[0].type === "buttons";
   const recorded = widget.response && typeof widget.response.value === "object" ? widget.response.value : null;
   const values = recorded ?? answers;
   const summary = widget.state === "stale" ? "Attempted answers" : widget.state !== "resolved" ? "Answer awaiting confirmation"
     : widget.response?.source === "voice" ? "Understood from voice" : "Submitted answers";
-  const set = (field: string, value: string | string[]) => setAnswers((seen) => ({ ...seen, [field]: value }));
+  const set = (field: string, value: string | string[]) => setAnswers((seen) => {
+    const next = { ...seen, [field]: value };
+    drafts.set(draftKey, next);
+    return next;
+  });
   const submit = (value: WidgetValue) => {
     if (disabled) return;
     if (!widgetValue(widget.spec, value)) { setError(true); return; }

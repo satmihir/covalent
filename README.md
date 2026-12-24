@@ -157,6 +157,17 @@ cd web && npm run dev
 | `COVALENT_MCP_SERVERS` | unset | Comma-separated re:agent MCP server aliases for discovery in regular chat threads. |
 | `COVALENT_GOOGLE_CLIENT_ID`, `COVALENT_GOOGLE_CLIENT_SECRET` | unset | The Google client that [Google account](#google-account) sign-in uses. Set both or neither. |
 
+An empty `COVALENT_DATA_DIR` uses the default, just like an unset one. Earlier
+versions treated an empty value as the working directory; if you kept chats
+there, set `COVALENT_DATA_DIR` to that directory explicitly to find them. A
+relative data directory is resolved against the working directory where Covalent
+starts; use the same location when starting it from another directory.
+
+For a catalog model, an unsupported `COVALENT_EFFORT` or
+`COVALENT_TITLE_EFFORT` stops startup with an error naming the setting and
+model. Unlisted models may use gateway-specific efforts and are not checked
+against the catalog.
+
 re:agent's own settings, such as `REAGENT_OPENAI_BASE_URL`, apply as usual.
 Sessions are saved in re:agent's session store with the origin label
 `covalent`, which keeps them out of the CLI's session picker and `--continue`.
@@ -263,7 +274,8 @@ its data folder as `token`, readable only by you. Print it with:
 ```
 
 A browser asks for it once and then remembers for a year, in a cookie the page's
-scripts cannot read. Any other client sends it with each request as
+scripts cannot read. If you opened a chat or live-session link, sign-in returns
+you to that view. Any other client sends it with each request as
 `Authorization: Bearer <token>`. Every request needs it, including ones from
 this machine: behind a proxy, every request looks like one of those. The one
 exception is the page Google sends you back to after a
@@ -288,8 +300,9 @@ the text stays in its history, so later turns neither repeat it nor disturb the
 provider's cached prompt. Clearing every field tells each chat, once, to
 disregard the earlier personalization. Empty fields add nothing, title requests
 never see them, and the free text fields are capped at 4000 bytes each. If
-re:agent compacts a very long chat, the personalization survives only as its
-summary keeps it.
+re:agent compacts a very long chat automatically, the personalization survives
+only as its summary keeps it. After recovery from an interrupted reply, Covalent
+sends the current personalization again.
 
 ## Web search
 
@@ -303,7 +316,16 @@ search. Chats created before search was added keep their saved setting.
 New chats can ask a Yes/No question with inline buttons. You can also type or
 say exactly “Yes” or “No” (with optional final punctuation). Older chats keep
 ordinary text questions. During voice mode, say your answer or leave voice mode
-to use the buttons.
+to use the buttons. A completed reply uses the last validated question the
+model asked with a question tool, if no later tool call followed it. Any other
+closing words remain visible alongside that question. Forms can also present
+choices and text fields. If an answer could refer to different choices or fields,
+Covalent does not guess: use an unambiguous position or the form controls. A
+spoken ambiguous answer prompts a clarification. For a spoken free-text form
+answer, Covalent may make a separate model call to distinguish an answer from a
+request for help; this can take a little longer and the interpretation may be
+wrong. A short name-like answer can be accepted directly. If interpretation
+fails, the words remain in the thread and the form asks for clarification.
 
 Answers are saved with the question and survive reload. A newer message makes
 an unanswered question inactive; old buttons cannot answer a different question.
@@ -445,13 +467,20 @@ to 10 per message and 20 MB each, into the chat's folder under their own names;
 a name already taken gets a number (`photo-2.jpg`), so an upload never replaces
 a file. The model is told which files came with the message and opens them
 with its tools: it reads and edits text files, looks at pictures, and edits a
-picture by making a new one from it, keeping the original. It cannot read PDF
-or Office files; those can still be stored and downloaded.
+picture by making a new one from it, keeping the original. The model's picture
+tool accepts still PNG, JPEG and WebP; other formats such as GIF or BMP can be
+stored and viewed in the page but need conversion before the model can inspect
+them. It cannot read PDF or Office files; those can still be stored and downloaded.
 
 A chat cannot run programs or commands itself (coding sessions can; see below),
-and its file tools stay inside its own folder. One reply can make at most 40 tool calls in 30 model requests. Web
-search stays on, so a chat that has read a file could put its text into a
-search query. Folders are never deleted, including when a chat is archived.
+and its file tools stay inside its own folder. One reply can make at most 40
+tool calls in 30 model requests. If a reply hits a limit or another error leaves
+the chat unable to continue, the next message first summarizes the model's
+history to recover it. The visible thread and files stay intact, but the model
+remembers earlier turns only as the summary describes them; summarizing also
+uses a model request. If recovery fails, the message is not sent and you can
+try again. Web search stays on, so a chat that has read a file could put its
+text into a search query. Folders are never deleted, including when a chat is archived.
 Chats created before folders existed keep working as they did, without files.
 
 Covalent answers only requests addressed to this machine (`127.0.0.1`,
@@ -553,8 +582,10 @@ with a summary of changes and checks, then a `Next:` line suggesting one step
 or asking for a decision. The notice excerpts that report; it doesn't verify
 success. The chat may briefly mention it after a later answer if relevant.
 Nothing sends a message or starts speaking on its own. Only notices
-that fit the turn's context are offered; they stop being pending once that reply
-finishes normally, whether or not it mentions them. Recorded notices survive
+that fit the turn's context are offered; notices too long ever to fit are
+shortened for the model and marked as such, while the full notice remains in
+the thread. They stop being pending once that reply finishes normally, whether
+or not it mentions them. Recorded notices survive
 a restart, but Covalent forgets which unobserved turns it was watching.
 
 In the web sidebar, a pulsing ring means the chat has a coding turn in progress.
@@ -614,8 +645,9 @@ Limits:
 Install Anthropic's Claude Code yourself and sign in to it with your plan, under
 the OS account that runs Covalent. Covalent uses the `claude` on its `PATH`, or
 the program `COVALENT_CLAUDE_CODE` names. It never installs Claude Code or signs
-in for you. API keys and proxy settings in Covalent's environment are kept from
-the session, so it runs on the plan you signed in to; Covalent does not check
+in for you. Covalent's own API keys and secrets, and proxy settings, are kept from
+the session, so it runs on the plan you signed in to; keys your project uses, and
+Go's `GOPROXY`, still reach it. Covalent does not check
 which plan that is or how much of it is left. A turn that hits the plan's limit
 ends with a notice that says so.
 
@@ -684,7 +716,8 @@ cd web && npm run typecheck && npm test
 ```
 
 The Rust tests run offline with scripted re:agent Sessions, fake providers and
-a temporary HOME. `npm test` runs voice mode's turn-taking rules with Node's
+a temporary HOME. `tests/bugs` drives the real program over HTTP, one file per bug
+that was fixed. `npm test` runs voice mode's turn-taking rules with Node's
 built-in test runner; check the rest of the frontend in a browser against the
 running binary.
 

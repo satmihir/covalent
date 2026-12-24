@@ -681,11 +681,35 @@ impl Follower {
     fn saved_rows(&self) -> Vec<Row> {
         let mut rows = vec![];
         let mut calls = vec![];
-        if let Ok(page) = read_saved_entries(&self.id, None, 100) {
+        // Saved history is paged backwards, and each page reads the whole checkpoint, so stop
+        // once the pages hold ROWS rows. Replay in chronological order so tool outcomes can
+        // update their calls just as they do in a live view.
+        let mut pages = Vec::new();
+        let mut held = 0;
+        let mut end = None;
+        while let Ok(page) = read_saved_entries(&self.id, end, 100) {
+            let start = page.start;
+            if page.entries.is_empty() {
+                break;
+            }
+            let mut found = vec![];
             for entry in &page.entries {
+                project(entry, &mut vec![], &mut found);
+            }
+            held += found.len();
+            pages.push(page.entries);
+            if start == 0 || held >= ROWS {
+                break;
+            }
+            end = Some(start);
+        }
+        for page in pages.iter().rev() {
+            for entry in page {
                 project(entry, &mut calls, &mut rows);
             }
         }
+        let start = rows.len().saturating_sub(ROWS);
+        rows.drain(..start);
         rows
     }
 

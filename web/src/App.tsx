@@ -75,11 +75,17 @@ function bump(chats: Chat[], id: string): Chat[] {
 
 export function App() {
   const [chats, setChats] = useState<Chat[]>([]);
+  const chatsRef = useRef(chats);
+  chatsRef.current = chats;
+  const chatsRequest = useRef(0);
+  const chatsApplied = useRef(0);
+  const chatsRevision = useRef(0);
   // null until the first successful chat bootstrap; older servers may omit the aliases.
   const [mcpServers, setMcpServers] = useState<string[] | null>(null);
   // null until the user changes a new chat's servers: the server then applies its defaults.
   const [newDisabled, setNewDisabled] = useState<string[] | null>(null);
   const [mcpOptIn, setMcpOptIn] = useState<string[]>([]);
+  const previousMcpServers = useRef<string[] | null>(null);
   const [mcpOpen, setMcpOpen] = useState(false);
   const [mcpError, setMcpError] = useState<string | null>(null);
   const mcpButton = useRef<HTMLButtonElement>(null);
@@ -109,6 +115,8 @@ export function App() {
     updateReads();
   }, [reads]);
   const [messages, setMessages] = useState<Message[]>([]);
+  // Unsaved widget answers belong to this page session, not the mounted thread.
+  const widgetDrafts = useRef(new Map<string, Record<string, string | string[]>>());
   const [draft, setDraft] = useState("");
   const draftRef = useRef(draft);
   draftRef.current = draft;
@@ -116,7 +124,10 @@ export function App() {
   const [, updateBinding] = useReducer((n: number) => n + 1, 0);
   const [dictating, setDictating] = useState(false);
   const [sending, setSending] = useState(false);
-  const sendLock = useRef(false);
+  // Messages on their way, by chat, so each finishes for its own chat while another is open.
+  // A chat that has no ID yet goes by the visit that is making it.
+  const sends = useRef(new Map<string, Message[]>());
+  const sendKey = () => current.current ?? `new:${selection.current}`;
   const typedAttempt = useRef<{ chatId: string | null; text: string; spoken: boolean; binding: string | null; requestId: string } | null>(null);
   const [confirmationAttempts, setConfirmationAttempts] = useState<Record<string, ConfirmationAttempt>>({});
   const attempts = useRef<Record<string, ConfirmationAttempt>>({});
@@ -125,6 +136,12 @@ export function App() {
   const [readyChat, setReadyChat] = useState<string | null>(null);
   // Attachments wait here until the message they belong to is sent.
   const [attached, setAttached] = useState<File[]>([]);
+  const attachedRef = useRef(attached);
+  attachedRef.current = attached;
+  // Drafts and their question bindings belong to the chat where they were written.
+  const drafts = useRef(new Map<string | null, { text: string; files: File[]; binding: { chatId: string | null; id: string | null } | null }>());
+  // A new-chat dictation may finish after that draft has become a real chat.
+  const createdDrafts = useRef(new Map<number, string>());
   const [dropping, setDropping] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -162,10 +179,14 @@ export function App() {
   // openChat is the open chat as last read, including an archived one the sidebar omits.
   const [openChat, setOpenChat] = useState<Chat | null>(null);
   const [models, setModels] = useState<Model[]>([]);
+  const [modelError, setModelError] = useState<string | null>(null);
+  const modelsLoaded = useRef(false);
+  const modelsRequest = useRef(0);
   const [defaultChoice, setDefaultChoice] = useState<Choice | null>(null);
   const [newChoice, setNewChoice] = useState<Choice | null>(remembered);
   const current = useRef(chatId);
   const selection = useRef(0);
+  const visit = useRef(0);
   // Previews change many times a second; the ref is applied at once and shown once per frame.
   const previewRef = useRef<Record<string, Preview>>({});
   const [previews, setPreviews] = useState<Record<string, Preview>>({});
@@ -194,6 +215,18 @@ export function App() {
   };
   const beginDictation = () => {
     if (!draftBinding.current) draftBinding.current = captureBinding();
+    return draftBinding.current;
+  };
+  const appendTranscript = (chat: string | null, selected: number, text: string, binding: { chatId: string | null; id: string | null } | null) => {
+    const id = chat ?? createdDrafts.current.get(selected) ?? null;
+    const append = (draft: string) => trimConversationText(draft) ? `${draft.replace(/\p{White_Space}+$/u, "")} ${text}` : text;
+    if (current.current === id) {
+      if (binding?.id || !draftBinding.current) draftBinding.current = binding;
+      changeDraft(append(draftRef.current));
+    } else {
+      const saved = drafts.current.get(id) ?? { text: "", files: [], binding: null };
+      drafts.current.set(id, { ...saved, binding: binding?.id ? binding : saved.binding ?? binding, text: append(saved.text) });
+    }
   };
 
   const stopSpeaking = useCallback(() => {
@@ -233,14 +266,23 @@ export function App() {
 
   const select = useCallback(
     (id: string | null) => {
+      drafts.current.set(current.current, { text: draftRef.current, files: attachedRef.current, binding: draftBinding.current });
+      const saved = drafts.current.get(id);
+      draftRef.current = saved?.text ?? "";
+      draftBinding.current = saved?.binding ?? null;
+      attachedRef.current = saved?.files ?? [];
+      setDraft(draftRef.current);
+      setAttached(attachedRef.current);
       selection.current++;
+      if (id !== current.current) visit.current++;
       current.current = id;
       consent.select(id);
       setChatId(id);
-      setMessages([]);
+      const inFlight = id === null ? undefined : sends.current.get(id);
+      setMessages(inFlight ?? []);
+      setSending(!!inFlight);
       setReadyChat(null);
       setOpenChat(null);
-      setNewDisabled(null);
       setMcpOpen(false);
       setMcpError(null);
       showPreviews({});
@@ -249,7 +291,6 @@ export function App() {
       stopSpeaking();
       closeVoiceMode();
       setFile(null);
-      setAttached([]);
     },
     [showPreviews, stopSpeaking, closeSidebar, closeVoiceMode, consent],
   );
@@ -274,7 +315,12 @@ export function App() {
         }
         // A read started before a settings write must not undo its response.
         if (revision === settingsRevision.current) setOpenChat(merge(snapshot.chat));
-        setMessages((list) => reconcile(snapshot.messages, list, id));
+        setMessages((list) => {
+          const known = new Set(snapshot.messages.map((m) => m.id));
+          // A message still being sent is not in the snapshot; keep showing it.
+          const waiting = (sends.current.get(id) ?? []).filter((m) => !known.has(m.id.replace(/^local:/, "")));
+          return [...reconcile(snapshot.messages, list, id), ...waiting];
+        });
         showPreviews(snapshot.previews);
         if (connected.current && epoch === connectionEpoch.current) setReadyChat(id);
         return snapshot;
@@ -339,29 +385,71 @@ export function App() {
   );
 
   const refreshChats = useCallback(async () => {
-    const merge = mergeMcp();
-    const { chats, mcp_servers, mcp_opt_in } = await api.chats();
+    const request = ++chatsRequest.current;
+    let response: Awaited<ReturnType<typeof api.chats>>;
+    let merge: ReturnType<typeof mergeMcp>;
+    let revision: number;
+    do {
+      revision = chatsRevision.current;
+      merge = mergeMcp();
+      response = await api.chats();
+      // An older snapshot must not overwrite a later one, but it is used if the later one failed.
+      if (request < chatsApplied.current) return;
+      // A title, admission or archive can overtake this request without starting another.
+    } while (revision !== chatsRevision.current);
+    const { chats, mcp_servers, mcp_opt_in } = response;
     if (!Array.isArray(chats) || (mcp_servers !== undefined && (!Array.isArray(mcp_servers) || mcp_servers.some((alias) => typeof alias !== "string")))) {
       throw new Error("Could not load chat settings.");
     }
+    chatsApplied.current = request;
     const enabled = !!mcp_servers?.length;
     const newlyEnabled = enabled && !mcpConfigured.current;
     mcpConfigured.current = enabled;
     setChats(chats.map(merge));
-    setMcpServers(mcp_servers ?? []);
-    setMcpOptIn(mcp_opt_in ?? []);
+    const servers = mcp_servers ?? [];
+    const optIn = mcp_opt_in ?? [];
+    const previous = previousMcpServers.current;
+    previousMcpServers.current = servers;
+    setNewDisabled((disabled) => disabled === null ? null : [
+      ...disabled.filter((alias) => servers.includes(alias)),
+      ...optIn.filter((alias) => servers.includes(alias) && !previous?.includes(alias) && !disabled.includes(alias)),
+    ]);
+    setMcpServers(servers);
+    setMcpOptIn(optIn);
     // An existing chat may already be waiting for approval when this page opens.
     if (newlyEnabled) void consent.refresh(true, true);
   }, [consent, mergeMcp]);
+
+  const refreshModels = useCallback(async () => {
+    if (modelsLoaded.current) return;
+    const request = ++modelsRequest.current;
+    try {
+      const { models, default: fallback, default_effort } = await api.models();
+      if (modelsLoaded.current) return;
+      modelsLoaded.current = true;
+      setModels(models);
+      setDefaultChoice(fallback ? { model: fallback, effort: default_effort } : null);
+      setNewChoice((chosen) => {
+        const model = models.find((m) => m.id === chosen?.model);
+        if (!chosen || !model) return null;
+        const kept = chosen.effort !== null && model.efforts.includes(chosen.effort);
+        return { model: model.id, effort: kept ? chosen.effort : model.effort };
+      });
+      setModelError(null);
+    } catch (error) {
+      if (request === modelsRequest.current && !modelsLoaded.current) setModelError(describe(error));
+    }
+  }, []);
 
   const resync = useCallback(() => {
     connectionEpoch.current++;
     setReadyChat(null);
     refreshChats().catch(() => {});
+    void refreshModels();
     void refreshCodingStatus();
     if (mcpConfigured.current || consent.view.blocked) void consent.refresh(true);
     if (current.current) void load(current.current);
-  }, [consent, load, refreshChats, refreshCodingStatus]);
+  }, [consent, load, refreshChats, refreshCodingStatus, refreshModels]);
 
   useEffect(() => {
     refreshChats().catch((error) => setNotice({ text: describe(error), tone: "error" }));
@@ -370,18 +458,7 @@ export function App() {
       if (event.key === null || event.key.startsWith(CODING_READ_PREFIX)) updateReads();
     };
     addEventListener("storage", onStorage);
-    api.models().then(({ models, default: fallback, default_effort }) => {
-      setModels(models);
-      setDefaultChoice(fallback ? { model: fallback, effort: default_effort } : null);
-      // A remembered model this server no longer offers falls back to the default, and a
-      // remembered effort the model does not take to the model's own.
-      setNewChoice((chosen) => {
-        const model = models.find((m) => m.id === chosen?.model);
-        if (!chosen || !model) return null;
-        const kept = chosen.effort !== null && model.efforts.includes(chosen.effort);
-        return { model: model.id, effort: kept ? chosen.effort : model.effort };
-      });
-    }, () => {});
+    void refreshModels();
     api.voice().then(setVoice, () => {});
     open(idFromPath(), false);
     const onPop = () => open(idFromPath(), false);
@@ -392,7 +469,7 @@ export function App() {
       consent.select(null);
       closeVoiceMode();
     };
-  }, [closeVoiceMode, consent, open, refreshChats, refreshCodingStatus]);
+  }, [closeVoiceMode, consent, open, refreshChats, refreshCodingStatus, refreshModels]);
 
   useEffect(() => {
     const source = new EventSource("/api/events");
@@ -421,13 +498,20 @@ export function App() {
           showPreviews(rest);
         }
       } else if (event.type === "admitted") {
+        chatsRevision.current++;
         // A message this page sent is already shown, and its own send response reconciles it.
         const [user] = event.messages;
         if (event.chat_id === current.current) {
           setMessages((list) => (list.some((m) => m.id === `local:${user.id}`) ? list : event.messages.reduce(upsert, list)));
           if (mcpConfigured.current) void consent.refresh();
         }
-        setChats((list) => bump(list, event.chat_id));
+        if (!chatsRef.current.some((chat) => chat.id === event.chat_id)) {
+          // A first message from another device names a chat this page has never loaded.
+          void refreshChats().catch(() => {});
+          void refreshCodingStatus();
+        } else {
+          setChats((list) => bump(list, event.chat_id));
+        }
       } else if (event.type === "preview") {
         queued.current.push(event);
         if (!frame.current) frame.current = requestAnimationFrame(flushPreviews);
@@ -439,8 +523,16 @@ export function App() {
           showPreviews({ ...previewRef.current, [event.message_id]: { ...(known ?? empty), activity: event.activity } });
         }
       } else if (event.type === "title") {
-        setChats((list) => list.map((c) => (c.id === event.chat_id ? { ...c, title: event.title } : c)));
+        chatsRevision.current++;
+        if (!chatsRef.current.some((chat) => chat.id === event.chat_id)) {
+          // The title may arrive while the first list request is still in flight.
+          void refreshChats().catch(() => {});
+          void refreshCodingStatus();
+        } else {
+          setChats((list) => list.map((c) => (c.id === event.chat_id ? { ...c, title: event.title } : c)));
+        }
       } else if (event.type === "archived") {
+        chatsRevision.current++;
         setChats((list) => list.filter((c) => c.id !== event.chat_id));
         if (event.chat_id === current.current) {
           consent.select(null);
@@ -468,7 +560,7 @@ export function App() {
       cancelAnimationFrame(frame.current);
       frame.current = 0;
     };
-  }, [closeVoiceMode, consent, resync, flushPreviews, showPreviews, refreshCodingStatus]);
+  }, [closeVoiceMode, consent, resync, flushPreviews, showPreviews, refreshChats, refreshCodingStatus]);
 
   // In the iPhone app, voice mode is the app's: it says when it has ended, and is told when
   // this page ends it, by switching chats for one.
@@ -491,10 +583,19 @@ export function App() {
     const merge = mergeMcp();
     const chat = merge(await api.create(newChoice?.model ?? null, newChoice?.effort ?? null, newDisabled ?? undefined));
     setChats((list) => [chat, ...list]);
-    if (selection.current !== target || current.current) throw new Error("The active chat changed.");
+    createdDrafts.current.set(target, chat.id);
+    // Another chat was opened meanwhile: this one is ready, but it is not the one showing.
+    if (selection.current !== target || current.current) {
+      if (current.current) setNewDisabled(null);
+      return chat.id;
+    }
     // A chat made while events are arriving starts empty and in step: there is no snapshot to wait for.
     if (connected.current && epoch === connectionEpoch.current) setReadyChat(chat.id);
     setOpenChat(chat);
+    // The new-chat selection belongs to its draft: keep it through navigation,
+    // then start the next new chat with the server defaults.
+    setNewDisabled(null);
+    drafts.current.delete(null);
     current.current = chat.id;
     consent.select(chat.id);
     setChatId(chat.id);
@@ -507,21 +608,28 @@ export function App() {
   const send = async (
     text: string,
     spoken = false,
-    { files = [], paths = [], binding = draftBinding.current }: { files?: File[]; paths?: string[]; binding?: { chatId: string | null; id: string | null } | null } = {},
+    { files = [], paths = [], binding = draftBinding.current, fromRetry = false }: { files?: File[]; paths?: string[]; binding?: { chatId: string | null; id: string | null } | null; fromRetry?: boolean } = {},
   ): Promise<Reply | null> => {
     if (settingsPending || consent.view.blocked || (spoken && !voiceAllowed())) return null;
     const selected = selection.current;
     // VoiceLoop owns concurrent utterances and barge-in; do not serialize its sends.
-    if (!spoken && sendLock.current) return null;
+    let key = sendKey();
+    if (!spoken && sends.current.has(key)) return null;
     const target = binding ?? { chatId: current.current, id: null };
     const prior = typedAttempt.current;
-    const replay = !files.length && !paths.length && !!prior && prior.chatId === current.current && prior.text === text && prior.spoken === spoken && prior.binding === target.id;
+    const replay = !fromRetry && !files.length && !paths.length && !!prior && prior.chatId === current.current && prior.text === text && prior.spoken === spoken && prior.binding === target.id;
     // Route every spoken generic answer to its captured widget, including raw model-fallback speech.
     // Looking at the latest question only detects a changed target; it must never rebind the utterance.
-    const binary = replay || shouldBindAnswer(messagesRef.current, target.id, text, files.length + paths.length, spoken) ||
-      shouldBindAnswer(messagesRef.current, pendingConfirmation(messagesRef.current), text, files.length + paths.length, spoken) ||
+    const pendingQuestion = pendingConfirmation(messagesRef.current);
+    // An old prompt must not silently answer a newly active question.
+    if (fromRetry && pendingQuestion && shouldBindAnswer(messagesRef.current, pendingQuestion, text, files.length + paths.length)) {
+      setNotice({ text: "The question changed. Review it before sending this answer.", tone: "error" });
+      return null;
+    }
+    const binary = !fromRetry && (replay || shouldBindAnswer(messagesRef.current, target.id, text, files.length + paths.length, spoken) ||
+      shouldBindAnswer(messagesRef.current, pendingQuestion, text, files.length + paths.length, spoken) ||
       // If a generic question vanished during an utterance, never silently send that utterance unbound.
-      (!!target.id && !files.length && !paths.length && !messagesRef.current.some((m) => messageConfirmation(m)?.id === target.id));
+      (!!target.id && !files.length && !paths.length && !messagesRef.current.some((m) => messageConfirmation(m)?.id === target.id)));
     if (binary && !replay && (target.chatId !== current.current || target.id !== pendingConfirmation(messagesRef.current))) {
       setNotice({ text: "The question changed. Review it before sending this answer.", tone: "error" });
       return null;
@@ -533,18 +641,23 @@ export function App() {
     if (showMcpDisclosure) dismissMcp();
     const requestId = replay ? prior.requestId : crypto.randomUUID();
     if (binary) typedAttempt.current = { chatId: current.current, text, spoken, binding: target.id, requestId };
-    if (!spoken) {
-      sendLock.current = true;
-      setSending(true);
-    }
     const now = Date.now();
     const optimistic: Message[] = [
       { id: requestId, chat_id: chatId ?? "", role: "user", text, status: "complete", reason: null, created_at_ms: now, sources: [], images: [], activity: [], attachments: [] },
       { id: `local:${requestId}`, chat_id: chatId ?? "", role: "assistant", text: "", status: "pending", reason: null, created_at_ms: now, sources: [], images: [], activity: [], attachments: [] },
     ];
     const isOptimistic = (m: Message) => optimistic.some((o) => o.id === m.id);
+    if (!spoken) {
+      sends.current.set(key, optimistic);
+      setSending(true);
+    }
+    const sent = () => {
+      if (spoken || !sends.current.delete(key)) return;
+      if (key === sendKey()) setSending(false);
+    };
     setNotice(null);
-    if (!binary) {
+    if (!binary && !fromRetry) {
+      draftRef.current = "";
       setDraft("");
       draftBinding.current = null;
       setAttached([]);
@@ -553,46 +666,75 @@ export function App() {
     let id = current.current;
     try {
       id = await openedChat();
+      if (!spoken && key !== id) {
+        sends.current.delete(key);
+        key = id;
+        sends.current.set(key, optimistic);
+      }
       const uploaded = [...paths];
       for (const file of files) {
         uploaded.push((await api.upload(id, file)).path);
       }
       const sentTo = id;
-      if (binary && typedAttempt.current) typedAttempt.current.chatId = sentTo;
+      if (binary && typedAttempt.current?.requestId === requestId) typedAttempt.current.chatId = sentTo;
       // Uncertainty is checked before an identical explicit replay, never rebound to a new question.
       if (replay && !(await load(sentTo))) throw new Error("Could not check the previous answer. Try checking again when connected.");
-      if (selection.current !== selected || current.current !== sentTo || consent.view.blocked || (spoken && !voiceAllowed())) {
+      // A typed message goes to its own chat whichever one is open by now; speech stops with its page.
+      const left = selection.current !== selected || current.current !== sentTo;
+      if (spoken ? left || consent.view.blocked || !voiceAllowed() : current.current === sentTo && consent.view.blocked) {
         throw new Error("The active reply changed before the message was sent.");
       }
       const server = await api.send(sentTo, requestId, text, spoken, uploaded, binary ? target.id : undefined);
       if (binary) {
-        typedAttempt.current = null;
+        if (typedAttempt.current?.requestId === requestId) typedAttempt.current = null;
+        const saved = drafts.current.get(sentTo);
         if (!spoken && current.current === sentTo && trimConversationText(draftRef.current) === text) {
           setDraft("");
           draftBinding.current = null;
+        } else if (!spoken && current.current !== sentTo && saved && trimConversationText(saved.text) === text) {
+          drafts.current.set(sentTo, { ...saved, text: "", binding: null });
         }
       }
-      if (current.current === sentTo && selection.current === selected) setMessages((list) => reconcile(server, list, sentTo));
+      if (current.current === sentTo) setMessages((list) => reconcile(server, list, sentTo));
       setChats((list) => bump(list, sentTo));
       const reply = pairedReply(server, id, requestId);
       return reply ? { chatId: id, replyId: reply.id } : null;
     } catch (error) {
-      if (current.current !== id || selection.current !== selected) return null;
+      sent();
+      if (spoken && (current.current !== id || selection.current !== selected)) return null;
+      if (current.current !== id) {
+        // The failure belongs to a chat that is no longer open: put its message back there.
+        if (!binary && !fromRetry) {
+          const saved = drafts.current.get(id) ?? { text: "", files: [], binding: null };
+          drafts.current.set(id, {
+            text: text && saved.text ? `${text}\n\n${saved.text}` : text || saved.text,
+            files: [...files, ...saved.files],
+            binding: saved.text ? saved.binding : target,
+          });
+        }
+        setNotice({ text: `A message in another chat was not sent: ${describe(error)}${fromRetry ? "" : " It is back in that chat's message box."}`, tone: "error" });
+        return null;
+      }
       setMessages((list) => list.filter((m) => !isOptimistic(m)));
       if (spoken && !voiceAllowed()) return null;
-      if (!spoken && (!binary || trimConversationText(draftRef.current) === text)) {
+      if (!spoken && !binary && !fromRetry) {
+        // A new draft may have been typed while the request was in flight. Restore the
+        // failed message ahead of it instead of replacing the owner's newer work.
+        const newer = draftRef.current;
+        const restored = text && newer ? `${text}\n\n${newer}` : text || newer;
+        draftRef.current = restored;
+        setDraft(restored);
+        if (!newer) draftBinding.current = target;
+      } else if (!spoken && binary && !fromRetry && trimConversationText(draftRef.current) === text) {
         setDraft(text);
         draftBinding.current = target;
       }
-      if (!binary) setAttached(files);
+      if (!binary && !fromRetry) setAttached((current) => [...files, ...current]);
       setNotice({ text: describe(error), tone: "error" });
       if (binary && id) await load(id);
       return null;
     } finally {
-      if (!spoken) {
-        sendLock.current = false;
-        setSending(false);
-      }
+      sent();
     }
   };
 
@@ -663,6 +805,10 @@ export function App() {
   };
 
   const archive = async (id: string) => {
+    if (sends.current.has(id)) {
+      setNotice({ text: "Wait for the message to finish sending before archiving this chat.", tone: "info" });
+      return;
+    }
     try {
       await api.archive(id);
       setChats((list) => list.filter((c) => c.id !== id));
@@ -682,7 +828,9 @@ export function App() {
       .slice(0, i)
       .reverse()
       .find((m) => m.role === "user");
-    if (prompt && !isConfirmationAnswer(prompt, messages)) void send(prompt.text, false, { paths: prompt.attachments.map((a) => a.path) });
+    if (prompt && !isConfirmationAnswer(prompt, messages)) void send(prompt.text, false, {
+      paths: prompt.attachments.map((a) => a.path), binding: null, fromRetry: true,
+    });
   };
 
   // Attachments build on the latest list, since a paste and a drop can land before a render.
@@ -740,7 +888,7 @@ export function App() {
   const showMcpDisclosure = showMcp && enabledServers.length > 0 && !!dismissMcp;
   const mcpBusy = settingsPending || running || sending || voiceMode || mcpView.blocked;
   const toggleMcp = async (server: string, enabled: boolean) => {
-    if (mcpBusy || sendLock.current || consent.view.blocked || current.current !== chatId) return;
+    if (mcpBusy || sends.current.has(sendKey()) || consent.view.blocked || current.current !== chatId) return;
     if (!chatId) {
       setNewDisabled(enabled ? disabledServers.filter((alias) => alias !== server) : [...disabledServers, server]);
       return;
@@ -802,14 +950,14 @@ export function App() {
   };
   const answerConfirmation = async (message: Message, value: ConfirmationValue) => {
     const widget = messageConfirmation(message);
-    if (!widget || !validAnswerValue(widget, value) || widget.state !== "pending" || message.widgetConflict || confirmationDisabled || consent.view.blocked || sendLock.current ||
+    if (!widget || !validAnswerValue(widget, value) || widget.state !== "pending" || message.widgetConflict || confirmationDisabled || consent.view.blocked || sends.current.has(message.chat_id) ||
         pendingConfirmation(messagesRef.current) !== widget.id || current.current !== message.chat_id) return;
     const key = `${message.chat_id}:${widget.id}`;
     const previous = attempts.current[key];
     if (previous && (previous.state !== "retry" || !equalWidgetData(previous.value, value))) return;
     const requestId = previous?.requestId ?? crypto.randomUUID();
     updateAttempt(key, { requestId, value, state: "sending" });
-    sendLock.current = true;
+    sends.current.set(message.chat_id, []);
     setSending(true);
     try {
       const result = await api.respond(message.chat_id, widget.id, requestId, value);
@@ -826,8 +974,8 @@ export function App() {
       if (definitive) await load(message.chat_id);
       else await checkConfirmation(message);
     } finally {
-      sendLock.current = false;
-      setSending(false);
+      sends.current.delete(message.chat_id);
+      if (current.current === message.chat_id) setSending(false);
     }
   };
   const opened = openChat?.model ? { model: openChat.model, effort: openChat.effort } : null;
@@ -845,6 +993,7 @@ export function App() {
     setFilesOpen(true);
   };
 
+  const composerSelection = selection.current;
   return (
     <div className="app">
       <Sidebar
@@ -955,6 +1104,7 @@ export function App() {
             onCodingReplyViewed={viewCodingReply}
             confirmationDisabled={confirmationDisabled}
             confirmationAttempts={confirmationAttempts}
+            widgetDrafts={widgetDrafts.current}
             onConfirmation={(message, value) => void answerConfirmation(message, value)}
             onCheckConfirmation={(message) => void checkConfirmation(message)}
             mcpConsent={archived ? emptyConsent : mcpView}
@@ -972,6 +1122,12 @@ export function App() {
                 updateBinding();
                 setNotice(null);
               }}>Review current question</button>
+            </div>
+          )}
+          {modelError && (
+            <div className="notice error" role="alert">
+              <span>Could not load models: {modelError}</span>
+              <button type="button" onClick={() => void refreshModels()}>Retry models</button>
             </div>
           )}
           {notice && (
@@ -995,7 +1151,7 @@ export function App() {
               onUtteranceStart={captureBinding}
               pending={pending}
               allowed={voiceAllowed}
-              cancel={(id) => { if (current.current === id && voiceAllowed()) void api.cancel(id).catch(() => {}); }}
+              cancel={(id) => { if (current.current === id && voiceAllowed()) return api.cancel(id).then(() => {}, () => {}); }}
               searching={voiceReply !== null && previews[voiceReply]?.searching === true}
               onError={(text) => setNotice({ text, tone: "error" })}
               onClose={closeVoiceMode}
@@ -1008,7 +1164,9 @@ export function App() {
               sendDisabled={settingsPending || mcpView.blocked}
               descriptionId={showMcpDisclosure ? "mcp-disclosure" : undefined}
               focusKey={chatId ?? "new"}
+              visit={visit.current}
               onChange={changeDraft}
+              onTranscript={(text, binding) => appendTranscript(chatId, composerSelection, text, binding)}
               onDictationStart={beginDictation}
               onDictating={setDictating}
               onSend={(text) => void send(text, false, { files: attached })}
@@ -1034,8 +1192,9 @@ export function App() {
       {folder && filesOpen && (
         <Files
           chatId={folder}
+          workspace={openChat?.workspace ?? null}
           refresh={refresh}
-          marked={touched(work)}
+          marked={touched(work, openChat?.workspace)}
           selected={file}
           onSelect={setFile}
           onClose={() => setFilesOpen(false)}

@@ -97,16 +97,28 @@ pub(crate) fn fresh() -> Result<String, String> {
 
 /// Page is the sign-in page, whole: it loads nothing, since nothing else is served to a
 /// browser that has not signed in. `wrong` adds a line after a token that did not match.
-pub fn page(wrong: bool) -> String {
+pub fn page(wrong: bool, next: Option<&str>) -> String {
     let wrong = if wrong {
         "<p class=\"wrong\">That is not this Covalent's token.</p>"
     } else {
         ""
     };
+    // The caller permits only local chat or session paths; escape for the HTML attribute too.
+    let next = next
+        .map(|path| {
+            format!(
+                "<input type=\"hidden\" name=\"next\" value=\"{}\">",
+                path.replace('&', "&amp;")
+                    .replace('"', "&quot;")
+                    .replace('<', "&lt;")
+            )
+        })
+        .unwrap_or_default();
     shell(&format!(
         r#"<form method="post" action="/login">
   <label for="token">Access token</label>
   <input id="token" name="token" type="password" autocomplete="current-password" autofocus required>
+  {next}
   <button>Sign in</button>
 </form>
 {wrong}

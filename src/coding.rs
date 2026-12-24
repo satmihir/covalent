@@ -405,6 +405,18 @@ impl Coding {
         model: &str,
         effort: &str,
     ) -> Result<(Value, Begun), String> {
+        self.start_with_cancel(repo, name, task, model, effort, &AtomicBool::new(false))
+    }
+
+    pub(crate) fn start_with_cancel(
+        &self,
+        repo: &str,
+        name: &str,
+        task: &str,
+        model: &str,
+        effort: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<(Value, Begun), String> {
         self.require_session_mutations()?;
         session_name(name)?;
         let (model, effort) = resolve(model, effort)?;
@@ -413,7 +425,7 @@ impl Coding {
             (repo, name, task),
             model,
             effort,
-            &AtomicBool::new(false),
+            cancelled,
         )
     }
 
@@ -473,10 +485,20 @@ impl Coding {
             reactor.start(spec).map_err(|e| e.message)
         };
         let started = started.and_then(|seat| {
-            self.send_to(&reactor, &seat, name, task).map_err(|e| {
+            let result = if cancelled.load(Ordering::Acquire) {
+                Err("the reply was stopped before the session started".into())
+            } else {
+                self.send_to(&reactor, &seat, name, task)
+            };
+            let result = if cancelled.load(Ordering::Acquire) {
+                Err("the reply was stopped before the session started".into())
+            } else {
+                result
+            };
+            if result.is_err() {
                 let _ = reactor.retire(&seat, false);
-                e
-            })
+            }
+            result
         });
         let begun = match started {
             Ok(begun) => begun,
@@ -499,10 +521,17 @@ impl Coding {
     /// message sent while it works waits for the Run in progress.
     pub fn send(&self, which: &str, message: &str) -> Result<(Value, Begun), String> {
         self.require_session_mutations()?;
+        if message.trim().is_empty() {
+            return Err(
+                "the message is empty; provide an instruction for the coding session".into(),
+            );
+        }
         let s = self.find(which)?;
+        Self::require_workspace(&s)?;
         let (reactor, seat) = self.reach(&s).map_err(|e| e.message)?;
         let begun = self.send_to(&reactor, &seat, &s.name, message)?;
-        let data = json!({"name": s.name, "backend": s.backend, "session_id": s.saved.session_id, "state": "working"});
+        let viewable = self.attachable(&s.saved.session_id).is_some();
+        let data = json!({"name": s.name, "backend": s.backend, "session_id": s.saved.session_id, "state": "working", "viewable": viewable});
         Ok((data, begun))
     }
 
@@ -531,6 +560,16 @@ impl Coding {
         })
     }
 
+    fn require_workspace(s: &Listed) -> Result<(), String> {
+        if !Path::new(&s.saved.workspace).is_dir() {
+            return Err(format!(
+                "The coding session's workspace {} is missing or inaccessible; restore it before sending more work.",
+                s.saved.workspace
+            ));
+        }
+        Ok(())
+    }
+
     /// Send_from_view gives an attachable Session a message the user typed while watching it,
     /// starting its process if it has none, and says whether it waits behind a working turn.
     pub(crate) fn send_from_view(
@@ -539,6 +578,10 @@ impl Coding {
         request_id: &str,
         text: &str,
     ) -> Result<bool, reactor::Error> {
+        Self::require_workspace(s).map_err(|message| reactor::Error {
+            code: "unavailable".into(),
+            message,
+        })?;
         let (reactor, seat) = self.reach(s)?;
         let queued = reactor.status(&seat)?.state == reactor::State::Working;
         reactor.send_once(&seat, request_id, text, Some(VIEW_NOTE))?;
@@ -596,6 +639,9 @@ impl Coding {
     /// Ask puts a question to a coding session's model about its own work, without tools and
     /// without interrupting it, and returns the answer.
     pub fn ask(&self, which: &str, question: &str) -> Result<Value, String> {
+        if question.trim().is_empty() {
+            return Err("The question is empty.".into());
+        }
         self.require_session_mutations()?;
         let s = self.find(which)?;
         let (reactor, seat) = self.reach(&s).map_err(|e| e.message)?;
@@ -801,7 +847,7 @@ fn old_claude(store: &Path) -> rusqlite::Result<Vec<OldClaude>> {
 fn running_claude(program: &std::ffi::OsStr) -> Result<Vec<String>, String> {
     let program = program.to_string_lossy();
     let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
-    let listed = repos::run(
+    let listed = repos::run_claude(
         &program,
         &["agents", "--json"],
         &home,
@@ -832,7 +878,7 @@ fn state(s: &SavedSession) -> &'static str {
     if mid_run {
         return "interrupted";
     }
-    if !s.blocked.is_empty() {
+    if !s.blocked.is_empty() || !matches!(s.last_status.as_str(), "" | "completed" | "cancelled") {
         return "failed";
     }
     if s.last_status == "cancelled" {

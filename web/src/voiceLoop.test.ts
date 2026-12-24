@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Message } from "./api.ts";
 import { pairedReply } from "./pairedReply.ts";
-import { VoiceLoop, type Reply, type VoiceDeps, type VoiceStatus } from "./voiceLoop.ts";
+import { SpeechBroken, VoiceLoop, type Reply, type VoiceDeps, type VoiceStatus } from "./voiceLoop.ts";
 
 /** Deferred is a promise the test settles by hand. */
 function deferred<T>() {
@@ -133,9 +133,69 @@ test("a message overtaken by a newer utterance has its reply cancelled and never
   f.pending.add("r1");
   f.sends[0].reply.resolve({ chatId: "chat", replyId: "r1" });
   await settle();
-  assert.deepEqual(f.cancelled, ["chat"]);
+  // Until the later sound turns out to have words, it may be a cough.
+  assert.deepEqual(f.cancelled, []);
   assert.equal(f.speeches.length, 0);
   assert.equal(f.loop.status, "transcribing");
+  f.transcripts[1].resolve("second");
+  await settle();
+  assert.deepEqual(f.cancelled, ["chat"]);
+  assert.deepEqual(f.sends.map((s) => s.text), ["first", "second"]);
+  assert.equal(f.speeches.length, 0);
+});
+
+test("a cough after a message neither cancels its reply nor keeps it from being read", async () => {
+  for (const sentFirst of [false, true]) {
+    const f = fake();
+    void f.loop.heard(audio);
+    if (sentFirst) {
+      f.transcripts[0].resolve("add milk");
+      await settle();
+    }
+    void f.loop.heard(audio);
+    f.transcripts[0].resolve("add milk");
+    await settle();
+    f.pending.add("r1");
+    f.sends[0].reply.resolve({ chatId: "chat", replyId: "r1" });
+    await settle();
+    f.transcripts[1].resolve("");
+    await settle();
+    assert.deepEqual(f.cancelled, []);
+    assert.deepEqual(f.speeches.map((s) => s.reply.replyId), ["r1"]);
+    assert.equal(f.loop.status, "thinking");
+  }
+});
+
+test("a message stopped while a later sound is transcribed has its reply canceled", async () => {
+  const f = fake();
+  void f.loop.heard(audio);
+  void f.loop.heard(audio);
+  f.loop.interrupt();
+  f.transcripts[0].resolve("first");
+  await settle();
+  f.pending.add("r1");
+  f.sends[0].reply.resolve({ chatId: "chat", replyId: "r1" });
+  await settle();
+  f.transcripts[1].resolve("");
+  await settle();
+  assert.deepEqual(f.cancelled, ["chat"]);
+  assert.equal(f.speeches.length, 0);
+  assert.equal(f.loop.status, "listening");
+});
+
+test("a speech stream that breaks is asked for again only while its reply is being written", async () => {
+  const f = fake();
+  await ask(f, "hi", "r1");
+  f.speeches[0].done.reject(new SpeechBroken("broken"));
+  await settle();
+  assert.equal(f.speeches.length, 2);
+  assert.deepEqual(f.errors, []);
+  f.pending.delete("r1");
+  f.speeches[1].done.reject(new SpeechBroken("broken"));
+  await settle();
+  assert.equal(f.speeches.length, 2);
+  assert.equal(f.errors.length, 1);
+  assert.equal(f.loop.status, "listening");
 });
 
 test("a speech stream that ends while the reply is rewritten is asked for again, a few times", async () => {

@@ -172,7 +172,14 @@ pub fn answer(coding: &Coding, call: &HostToolCall) -> (HostToolOutcome, Option<
         })),
         "session_start" => match args.get("backend") {
             None => begun(reagent_options(call).and_then(|(model, effort)| {
-                coding.start(text("repo"), text("name"), text("task"), model, effort)
+                coding.start_with_cancel(
+                    text("repo"),
+                    text("name"),
+                    text("task"),
+                    model,
+                    effort,
+                    &call.cancelled,
+                )
             })),
             Some(backend) if backend.as_str() == Some(crate::coding::CLAUDE_CODE) => {
                 begun(claude_options(call).and_then(|(model, effort)| {
@@ -192,7 +199,23 @@ pub fn answer(coding: &Coding, call: &HostToolCall) -> (HostToolOutcome, Option<
         },
         "session_list" => plain(coding.list()),
         "session_status" => plain(coding.status(text("session"))),
-        "session_read" => plain(coding.read(text("session"), args["before"].as_u64())),
+        "session_read" => {
+            let before = match args.get("before") {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(s))
+                    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    s.parse::<u64>()
+                        .map(Some)
+                        .map_err(|_| "before must be a non-negative integer".to_owned())
+                }
+                Some(value) => value
+                    .as_u64()
+                    .map(Some)
+                    .ok_or_else(|| "before must be a non-negative integer".to_owned()),
+            };
+            plain(before.and_then(|before| coding.read(text("session"), before)))
+        }
         "session_send" => begun(coding.send(text("session"), text("message"))),
         "session_ask" => plain(coding.ask(text("session"), text("question"))),
         "session_stop" => plain(coding.stop(text("session"))),

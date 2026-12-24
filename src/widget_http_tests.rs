@@ -340,14 +340,14 @@ mod widgets {
     }
 
     #[tokio::test]
-    async fn mixed_and_multiple_successful_tools_never_publish_ambiguous_widgets() {
-        if !isolated("http::tests::widgets::mixed_and_multiple_successful_tools_never_publish_ambiguous_widgets", &[]) { return; }
+    async fn mixed_and_multiple_successful_tools_publish_the_last_question() {
+        if !isolated("http::tests::widgets::mixed_and_multiple_successful_tools_publish_the_last_question", &[]) { return; }
         let spec = choice("single_choice");
-        for calls in [
+        for (index, calls) in [
             vec![tool("confirmation", "show_confirmation", json!({"prompt":"Continue?"})), tool("widget", "show_widget", spec.clone())],
             vec![tool("widget", "show_widget", spec.clone()), tool("confirmation", "show_confirmation", json!({"prompt":"Continue?"}))],
             vec![tool("one", "show_widget", spec.clone()), tool("two", "show_widget", spec.clone())],
-        ] {
+        ].into_iter().enumerate() {
             let dir = tempfile::tempdir().unwrap();
             let mut responses = vec![text("Widget test")];
             responses.extend(calls);
@@ -357,7 +357,12 @@ mod widgets {
             assert!(!widget_outcomes(&chats, &id).is_empty());
             assert!(widget_outcomes(&chats, &id).iter().all(|ok| *ok));
             assert_eq!(snapshot["messages"][3]["status"], "complete", "{snapshot}");
-            assert!(snapshot["messages"][3].get("widget").is_none(), "{snapshot}");
+            assert_eq!(snapshot["messages"][3]["widget"]["type"], if index == 1 { "confirmation" } else { "widget" }, "{snapshot}");
+            if index == 1 {
+                assert_eq!(snapshot["messages"][3]["widget"]["prompt"], "Continue?");
+            } else {
+                assert_eq!(snapshot["messages"][3]["widget"]["spec"], spec);
+            }
         }
     }
 

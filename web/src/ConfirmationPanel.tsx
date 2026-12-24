@@ -4,6 +4,8 @@ import { WidgetForm } from "./WidgetForm";
 
 type Props = {
   widget: ConversationWidget;
+  draftKey: string;
+  drafts: Map<string, Record<string, string | string[]>>;
   disabledReason?: string;
   attempt?: ConfirmationAttempt;
   onAnswer: (value: ConfirmationValue) => void;
@@ -11,7 +13,7 @@ type Props = {
 };
 
 /** A conversation answer, deliberately separate from workspace permission UI. */
-export function ConfirmationPanel({ widget, disabledReason, attempt, onAnswer, onCheck }: Props) {
+export function ConfirmationPanel({ widget, draftKey, drafts, disabledReason, attempt, onAnswer, onCheck }: Props) {
   const id = useId();
   const status = useRef<HTMLParagraphElement>(null);
   const pending = widget.state === "pending";
@@ -26,7 +28,7 @@ export function ConfirmationPanel({ widget, disabledReason, attempt, onAnswer, o
   return (
     <section className="confirmation">
       <p className="confirmation-prompt" id={`${id}-prompt`}>{widget.type === "widget" ? widget.spec.spoken : widget.prompt}</p>
-      {widget.type === "widget" ? <WidgetForm key={widget.id} widget={widget} disabled={disabled} promptId={`${id}-prompt`} statusId={`${id}-status`} status={status} onAnswer={onAnswer} /> : <div role="group" aria-labelledby={`${id}-prompt`} aria-describedby={`${id}-status${attempt?.error ? ` ${id}-error` : ""}`}>
+      {widget.type === "widget" ? <WidgetForm key={widget.id} widget={widget} draftKey={draftKey} drafts={drafts} disabled={disabled} promptId={`${id}-prompt`} statusId={`${id}-status`} status={status} onAnswer={onAnswer} /> : <div role="group" aria-labelledby={`${id}-prompt`} aria-describedby={`${id}-status${attempt?.error ? ` ${id}-error` : ""}`}>
         {(["yes", "no"] as const).map((value) => (
           <button type="button" key={value} aria-pressed={widget.response?.value === value} disabled={disabled} onClick={(event) => {
             // A local keyboard action retains a focus destination when its button disables.

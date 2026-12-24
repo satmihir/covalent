@@ -5,15 +5,15 @@ use crate::personalization::Personalization;
 use crate::speech::{self, Voice};
 use axum::body::{Body, Bytes};
 use axum::extract::ws::WebSocketUpgrade;
-use axum::extract::{DefaultBodyLimit, FromRef, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRef, FromRequest, Path, Query, Request, State};
 use axum::http::{header, uri::Authority, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::{Form, Json, Router};
 use reagent::session_api::{McpApprovalRef, McpDecision, RunRef, SessionRef};
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -157,6 +157,9 @@ pub fn router(
             post(session_approval),
         )
         .route("/login", get(login_page).post(login))
+        .route("/api", any(api_not_found))
+        .route("/api/", any(api_not_found))
+        .route("/api/{*path}", any(api_not_found))
         .fallback_service(frontend)
         // The later layer runs first: a request from another site is refused before its
         // token is looked at.
@@ -170,6 +173,14 @@ pub fn router(
             voice,
             token,
         })
+}
+
+async fn api_not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({"error": "not_found", "message": "API endpoint not found."})),
+    )
+        .into_response()
 }
 
 /// Local refuses a request a browser addressed to, or sent from, any site but this machine
@@ -192,8 +203,11 @@ async fn signed_in(State(token): State<Token>, request: Request, next: Next) -> 
     if path == "/login" || token.admits(request.headers()) {
         return next.run(request).await;
     }
-    if !path.starts_with("/api/") {
-        return Redirect::to("/login").into_response();
+    if path != "/api" && !path.starts_with("/api/") {
+        let destination = return_path(path)
+            .map(|path| format!("/login?next={path}"))
+            .unwrap_or_else(|| "/login".into());
+        return Redirect::to(&destination).into_response();
     }
     let body = json!({
         "error": "unauthorized",
@@ -202,13 +216,34 @@ async fn signed_in(State(token): State<Token>, request: Request, next: Next) -> 
     (StatusCode::UNAUTHORIZED, Json(body)).into_response()
 }
 
-async fn login_page() -> Html<String> {
-    Html(access::page(false))
+/// Only the app's own chat and session views are valid return targets, never an external URL.
+fn return_path(path: &str) -> Option<&str> {
+    let id = path
+        .strip_prefix("/c/")
+        .or_else(|| path.strip_prefix("/s/"))?;
+    (id.len() == 16
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    .then_some(path)
+}
+
+#[derive(Default, Deserialize)]
+struct LoginPage {
+    next: Option<String>,
+}
+
+async fn login_page(Query(query): Query<LoginPage>) -> Html<String> {
+    Html(access::page(
+        false,
+        query.next.as_deref().and_then(return_path),
+    ))
 }
 
 #[derive(Deserialize)]
 struct Login {
     token: String,
+    next: Option<String>,
 }
 
 /// Login signs a browser in with a cookie when the token it posts is the right one.
@@ -220,13 +255,18 @@ async fn login(
     if !token.matches(given.token.trim()) {
         // A page, not an error status: the iPhone app shows an error status as an unreachable
         // server.
-        return Html(access::page(true)).into_response();
+        return Html(access::page(
+            true,
+            given.next.as_deref().and_then(return_path),
+        ))
+        .into_response();
     }
     // A browser keeps a Secure cookie only from HTTPS, which is how every name but this
     // machine's own is reached.
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
     let cookie = token.cookie(!known(host.unwrap_or(""), &[]));
-    ([(header::SET_COOKIE, cookie)], Redirect::to("/")).into_response()
+    let destination = given.next.as_deref().and_then(return_path).unwrap_or("/");
+    ([(header::SET_COOKIE, cookie)], Redirect::to(destination)).into_response()
 }
 
 fn addressed_here(headers: &HeaderMap, hosts: &[String]) -> bool {
@@ -339,6 +379,49 @@ fn mcp_authority(value: &str) -> Option<(Authority, Option<u16>)> {
     Some((authority, port))
 }
 
+// Serde normally accepts an array as the positional form of a struct. API
+// requests are objects: accepting `[]` as default fields can erase settings.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for ObjectVisitor<T> {
+            type Value = Object<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> Result<Self::Value, M::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
+    }
+}
+
+struct ObjectJson<T>(T);
+
+fn invalid_json(error: axum::extract::rejection::JsonRejection) -> Failure {
+    if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        Failure::new(413, "payload_too_large", "Request body is too large.")
+    } else {
+        Failure::new(400, "invalid_argument", "Expected a valid JSON object.")
+    }
+}
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for ObjectJson<T> {
+    type Rejection = Failure;
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let Json(Object(body)) = Json::<Object<T>>::from_request(request, state)
+            .await
+            .map_err(invalid_json)?;
+        Ok(Self(body))
+    }
+}
+
 #[derive(Deserialize)]
 struct SendBody {
     request_id: String,
@@ -416,15 +499,26 @@ async fn personalization(State(chats): State<Arc<Chats>>) -> impl IntoResponse {
 /// Set_personalization replaces every field; a field left out is saved empty.
 async fn set_personalization(
     State(chats): State<Arc<Chats>>,
-    Json(body): Json<Personalization>,
+    ObjectJson(body): ObjectJson<Personalization>,
 ) -> impl IntoResponse {
     blocking(move || Ok(json!({"personalization": chats.set_personalization(&body)?}))).await
 }
 
 /// Create takes an optional `{"model": id, "effort": name}`; without a model the chat uses
 /// Covalent's default, and without an effort the model's own.
-async fn create(State(chats): State<Arc<Chats>>, Json(body): Json<Value>) -> impl IntoResponse {
+async fn create(
+    State(chats): State<Arc<Chats>>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> impl IntoResponse {
+    let Json(body) = body.map_err(invalid_json)?;
     blocking(move || {
+        if !body.is_object() && !body.is_null() {
+            return Err(Failure::new(
+                400,
+                "invalid_argument",
+                "Expected a JSON object.",
+            ));
+        }
         let disabled = match body.get("mcp_disabled") {
             None => None,
             Some(value) => Some(serde_json::from_value(value.clone()).map_err(|_| {
@@ -435,8 +529,16 @@ async fn create(State(chats): State<Arc<Chats>>, Json(body): Json<Value>) -> imp
                 )
             })?),
         };
-        let chat =
-            chats.create_with_mcp(body["model"].as_str(), body["effort"].as_str(), disabled)?;
+        let field = |name: &str| match body.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(value)) => Ok(Some(value.as_str())),
+            _ => Err(Failure::new(
+                400,
+                "invalid_argument",
+                format!("{name} must be a string."),
+            )),
+        };
+        let chat = chats.create_with_mcp(field("model")?, field("effort")?, disabled)?;
         Ok(json!({ "chat": chat }))
     })
     .await
@@ -452,7 +554,7 @@ struct McpServerBody {
 async fn set_mcp_server(
     State(chats): State<Arc<Chats>>,
     Path(id): Path<String>,
-    Json(body): Json<McpServerBody>,
+    ObjectJson(body): ObjectJson<McpServerBody>,
 ) -> impl IntoResponse {
     blocking(move || {
         let chat = chats.set_mcp_server(&id, body.server, body.enabled)?;
@@ -471,7 +573,7 @@ struct ModelBody {
 async fn switch_model(
     State(chats): State<Arc<Chats>>,
     Path(id): Path<String>,
-    Json(body): Json<ModelBody>,
+    ObjectJson(body): ObjectJson<ModelBody>,
 ) -> impl IntoResponse {
     blocking(move || {
         let chat = chats.switch_model(&id, &body.model, body.effort.as_deref())?;
@@ -522,7 +624,7 @@ struct GoogleBody {
 async fn connect_google(
     State(chats): State<Arc<Chats>>,
     headers: HeaderMap,
-    Json(body): Json<GoogleBody>,
+    ObjectJson(body): ObjectJson<GoogleBody>,
 ) -> Result<Json<Value>, Failure> {
     let google = chats.google().ok_or_else(crate::chats::no_google)?;
     let url = google.begin(body.services, google_redirect(&headers))?;
@@ -712,18 +814,8 @@ async fn resolve_mcp_call(
 async fn send(
     State(chats): State<Arc<Chats>>,
     Path(id): Path<String>,
-    body: Result<Json<SendBody>, axum::extract::rejection::JsonRejection>,
+    ObjectJson(body): ObjectJson<SendBody>,
 ) -> impl IntoResponse {
-    let body = match body {
-        Ok(Json(body)) => body,
-        Err(_) => {
-            return Err(Failure::new(
-                400,
-                "invalid_argument",
-                "Invalid conversation message body.",
-            ))
-        }
-    };
     blocking(move || {
         let messages = chats.send_bound(
             &id,
@@ -876,6 +968,7 @@ async fn file(
         Some("jpg" | "jpeg") => Some("image/jpeg"),
         Some("webp") => Some("image/webp"),
         Some("gif") => Some("image/gif"),
+        Some("bmp") => Some("image/bmp"),
         _ => None,
     };
     let mut response = bytes.into_response();
@@ -959,18 +1052,8 @@ struct ConfirmationAnswer {
 async fn respond(
     State(chats): State<Arc<Chats>>,
     Path((id, widget)): Path<(String, String)>,
-    body: Result<Json<ConfirmationAnswer>, axum::extract::rejection::JsonRejection>,
+    ObjectJson(body): ObjectJson<ConfirmationAnswer>,
 ) -> impl IntoResponse {
-    let body = match body {
-        Ok(Json(body)) => body,
-        Err(_) => {
-            return Err(Failure::new(
-                400,
-                "invalid_argument",
-                "Expected a request_id and a value (yes/no or a widget field object) only.",
-            ))
-        }
-    };
     blocking(move || {
         let messages = chats.respond(&id, &widget, &body.request_id, body.value)?;
         Ok(json!({"messages": messages, "response_request_id": body.request_id}))
@@ -981,7 +1064,7 @@ async fn respond(
 async fn session_send(
     State(attach): State<Arc<Attach>>,
     Path(id): Path<String>,
-    Json(body): Json<SessionMessage>,
+    ObjectJson(body): ObjectJson<SessionMessage>,
 ) -> impl IntoResponse {
     blocking(move || attach.send(&id, &body.request_id, &body.text)).await
 }
@@ -996,7 +1079,7 @@ struct SessionApproval {
 async fn session_approval(
     State(attach): State<Arc<Attach>>,
     Path((id, approval)): Path<(String, String)>,
-    Json(body): Json<SessionApproval>,
+    ObjectJson(body): ObjectJson<SessionApproval>,
 ) -> impl IntoResponse {
     blocking(move || {
         attach.resolve(
@@ -1035,7 +1118,8 @@ mod tests {
         if std::env::var_os(CHILD).is_some() {
             return true;
         }
-        let home = tempfile::tempdir().unwrap();
+        // Coding session sockets below HOME must fit even with a long TMPDIR.
+        let home = tempfile::tempdir_in("/tmp").unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name, "--nocapture", "--include-ignored"])
             .env(CHILD, "1")
@@ -1141,7 +1225,8 @@ mod tests {
         ) {
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
+        // The reactor registry also creates a Unix socket below this directory.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let script = dir.path().join("script.json");
         let responses = json!([
             {"blocks":[{"kind":"tool_call","call":{"call_id":"c1","name":"session_list","arguments":"{}"}}]},
