@@ -15,6 +15,10 @@
   --logo-a: #2d0e44;
   --logo-b: #5e2edc;
   --accent: var(--logo-b);
+  --needs: #b45309;
+  --needs-text: #ffffff;
+  --track: #e3d9f7;
+  --wash: #f0edf5;
   --danger: #b91c1c;
   --danger-bg: #fef2f2;
   --button: var(--logo-a);
@@ -42,6 +46,10 @@
     --logo-a: #e9e1fb;
     --logo-b: #8f6cf5;
     --accent: #a78bfa;
+    --needs: #fbbf80;
+    --needs-text: #321600;
+    --track: #413654;
+    --wash: #201c27;
     --danger: #fca5a5;
     --danger-bg: #2a1515;
     --button: var(--logo-a);
@@ -84,6 +92,17 @@ button {
   height: 100%;
   overflow: hidden;
 }
+
+.app[hidden] { display: none; }
+#route-content { min-height: 100%; }
+
+.work-chat-nav {
+  flex: none;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--border);
+}
+.main.empty { position: relative; }
+.main.empty .work-chat-nav { position: absolute; top: 52px; left: 0; right: 0; }
 
 /* Sidebar */
 
@@ -419,11 +438,11 @@ button {
 
 /* A job: one piece of work a coding session was given, under the reply that started it. */
 .job {
-  padding: 14px 16px 12px;
+  min-width: 0;
+  padding: 18px;
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: 20px;
   background: var(--surface);
-  box-shadow: var(--shadow);
 }
 
 .job header,
@@ -442,31 +461,15 @@ button {
   overflow-wrap: anywhere;
 }
 
-.job-mark {
+.job-work-link {
   flex: none;
-  align-self: flex-start;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 16px;
-  height: 1.5em;
-  color: var(--muted);
-}
-
-.job-mark svg {
-  width: 15px;
-  height: 15px;
-}
-
-.job.finished .job-mark {
   color: var(--accent);
+  font-weight: 600;
+  text-decoration: none;
 }
 
-.job.failed .job-mark,
-.job.lost .job-mark,
-.job-error {
-  color: var(--danger);
-}
+.job-work-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.job-error { color: var(--danger); }
 
 .job-state,
 .job-detail,
@@ -476,47 +479,37 @@ button {
 }
 
 .job-state {
-  flex: none;
   font-variant-numeric: tabular-nums;
 }
+
+.job-needs { color: var(--needs); font-weight: 700; }
+.job.failed .job-state, .job.lost .job-state { color: var(--danger); font-weight: 700; }
+.job-status-line { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 10px; margin-top: 4px; }
+.job-status-line .job-line { color: var(--muted); flex: 1 1 auto; min-width: 0; }
+.job-status-line .time-summary { font-size: 14px; }
+@media (max-width: 760px) {
+  .job-status-line .time-summary { flex: 0 0 100%; }
+}
+.job-status-line .time-summary strong { color: var(--text); }
+.job-chart, .job-question { margin-top: 10px; }
+.job-now .time-progress { margin-top: 8px; }
 
 .job p {
   margin: 0;
   overflow-wrap: anywhere;
 }
 
-.job-line,
-.job-detail,
-.job-error {
-  padding-inline-start: 26px;
-}
-
-.job .job-line {
-  margin-top: 6px;
-}
+.job > .job-line { margin-top: 6px; }
 
 .job .job-detail {
   margin-top: 2px;
 }
 
-.job-now .job-detail {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.job-count {
-  margin-inline-start: 8px;
-  font-size: 13px;
-  color: var(--muted);
-  white-space: nowrap;
-}
 
 .job footer {
   flex-wrap: wrap;
   justify-content: space-between;
   margin-top: 10px;
-  padding-inline-start: 26px;
 }
 
 .job-facts {
@@ -570,17 +563,6 @@ button {
 .job-links :focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
-}
-
-@media (max-width: 480px) {
-  .job header {
-    flex-wrap: wrap;
-  }
-
-  .job-state {
-    flex-basis: 100%;
-    padding-inline-start: 26px;
-  }
 }
 
 .row.user {

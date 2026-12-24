@@ -388,5 +388,20 @@ impl Covalent {
 impl Drop for Covalent {
     fn drop(&mut self) {
         self.stop();
+        // Coding sessions are processes of their own that outlive covalent. Theirs is the only
+        // environment that names this folder.
+        let home = format!("{}/", self.home.path().display());
+        let listed = Command::new("ps")
+            .args(["eww", "-A", "-o", "pid=,command="])
+            .output();
+        for line in String::from_utf8_lossy(&listed.map(|o| o.stdout).unwrap_or_default()).lines() {
+            if let Some(pid) = line
+                .split_whitespace()
+                .next()
+                .filter(|_| line.contains(&home))
+            {
+                let _ = Command::new("kill").args(["-9", pid]).status();
+            }
+        }
     }
 }

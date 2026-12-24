@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import {
   api,
   ApiError,
@@ -11,7 +11,6 @@ import {
   type Model,
   type Preview,
   type PreviewEvent,
-  type ServerEvent,
 } from "./api";
 import { play, type Playback } from "./audio";
 import { CODING_READ_PREFIX, codingDots, codingReads, codingStatusRefresh } from "./codingStatus";
@@ -27,6 +26,9 @@ import { Files } from "./Files";
 import { nativeApp, VOICE_ENDED } from "./nativeApp";
 import { touched } from "./fileView";
 import { latest, upsertJob } from "./job";
+import { listen } from "./work/events";
+import { Nav } from "./work/Nav";
+import { rememberChat, route } from "./work/navigate";
 import { FolderIcon, Logo, MenuIcon, NewChatIcon, SidebarIcon } from "./icons";
 import { disclosure, McpServers, useMcpNotice } from "./McpServers";
 import { ModelPicker } from "./ModelPicker";
@@ -78,7 +80,11 @@ function bump(chats: Chat[], id: string): Chat[] {
   return [{ ...chat, updated_at_ms: Date.now() }, ...chats.filter((c) => c.id !== id)];
 }
 
-export function App() {
+/** OnChat is whether the address is the chat's, as it is for every one that is not a page of its own. */
+const onChat = () => (route(location.pathname)?.page ?? "chat") === "chat";
+
+export function App({ active = true }: { active?: boolean }) {
+  const appRef = useRef<HTMLDivElement>(null);
   const [chats, setChats] = useState<Chat[]>([]);
   const chatsRef = useRef(chats);
   chatsRef.current = chats;
@@ -116,6 +122,7 @@ export function App() {
   const [readRevision, updateReads] = useReducer((revision: number) => revision + 1, 0);
   const dots = useMemo(() => codingDots(codingStatus, reads.has), [codingStatus, reads, readRevision]);
   const viewCodingReply = useCallback((id: string) => {
+    if (!onChat()) return;
     reads.record(id);
     updateReads();
   }, [reads]);
@@ -256,6 +263,19 @@ export function App() {
     setVoiceReply(null);
   }, []);
 
+  // A hidden chat must not leave a modal, a voice session, or a global menu over work.
+  useLayoutEffect(() => {
+    if (active) return;
+    appRef.current?.querySelectorAll<HTMLDialogElement>("dialog[open]").forEach(dialog => dialog.close());
+    setPersonalizing(false);
+    setConnecting(false);
+    setMcpOpen(false);
+    setSidebarOpen(false);
+    setDropping(false);
+    stopSpeaking();
+    closeVoiceMode();
+  }, [active, closeVoiceMode, stopSpeaking]);
+
   const [mcpView, setMcpView] = useState(emptyConsent);
   const [consent] = useState(() => new McpConsentState({
     get: api.mcpConsent,
@@ -390,7 +410,9 @@ export function App() {
 
   const open = useCallback(
     (id: string | null, push = true) => {
-      if (push) history.pushState(null, "", id ? `/c/${id}` : "/");
+      const path = id ? `/c/${id}` : "/";
+      if (push) history.pushState(null, "", path);
+      rememberChat(path);
       select(id);
       if (id) {
         if (mcpConfigured.current) void consent.refresh(true, true);
@@ -498,7 +520,12 @@ export function App() {
     void refreshModels();
     api.voice().then(setVoice, () => {});
     open(idFromPath(), false);
-    const onPop = () => open(idFromPath(), false);
+    const onPop = () => {
+      if (!onChat()) return;
+      const id = idFromPath();
+      rememberChat(location.pathname);
+      if (id !== current.current) open(id, false);
+    };
     addEventListener("popstate", onPop);
     return () => {
       removeEventListener("popstate", onPop);
@@ -509,20 +536,18 @@ export function App() {
   }, [closeVoiceMode, consent, open, refreshChats, refreshCodingStatus, refreshModels]);
 
   useEffect(() => {
-    const source = new EventSource("/api/events");
-    // Events are not replayed. Take a snapshot after subscribing, including on first open,
-    // so a completion between the initial load and the subscription isn't missed.
-    source.onopen = () => { connected.current = true; connectionEpoch.current++; resync(); };
-    source.onerror = () => {
-      connected.current = false;
-      connectionEpoch.current++;
-      setReadyChat(null);
-      if (consent.view.blocked || consent.view.attempt) void consent.refresh(true);
-    };
     const foreground = () => { if (document.visibilityState === "visible") resync(); };
     document.addEventListener("visibilitychange", foreground);
-    source.onmessage = (e) => {
-      const event = JSON.parse(e.data) as ServerEvent;
+    // Events are not replayed, so resync after each open.
+    const unsubscribe = listen({
+      open: () => { connected.current = true; connectionEpoch.current++; resync(); },
+      error: () => {
+        connected.current = false;
+        connectionEpoch.current++;
+        setReadyChat(null);
+        if (consent.view.blocked || consent.view.attempt) void consent.refresh(true);
+      },
+      event: (event) => {
       if (event.type === "message") {
         if (event.message.chat_id === current.current) {
           if (event.message.role === "assistant" && (event.message.status !== "pending" || event.message.mcp_effect_unknown)) {
@@ -598,9 +623,10 @@ export function App() {
       } else {
         resync();
       }
-    };
+      },
+    });
     return () => {
-      source.close();
+      unsubscribe();
       connected.current = false;
       document.removeEventListener("visibilitychange", foreground);
       cancelAnimationFrame(frame.current);
@@ -646,6 +672,7 @@ export function App() {
     consent.select(chat.id);
     setChatId(chat.id);
     history.pushState(null, "", `/c/${chat.id}`);
+    rememberChat(`/c/${chat.id}`);
     return chat.id;
   };
 
@@ -1046,7 +1073,7 @@ export function App() {
 
   const composerSelection = selection.current;
   return (
-    <div className="app">
+    <div className="app" ref={appRef} hidden={!active}>
       <Sidebar
         chats={chats}
         codingDots={dots}
@@ -1104,12 +1131,12 @@ export function App() {
           >
             {persistentSidebar ? <SidebarIcon /> : <MenuIcon />}
           </button>
-          <ModelPicker
+          {active && <ModelPicker
             models={models}
             value={choice}
             disabled={running || archived || savingSettings || mcpView.blocked || (chatId !== null && !openChat)}
             onChange={(model, effort) => void chooseModel(model, effort)}
-          />
+          />}
           <span className="topbar-title">{chatId ? (title ?? "New chat") : ""}</span>
           {showMcp && (
             <button ref={mcpButton} className={`icon-button mcp-button ${mcpOpen ? "active" : ""}`}
@@ -1133,6 +1160,7 @@ export function App() {
             <NewChatIcon />
           </button>
         </header>
+        <div className="work-chat-nav"><Nav current="chat" /></div>
         {showMcpDisclosure && (
           <div className="mcp-disclosure">
             <span id="mcp-disclosure" role="note"><strong>MCP is on.</strong> {disclosure}</span>
@@ -1222,7 +1250,7 @@ export function App() {
               sendDisabled={settingsPending || mcpView.blocked}
               descriptionId={showMcpDisclosure ? "mcp-disclosure" : undefined}
               focusKey={chatId ?? "new"}
-              visit={visit.current}
+              visit={visit.current * 2 + (active ? 0 : 1)}
               onChange={changeDraft}
               onTranscript={(text, binding) => appendTranscript(chatId, composerSelection, text, binding)}
               onDictationStart={beginDictation}

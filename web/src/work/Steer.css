@@ -1,0 +1,11 @@
+.jobpage-steer { min-width: 0; overflow-wrap: anywhere; }
+.jobpage-steer-field { display: flex; align-items: flex-end; gap: 8px; min-width: 0; padding: 8px; border: 1px solid var(--border); border-radius: 24px; background: var(--surface); box-shadow: var(--shadow); }
+.jobpage-steer textarea { flex: 1; min-width: 0; max-height: 10rem; resize: none; border: 0; outline: 0; padding: 10px; background: transparent; color: var(--text); font: inherit; overflow-wrap: anywhere; }
+.jobpage-steer-field:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+.jobpage-steer-send { flex: none; border: 0; border-radius: 18px; padding: 10px 16px; background: var(--button); color: var(--button-text); font-weight: 600; }
+.jobpage-steer-send:disabled { opacity: 0.6; cursor: default; }
+.jobpage-steer-send:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.jobpage-steer-error { color: var(--danger); margin-top: 6px; }
+.jobpage-steer-sent { color: var(--muted); margin-top: 6px; }
+.jobpage-steer .mic-button { width: 40px; height: 40px; }
+.jobpage-steer .mic-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

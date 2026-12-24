@@ -14,7 +14,9 @@ export function stateText(job: Job, nowMs: number): string {
   const time = elapsed(job, nowMs);
   switch (job.state) {
     case "working":
-      return `Working, ${time}`;
+      return `Working for ${time}`;
+    case "waiting":
+      return "Waiting for you";
     case "finished":
       return `Finished in ${time}`;
     case "failed":

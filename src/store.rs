@@ -162,7 +162,7 @@ impl Store {
                 context TEXT NOT NULL
             );",
         )?;
-        conn.execute_batch(crate::jobs::SCHEMA)?;
+        crate::jobs::migrate(&conn)?;
         // Columns added after the first release; SQLite has no ADD COLUMN IF NOT EXISTS.
         for (table, column, kind) in [
             ("chats", "model", "TEXT"),
@@ -513,11 +513,17 @@ impl Store {
         let tx = self.conn.transaction()?;
         // Rows go before the ones they refer to.
         const MESSAGES: &str = "(SELECT id FROM messages WHERE chat_id = ?1)";
+        const JOBS: &str = "(SELECT id FROM jobs WHERE chat_id = ?1)";
         for (table, rows) in [
+            ("job_runs", format!("job_id IN {JOBS}")),
+            ("job_history", format!("job_id IN {JOBS}")),
+            ("job_questions", format!("job_id IN {JOBS}")),
+            // A message's text is kept by the job it was sent to and the one that took it up.
             (
-                "job_runs",
-                "job_id IN (SELECT id FROM jobs WHERE chat_id = ?1)".to_owned(),
+                "job_messages",
+                format!("source_job IN {JOBS} OR target_job IN {JOBS}"),
             ),
+            ("job_outbox", format!("chat_id = ?1 OR job_id IN {JOBS}")),
             ("jobs", "chat_id = ?1".to_owned()),
             ("widget_voice_clarifications", "chat_id = ?1".to_owned()),
             ("conversation_confirmations", "chat_id = ?1".to_owned()),

@@ -157,7 +157,7 @@ function SessionNotice({ message, onViewed }: { message: Message; onViewed: (id:
 
 /** JobEnded says that a job further up ended, once the chat has moved past its card. */
 function JobEnded({ job }: { job: Job }) {
-  const words = { working: "is still working", finished: "finished", failed: "failed", stopped: "stopped", lost: "was lost" };
+  const words = { working: "is still working", waiting: "is waiting for you", finished: "finished", failed: "failed", stopped: "stopped", lost: "was lost" };
   const show = () => document.getElementById(`job-${job.id}`)?.scrollIntoView({ block: "center" });
   return (
     <div className="row session-notice">

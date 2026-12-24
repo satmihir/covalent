@@ -129,6 +129,19 @@ export type Message = {
   widgetConflict?: boolean;
 };
 
+export type Choice = { label: string; cost: string | null };
+export type Question = {
+  id: string; text: string; options: Choice[]; state: "open" | "answered" | "withdrawn";
+  answer: string | null; asked_at_ms: number; answered_at_ms: number | null;
+};
+export type Left = { low_ms: number; high_ms: number; at_ms: number; slipped: boolean };
+export type Point = { label: string; value: number; outcome: "kept" | "dropped" | "open" | null; note: string | null };
+export type Chart = { title: string; kind: "attempts" | "compare"; unit: string | null; goal: number | null; points: Point[] };
+export type Item = { text: string; state: "todo" | "doing" | "done" | "stuck"; detail: string | null };
+export type Items = { title: string; rows: Item[] };
+export type HistoryLine = { at_ms: number; kind: "started" | "update" | "asked" | "answered" | "message" | "ended"; text: string };
+export type Changes = { files: { path: string; added: number; removed: number; patch: string | null }[]; more: boolean };
+
 /** Job is one piece of work the chat gave a coding session, shown as a card. */
 export type Job = {
   id: string;
@@ -142,7 +155,12 @@ export type Job = {
   repo: string;
   title: string;
   /** lost means the session went away and nobody can tell what it did. */
-  state: "working" | "finished" | "failed" | "stopped" | "lost";
+  state: "working" | "waiting" | "finished" | "failed" | "stopped" | "lost";
+  question?: Question | null;
+  left?: Left | null;
+  charts?: Chart[];
+  items?: Items[];
+  chat_title?: string | null;
   /** doing, done and total are the session's own words and count; action is its latest tool call. */
   doing: string | null;
   done: number | null;
@@ -264,16 +282,16 @@ export type SessionEvent =
   | { type: "approvals"; seq: number; approvals: Approvals };
 
 export class ApiError extends Error {
-  constructor(
-    public code: string,
-    message: string,
-    public status = 0,
-  ) {
+  code: string;
+  status: number;
+  constructor(code: string, message: string, status = 0) {
     super(message);
+    this.code = code;
+    this.status = status;
   }
 }
 
-async function request<T>(method: string, path: string, body?: unknown, options?: Pick<RequestInit, "cache" | "signal">): Promise<T> {
+export async function request<T>(method: string, path: string, body?: unknown, options?: Pick<RequestInit, "cache" | "signal">): Promise<T> {
   const response = await fetch(path, {
     ...options,
     method,
@@ -290,6 +308,13 @@ async function request<T>(method: string, path: string, body?: unknown, options?
 }
 
 export const api = {
+  jobs: () => request<{ jobs: Job[] }>("GET", "/api/jobs").then((d) => d.jobs),
+  job: (id: string) => request<{ job: Job; chat_title: string | null; history: HistoryLine[] }>("GET", `/api/jobs/${encodeURIComponent(id)}`),
+  changes: (id: string) => request<Changes>("GET", `/api/jobs/${encodeURIComponent(id)}/changes`),
+  answerJob: (chatId: string, jobId: string, questionId: string, answer: { option: number } | { text: string }) =>
+    request<{ job: Job }>("POST", `/api/chats/${encodeURIComponent(chatId)}/jobs/${encodeURIComponent(jobId)}/answer`, { question_id: questionId, ...answer }).then((d) => d.job),
+  messageJob: (chatId: string, jobId: string, requestId: string, text: string) =>
+    request<{ job: Job }>("POST", `/api/chats/${encodeURIComponent(chatId)}/jobs/${encodeURIComponent(jobId)}/messages`, { request_id: requestId, text }).then((d) => d.job),
   chats: () => request<{ chats: Chat[]; mcp_servers?: string[]; mcp_opt_in?: string[] }>("GET", "/api/chats"),
   chat: (id: string) =>
     request<{ chat: Chat; messages: Message[]; previews: Record<string, Preview>; jobs?: Job[] }>("GET", `/api/chats/${id}`),
@@ -403,6 +428,11 @@ export const api = {
 export function describe(error: unknown): string {
   if (error instanceof ApiError && error.code === "blocked") {
     return "This chat can't continue after its last error. Start a new chat to keep going.";
+  }
+  // Fetch reports a network failure as a TypeError, with different wording in each browser.
+  // Match only those messages: server errors and unrelated TypeErrors retain their details.
+  if (error instanceof TypeError && /^(failed to fetch|load failed|networkerror when attempting to fetch resource\.?|network request failed|fetch failed|the internet connection appears to be offline\.?)$/i.test(error.message)) {
+    return "Covalent could not be reached. Check your connection and try again.";
   }
   if (error instanceof Error) return error.message;
   return "Something went wrong.";

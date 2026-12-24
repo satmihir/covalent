@@ -43,7 +43,7 @@ test("a card follows its job from start to ending without a reload", async ({ pa
   await open(page, asked, [job({})]);
   const card = page.getByRole("article", { name: /cold starts/ });
   await expect(card).toContainText("Getting started");
-  await expect(card).toContainText("Working, 4 min");
+  await expect(card).toContainText("Working for 4 min");
   await emit(page, { type: "job", job: job({ action: "Running cargo bench cold_start" }) });
   await expect(card.locator(".job-line")).toHaveText("Running cargo bench cold_start");
   await emit(page, { type: "job", job: job({ doing: "Timing starts from an empty disk", done: 3, total: 5, action: "Running cargo bench cold_start" }) });
@@ -97,4 +97,238 @@ test("once the chat moves on, a short line points back to the ended card", async
   await page.locator(".session-notice").getByRole("button", { name: "Show" }).click();
   await expect(page.getByRole("article")).toBeInViewport();
   await page.screenshot({ path: info.outputPath("failed.png") });
+});
+
+
+test("a waiting card answers without waiting for an event and keeps its chart when ended", async ({ page }, info) => {
+  const question = {
+    id: "q1", text: "Which approach?", options: [{ label: "Fast", cost: "More memory" }, { label: "Small", cost: null }],
+    state: "open" as const, answer: null, asked_at_ms: start, answered_at_ms: null,
+  };
+  const chart = { title: "Timing", kind: "attempts" as const, unit: "ms", goal: 10, points: [
+    { label: "Start", value: 20, outcome: "kept" as const, note: null },
+  ] };
+  const waiting = job({ state: "waiting", question, charts: [chart], done: 1, total: 2 });
+  await open(page, asked, [waiting]);
+  const card = page.getByRole("article");
+  await expect(card).toContainText("Needs you");
+  await expect(card).not.toContainText("Working for");
+  await expect(card.getByRole("button", { name: "Stop" })).toBeVisible();
+  await expect(card.getByRole("link", { name: "See the work" })).toHaveAttribute("href", "/j/job-1");
+  await expect(card.getByRole("img", { name: "Timing" })).toBeVisible();
+  await page.screenshot({ path: info.outputPath("question.png") });
+  const answered = { ...question, state: "answered" as const, answer: "Fast", answered_at_ms: Date.now() };
+  await page.route("**/jobs/job-1/answer", route => route.fulfill({ json: { job: { ...waiting, question: answered } } }));
+  await card.getByRole("button", { name: /Fast/ }).click();
+  await expect(card).toContainText("You chose Fast");
+  await expect(card).not.toContainText("Needs you");
+  await emit(page, { type: "job", job: job({ state: "finished", ended_at_ms: start + 60000, question: answered, charts: [chart], result: "Done." }) });
+  await expect(card).toContainText("Done.");
+  await expect(card).toContainText("You chose Fast");
+  await expect(card.getByRole("img", { name: "Timing" })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+});
+
+
+test("a custom answer takes focus and a withdrawn question leaves no gap", async ({ page }) => {
+  const question = { id: "q1", text: "Which approach?", options: [{ label: "Fast", cost: null }, { label: "Small", cost: null }], state: "open" as const, answer: null, asked_at_ms: start, answered_at_ms: null };
+  await open(page, asked, [job({ question })]);
+  const card = page.getByRole("article");
+  await card.getByRole("button", { name: "Something else" }).click();
+  await expect(card.getByRole("textbox", { name: "Your answer" })).toBeFocused();
+  await emit(page, { type: "job", job: job({ state: "failed", ended_at_ms: Date.now(), question: { ...question, state: "withdrawn" } }) });
+  await expect(card.locator(".job-question")).toHaveCount(0);
+  const danger = await page.evaluate(() => {
+    const sample = document.createElement("span");
+    sample.style.color = "var(--danger)";
+    document.body.append(sample);
+    const color = getComputedStyle(sample).color;
+    sample.remove();
+    return color;
+  });
+  await expect(card.locator(".job-state")).toHaveCSS("color", danger);
+  await emit(page, { type: "job", job: job({ state: "lost", ended_at_ms: Date.now() }) });
+  await expect(card.locator(".job-state")).toHaveCSS("color", danger);
+});
+
+
+test("a compact chart says where it started and what was last tried", async ({ page }) => {
+  const chart = { title: "Lookup time", kind: "attempts" as const, unit: "ms", goal: 200, points: [
+    { label: "Start", value: 420, outcome: "kept" as const, note: null },
+    { label: "Try", value: 310, outcome: "kept" as const, note: null },
+    { label: "Try again", value: 240, outcome: "kept" as const, note: null },
+    { label: "Choice", value: 148, outcome: "open" as const, note: null },
+  ] };
+  const current = job({ title: "Faster memory lookup", doing: "Trying idea 4 of 5", done: 4, total: 5, left: { low_ms: 6 * 60000, high_ms: 6 * 60000, at_ms: Date.now(), slipped: false }, charts: [chart] });
+  await page.setViewportSize({ width: 390, height: 860 });
+  await open(page, asked, [current]);
+  const card = page.getByRole("article");
+  await expect(card).toContainText("420 ms at the start");
+  await expect(card).toContainText("Latest attempt: 148 ms");
+  await expect(card.locator(".job-status-line")).toContainText(/About 6 min left.*Trying idea 4/);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+});
+
+
+test("job updates do not pull a reader away from earlier chat", async ({ page }) => {
+  const long = [...asked, ...Array.from({ length: 16 }, (_, i) => message(`later-${i}`, "assistant", `Later message ${i}: ${"words ".repeat(60)}`))];
+  await open(page, long, [job({})]);
+  const thread = page.locator(".thread");
+  await thread.evaluate(el => { el.scrollTop = 0; el.dispatchEvent(new Event("scroll")); });
+  await emit(page, { type: "job", job: job({ doing: "A long update ".repeat(30) }) });
+  await expect(page.getByRole("article")).toContainText("A long update");
+  expect(await thread.evaluate(el => el.scrollTop)).toBe(0);
+});
+
+
+test("an offline answer stays available to try again", async ({ page }) => {
+  const question = { id: "q1", text: "Which approach?", options: [{ label: "Fast", cost: null }, { label: "Small", cost: null }], state: "open" as const, answer: null, asked_at_ms: start, answered_at_ms: null };
+  await open(page, asked, [job({ question })]);
+  await page.route("**/jobs/job-1/answer", route => route.abort("internetdisconnected"));
+  const card = page.getByRole("article");
+  await card.getByRole("button", { name: "Fast" }).click();
+  await expect(card.getByRole("alert")).toHaveText("Covalent could not be reached. Check your connection and try again.");
+  await expect(card.getByRole("button", { name: "Fast" })).toBeEnabled();
+  await expect(card).toContainText("Needs you");
+});
+
+
+test("a custom answer grows, keeps newlines and sends only on plain Enter", async ({ page }) => {
+  const question = { id: "q1", text: "Which approach?", options: [{ label: "Fast", cost: null }, { label: "Small", cost: null }], state: "open" as const, answer: null, asked_at_ms: start, answered_at_ms: null };
+  await page.setViewportSize({ width: 390, height: 844 });
+  await open(page, asked, [job({ question })]);
+  const card = page.getByRole("article");
+  let sent: unknown[] = [];
+  await page.route("**/jobs/job-1/answer", route => {
+    const body = route.request().postDataJSON();
+    sent.push(body);
+    return route.fulfill({ json: { job: job({ question: { ...question, state: "answered", answer: body.text, answered_at_ms: Date.now() } }) } });
+  });
+  await card.getByRole("button", { name: "Something else" }).click();
+  const field = card.getByRole("textbox", { name: "Your answer" });
+  await expect(field).toBeFocused();
+  const initialHeight = (await field.boundingBox())!.height;
+  const text = "A long answer with more detail. ".repeat(12);
+  await field.fill(text);
+  await expect.poll(async () => (await field.boundingBox())!.height).toBeGreaterThan(initialHeight);
+  expect(await field.evaluate(el => el.scrollHeight <= el.clientHeight)).toBe(true);
+  await field.press("Shift+Enter");
+  await field.type("Another line");
+  await field.evaluate(el => el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, isComposing: true })));
+  expect(sent).toHaveLength(0);
+  expect(await field.inputValue()).toBe(`${text}\nAnother line`);
+  await field.press("Enter");
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0]).toEqual({ question_id: "q1", text: `${text}\nAnother line` });
+  await expect(card).toContainText("You said:");
+});
+
+
+test("a long written answer stays scrollable and a refusal keeps the words", async ({ page }) => {
+  const question = { id: "q1", text: "Which approach?", options: [{ label: "Fast", cost: null }, { label: "Small", cost: null }], state: "open" as const, answer: null, asked_at_ms: start, answered_at_ms: null };
+  await page.setViewportSize({ width: 390, height: 844 });
+  await open(page, asked, [job({ question })]);
+  const card = page.getByRole("article");
+  const bodies: { question_id: string; text: string }[] = [];
+  await page.route("**/jobs/job-1/answer", route => {
+    const body = route.request().postDataJSON();
+    bodies.push(body);
+    if (bodies.length <= 2) return route.fulfill({ status: bodies.length === 1 ? 400 : 413, json: { error: "too_long", message: "The answer is too long. The limit is 10000 bytes." } });
+    return route.fulfill({ json: { job: job({ question: { ...question, state: "answered", answer: body.text, answered_at_ms: Date.now() } }) } });
+  });
+  await card.getByRole("button", { name: "Something else" }).click();
+  const field = card.getByRole("textbox", { name: "Your answer" });
+  const text = "Long answer with details. ".repeat(1000);
+  await field.fill(text);
+  await expect(field).toHaveValue(text);
+  expect(await field.evaluate(el => el.hasAttribute("maxlength"))).toBe(false);
+  expect(await field.evaluate(el => el.scrollHeight > el.clientHeight)).toBe(true);
+  expect((await field.boundingBox())!.height).toBeLessThanOrEqual(256);
+  const send = card.getByRole("button", { name: "Send answer" });
+  await send.click();
+  const alert = card.getByRole("alert");
+  await expect(alert).toHaveText("The answer is too long. The limit is 10000 bytes.");
+  await expect(field).toHaveValue(text);
+  await expect(send).toBeEnabled();
+  const alertBox = (await alert.boundingBox())!, sendBox = (await send.boundingBox())!;
+  expect(sendBox.y + sendBox.height - alertBox.y).toBeLessThan(844);
+  await send.click();
+  await expect.poll(() => bodies.length).toBe(2);
+  await expect(card.getByRole("alert")).toHaveText("The answer is too long. The limit is 10000 bytes.");
+  await expect(field).toHaveValue(text);
+  expect(bodies).toEqual([{ question_id: "q1", text }, { question_id: "q1", text }]);
+  await field.fill("A shorter answer");
+  await send.click();
+  await expect(card).toContainText("You said: A shorter answer");
+  expect(bodies[2]).toEqual({ question_id: "q1", text: "A shorter answer" });
+});
+
+
+test("opening and refusing a written answer keeps its controls in the chat scrollport", async ({ page }) => {
+  const question = { id: "q1", text: "Is the extra speed worth more memory?", options: [{ label: "Fast", cost: "More memory" }, { label: "Small", cost: "Less speed" }], state: "open" as const, answer: null, asked_at_ms: start, answered_at_ms: null };
+  const chart = { title: "Timing", kind: "attempts" as const, unit: "ms", goal: 200, points: [
+    { label: "Start", value: 420, outcome: "kept" as const, note: null },
+    { label: "New", value: 148, outcome: "open" as const, note: null },
+  ] };
+  const conversation = [message("ask-1", "user", "Please improve this."), message("reply-1", "assistant", "Started.\n".repeat(5))];
+  await page.route("**/jobs/job-1/answer", route => route.abort("internetdisconnected"));
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    await open(page, conversation, [job({ question, charts: [chart] })]);
+    const card = page.getByRole("article");
+    const thread = page.locator(".thread");
+    await card.getByRole("button", { name: "Something else" }).click();
+    const field = card.getByRole("textbox", { name: "Your answer" });
+    const send = card.getByRole("button", { name: "Send answer" });
+    await expect(field).toBeFocused();
+    const inside = async (selector: string) => thread.evaluate((el, selector) => {
+      const rect = el.querySelector(selector)!.getBoundingClientRect(), bounds = el.getBoundingClientRect();
+      return rect.top >= bounds.top && rect.bottom <= bounds.bottom;
+    }, selector);
+    await expect.poll(() => inside(".ask-custom textarea")).toBe(true);
+    await expect.poll(() => inside(".ask-send")).toBe(true);
+    await field.fill("Please use the smaller change.");
+    await send.click();
+    await expect(card.getByRole("alert")).toHaveText("Covalent could not be reached. Check your connection and try again.");
+    await expect(field).toHaveValue("Please use the smaller change.");
+    await expect.poll(() => inside(".ask-error")).toBe(true);
+    await expect.poll(() => inside(".ask-custom textarea")).toBe(true);
+    await expect.poll(() => inside(".ask-send")).toBe(true);
+  }
+});
+
+
+test("changing estimates do not shift the card's activity or footer on a phone", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const base = job({ doing: "Reading files" });
+  await open(page, asked, [base]);
+  const card = page.getByRole("article", { name: /cold starts/ });
+  const bounds = async () => card.evaluate(el => {
+    const box = (node: Element) => { const r = node.getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; };
+    return [box(el), box(el.querySelector(".job-line")!), box(el.querySelector("footer")!)];
+  });
+  await expect(card).toContainText("Too early to guess");
+  const first = await bounds();
+  for (const [low, high, slipped, words] of [[120000, 240000, false, "About 2 to 4 min left"], [10000, 45000, false, "Under a minute left"], [10000, 45000, true, "Taking longer than expected"]] as const) {
+    await emit(page, { type: "job", job: { ...base, left: { low_ms: low, high_ms: high, at_ms: Date.now(), slipped } } });
+    await expect(card).toContainText(words);
+    expect(await bounds()).toEqual(first);
+  }
+  await emit(page, { type: "job", job: { ...base, doing: "Reading and checking the migration for compatibility with existing work and every supported configuration" } });
+  await expect(card.locator(".job-line")).toContainText("every supported configuration");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
+
+test("wide cards keep the time and activity on the same line", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 860 });
+  await open(page, asked, [job({ doing: "Reading files", left: { low_ms: 120000, high_ms: 240000, at_ms: Date.now(), slipped: false } })]);
+  const card = page.getByRole("article", { name: /cold starts/ });
+  await expect(card).toContainText("About 2 to 4 min left");
+  const time = await card.locator(".time-summary").boundingBox();
+  const activity = await card.locator(".job-line").boundingBox();
+  expect(time).not.toBeNull();
+  expect(activity).not.toBeNull();
+  expect(Math.abs(time!.y - activity!.y)).toBeLessThan(3);
+  expect(activity!.x).toBeGreaterThan(time!.x + time!.width);
 });

@@ -1,0 +1,16 @@
+.jobpage-lists, .jobpage-list, .jobpage-list-column { min-width: 0; overflow-wrap: anywhere; }
+.jobpage-list h2 { font-size: 18px; margin: 0 0 12px; }
+.jobpage-list { margin: 24px 0; }
+.jobpage-list-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); gap: 20px; }
+.jobpage-list-column h3 { font-size: 15px; margin: 0 0 8px; }
+.jobpage-list-column ul { padding: 0; margin: 0; list-style: none; }
+.jobpage-list-column li { border-top: 1px solid var(--border); padding: 9px 0; display: flex; gap: 8px; }
+.jobpage-list-column li > div { min-width: 0; }
+.jobpage-list-mark { font-weight: 700; color: var(--muted); }
+/* Draw this mark rather than relying on the font's half-circle glyph. */
+.jobpage-list-doing { flex: 0 0 12px; height: 12px; margin-top: 5px; box-sizing: border-box; border: 1.5px solid var(--muted); border-radius: 50%; background: linear-gradient(90deg, var(--muted) 50%, transparent 50%); font-size: 0; }
+.jobpage-list-stuck { color: var(--needs); }
+.jobpage-list-done { color: var(--accent); }
+.jobpage-list-detail { color: var(--muted); }
+.jobpage-list-state { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+@media (max-width: 500px) { .jobpage-list-columns { grid-template-columns: 1fr; } }

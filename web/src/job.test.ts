@@ -17,7 +17,9 @@ test("time is said to the minute and stops with the job", () => {
   assert.equal(elapsed(job(), 4.9 * MINUTE), "4 min");
   assert.equal(elapsed(job(), 60 * MINUTE), "1 h");
   assert.equal(elapsed(job(), 125 * MINUTE), "2 h 5 min");
+  assert.equal(stateText(job(), 30_000), "Working for under a minute");
   assert.equal(stateText(job({ state: "finished", ended_at_ms: 3 * MINUTE }), 99 * MINUTE), "Finished in 3 min");
+  assert.equal(stateText(job({ state: "waiting" }), 99 * MINUTE), "Waiting for you");
   // A phone's clock may be behind the server's.
   assert.equal(elapsed(job({ started_at_ms: 5000 }), 0), "under a minute");
 });

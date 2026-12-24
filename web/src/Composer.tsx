@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, describe } from "./api";
 import { named } from "./attachments";
 import { trimConversationText } from "./confirmation";
-import { record, type Recording } from "./audio";
+import { microphoneError, record, type Recording } from "./audio";
 import { kind, size } from "./fileView";
 import { ArrowUpIcon, CloseIcon, MicIcon, PaperclipIcon, StopIcon, VoiceIcon } from "./icons";
 
@@ -32,14 +32,6 @@ type Props = {
 };
 
 type Dictation = "idle" | "starting" | "recording" | "transcribing";
-
-/** MicrophoneError explains a refused or missing microphone in words a person can act on. */
-function microphoneError(error: unknown): string {
-  const name = error instanceof DOMException ? error.name : "";
-  if (name === "NotAllowedError") return "Covalent can't use the microphone. Allow it in this site's browser settings.";
-  if (name === "NotFoundError") return "No microphone was found.";
-  return describe(error);
-}
 
 /** Chip shows one waiting attachment: a thumbnail for a picture, otherwise its name and size. */
 function Chip({ file, onRemove }: { file: File; onRemove: () => void }) {

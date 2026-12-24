@@ -1,3 +1,5 @@
+mod jobs;
+
 use crate::access::{self, Token};
 use crate::attach::Attach;
 use crate::chats::{Chats, Failure, Reply};
@@ -51,6 +53,12 @@ impl FromRef<App> for Token {
 impl FromRef<App> for Arc<Chats> {
     fn from_ref(app: &App) -> Self {
         app.chats.clone()
+    }
+}
+
+impl FromRef<App> for Arc<crate::push::Push> {
+    fn from_ref(app: &App) -> Self {
+        app.chats.push().clone()
     }
 }
 
@@ -152,7 +160,8 @@ pub fn router(
         .route("/api/chats/{id}/messages", post(send))
         .route("/api/chats/{id}/widgets/{widget}/responses", post(respond))
         .route("/api/chats/{id}/cancel", post(cancel))
-        .route("/api/chats/{id}/jobs/{job}/stop", post(stop_job))
+        .merge(jobs::routes())
+        .merge(crate::push::routes())
         .route("/api/chats/{id}/model", post(switch_model))
         .route("/api/chats/{id}/archive", post(archive))
         .route("/api/events", get(events))
@@ -202,11 +211,19 @@ async fn local(State(hosts): State<Arc<[String]>>, request: Request, next: Next)
 }
 
 /// Signed_in refuses a request that carries no access token: the API with an error, anything
-/// else by sending the browser to the sign-in page. Only that page is exempt. This machine's
-/// own requests are not, because behind a proxy every request arrives as one of them.
+/// else by sending the browser to the sign-in page. The login page and install assets are exempt.
+/// This machine's own requests are not, because behind a proxy every request arrives as one of them.
 async fn signed_in(State(token): State<Token>, request: Request, next: Next) -> Response {
     let path = request.uri().path();
-    if path == "/login" || token.admits(request.headers()) {
+    if matches!(
+        path,
+        "/login"
+            | "/manifest.webmanifest"
+            | "/icon-192.png"
+            | "/icon-512.png"
+            | "/apple-touch-icon.png"
+    ) || token.admits(request.headers())
+    {
         return next.run(request).await;
     }
     if path != "/api" && !path.starts_with("/api/") {
@@ -222,11 +239,15 @@ async fn signed_in(State(token): State<Token>, request: Request, next: Next) -> 
     (StatusCode::UNAUTHORIZED, Json(body)).into_response()
 }
 
-/// Only the app's own chat and session views are valid return targets, never an external URL.
+/// Only the app's own views are valid return targets, never an external URL.
 fn return_path(path: &str) -> Option<&str> {
+    if path == "/work" {
+        return Some(path);
+    }
     let id = path
         .strip_prefix("/c/")
-        .or_else(|| path.strip_prefix("/s/"))?;
+        .or_else(|| path.strip_prefix("/s/"))
+        .or_else(|| path.strip_prefix("/j/"))?;
     (id.len() == 16
         && id
             .bytes()
@@ -408,7 +429,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
     }
 }
 
-struct ObjectJson<T>(T);
+pub(crate) struct ObjectJson<T>(pub(crate) T);
 
 fn invalid_json(error: axum::extract::rejection::JsonRejection) -> Failure {
     if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
@@ -452,7 +473,7 @@ impl IntoResponse for Failure {
 }
 
 /// Blocking runs Session and store work off the async runtime, which they would otherwise stall.
-async fn blocking<T, F>(work: F) -> Result<Json<T>, Failure>
+pub(crate) async fn blocking<T, F>(work: F) -> Result<Json<T>, Failure>
 where
     T: Serialize + Send + 'static,
     F: FnOnce() -> Result<T, Failure> + Send + 'static,
@@ -487,13 +508,6 @@ async fn coding_reply(
     Path((chat_id, notice_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
     blocking(move || Ok(json!({"text": chats.coding_reply(&chat_id, &notice_id)?}))).await
-}
-
-async fn stop_job(
-    State(chats): State<Arc<Chats>>,
-    Path((chat_id, job)): Path<(String, String)>,
-) -> impl IntoResponse {
-    blocking(move || chats.stop_job(&chat_id, &job).map(|()| json!({}))).await
 }
 
 async fn models(State(chats): State<Arc<Chats>>) -> impl IntoResponse {
@@ -3559,6 +3573,54 @@ mod tests {
         let other = [("host", "other.tail1234.ts.net")];
         let (status, _, _) = fetch(&named, "/api/chats", &other).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn work_return_paths_and_public_install_assets() {
+        let dir = tempfile::tempdir().unwrap();
+        let web = dir.path().join("web");
+        std::fs::create_dir(&web).unwrap();
+        let assets = [
+            "/manifest.webmanifest",
+            "/icon-192.png",
+            "/icon-512.png",
+            "/apple-touch-icon.png",
+        ];
+        for path in assets {
+            std::fs::write(web.join(&path[1..]), b"public").unwrap();
+        }
+        let (_, chats) = app(dir.path(), &[]);
+        let guarded = router(chats, None, &web, &[], Token(TOKEN.into()));
+        for path in assets {
+            let (status, _, body) = fetch(&guarded, path, &[]).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert_eq!(&body[..], b"public");
+            let (status, _, _) = fetch(&guarded, path, &[("host", "elsewhere.example")]).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        for path in [
+            "/icon-192.png/other",
+            "/sw.js",
+            "/manifest.webmanifest.extra",
+        ] {
+            let (status, _, _) = fetch(&guarded, path, &[]).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{path}");
+        }
+        for path in ["/work", "/j/0123456789abcdef"] {
+            assert_eq!(return_path(path), Some(path));
+            let (status, headers, _) = fetch(&guarded, path, &[]).await;
+            assert_eq!(status, StatusCode::SEE_OTHER);
+            assert_eq!(headers[header::LOCATION], format!("/login?next={path}"));
+        }
+        for path in [
+            "/work/",
+            "/j/0123456789abcdeF",
+            "/j/0123456789abcde",
+            "/j/0123456789abcdef/extra",
+            "//evil.example",
+        ] {
+            assert_eq!(return_path(path), None, "{path}");
+        }
     }
 
     #[tokio::test]

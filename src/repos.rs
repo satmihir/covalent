@@ -401,3 +401,357 @@ pub fn facts(worktree: &Path) -> Value {
         "pull_request": pull_request,
     })
 }
+
+/// A file changed in a job's worktree.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct FileChange {
+    pub path: String,
+    pub added: u64,
+    pub removed: u64,
+    pub patch: Option<String>,
+}
+
+// Drain output without accumulating an unbounded diff. Git is also time limited: worktrees
+// and their contents are controlled by the session, not by the server.
+fn changes_git(
+    dir: &Path,
+    args: &[&str],
+    cap: usize,
+    diff_exit: bool,
+) -> Result<(Vec<u8>, bool), String> {
+    let mut child = Command::new("git")
+        .args(["-c", "core.fsmonitor=false", "-c", "core.quotepath=false"])
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_PAGER", "cat")
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Could not start git: {e}"))?;
+    let mut stdout = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut result = Vec::new();
+        let mut buf = [0; 8192];
+        let mut cut = false;
+        while let Ok(n) = stdout.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            let keep = n.min(cap.saturating_sub(result.len()));
+            result.extend_from_slice(&buf[..keep]);
+            cut |= keep != n;
+        }
+        (result, cut)
+    });
+    let end = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(10)),
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(format!("Could not read worktree changes: {result:?}"));
+            }
+        }
+    };
+    let output = reader
+        .join()
+        .map_err(|_| "Could not read git output".to_string())?;
+    if !status.success() && !(diff_exit && status.code() == Some(1)) {
+        return Err("Git could not read worktree changes".into());
+    }
+    Ok(output)
+}
+
+/// What the worktree has beyond the default branch, committed or not, new files included,
+/// and whether files were left out.
+#[allow(dead_code)]
+pub fn changes(worktree: &Path) -> Result<(Vec<FileChange>, bool), String> {
+    let branch = default_branch(worktree)?;
+    let (base, cut) = changes_git(
+        worktree,
+        &[
+            "merge-base",
+            "HEAD",
+            &format!("refs/remotes/origin/{branch}"),
+        ],
+        1024,
+        false,
+    )?;
+    if cut {
+        return Err("Invalid merge base".into());
+    }
+    let base = std::str::from_utf8(&base)
+        .map_err(|_| "Invalid merge base")?
+        .trim();
+    let (stats, cut) = changes_git(
+        worktree,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--numstat",
+            "-z",
+            base,
+            "--",
+        ],
+        16 * 1024 * 1024,
+        false,
+    )?;
+    if cut {
+        return Err("Too many worktree changes to inspect".into());
+    }
+    let mut files = Vec::new();
+    for entry in stats.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+        let mut parts = entry.splitn(3, |b| *b == b'\t');
+        let added = parts.next().ok_or("Invalid git statistics")?;
+        let removed = parts.next().ok_or("Invalid git statistics")?;
+        let path = parts.next().ok_or("Invalid git statistics")?;
+        let path = std::str::from_utf8(path)
+            .map_err(|_| "A changed path is not UTF-8")?
+            .to_owned();
+        let binary = added == b"-" || removed == b"-";
+        let parse = |b: &[u8]| -> Result<u64, String> {
+            std::str::from_utf8(b)
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| "Invalid git statistics".into())
+        };
+        files.push(FileChange {
+            path,
+            added: if binary { 0 } else { parse(added)? },
+            removed: if binary { 0 } else { parse(removed)? },
+            patch: None,
+        });
+    }
+    let (untracked, cut) = changes_git(
+        worktree,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+        16 * 1024 * 1024,
+        false,
+    )?;
+    if cut {
+        return Err("Too many untracked files to inspect".into());
+    }
+    let mut new_paths = Vec::new();
+    for path in untracked.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+        let path = std::str::from_utf8(path)
+            .map_err(|_| "An untracked path is not UTF-8")?
+            .to_owned();
+        new_paths.push(path.clone());
+        files.push(FileChange {
+            path,
+            added: 0,
+            removed: 0,
+            patch: None,
+        });
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    let more = files.len() > 100;
+    files.truncate(100);
+    for file in &mut files {
+        if new_paths.contains(&file.path) {
+            untracked_change(worktree, file)?;
+            continue;
+        }
+        // A binary numstat has no patch. Git's output is bounded even for large diffs.
+        let (bytes, cut) = changes_git(
+            worktree,
+            &[
+                "--literal-pathspecs",
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--no-color",
+                base,
+                "--",
+                &file.path,
+            ],
+            65_536 + 16_384,
+            false,
+        )?;
+        if let Some(start) = bytes.windows(4).position(|w| w == b"\n@@ ") {
+            let patch = &bytes[start + 1..];
+            if !cut && patch.len() <= 65_536 {
+                file.patch = String::from_utf8(patch.to_vec()).ok();
+            }
+        }
+    }
+    Ok((files, more))
+}
+
+fn untracked_change(worktree: &Path, change: &mut FileChange) -> Result<(), String> {
+    let path = worktree.join(&change.path);
+    let metadata = std::fs::symlink_metadata(&path)
+        .map_err(|e| format!("Could not inspect {}: {e}", change.path))?;
+    let mut bytes = Vec::new();
+    if metadata.file_type().is_symlink() {
+        let target =
+            std::fs::read_link(&path).map_err(|e| format!("Could not read symlink: {e}"))?;
+        bytes.extend_from_slice(target.to_string_lossy().as_bytes());
+    } else if metadata.is_file() {
+        use std::io::BufReader;
+        #[cfg(unix)]
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        // O_NOFOLLOW prevents a replacement symlink from exposing its target.
+        #[cfg(target_os = "linux")]
+        options.custom_flags(0x20000);
+        let file = options
+            .open(&path)
+            .map_err(|e| format!("Could not read {}: {e}", change.path))?;
+        let mut reader = BufReader::new(file);
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut buf = [0; 8192];
+        let mut lines = 0u64;
+        let mut total = 0u64;
+        let mut last = 0;
+        let mut binary = false;
+        loop {
+            if Instant::now() >= end {
+                return Err("Reading an untracked file took too long".into());
+            }
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("Could not read {}: {e}", change.path))?;
+            if n == 0 {
+                break;
+            }
+            if total < 8000 && buf[..n.min(8000 - total as usize)].contains(&0) {
+                binary = true;
+            }
+            lines += buf[..n].iter().filter(|&&b| b == b'\n').count() as u64;
+            total += n as u64;
+            last = buf[n - 1];
+            if bytes.len() <= 65_536 {
+                let keep = n.min(65_537 - bytes.len());
+                bytes.extend_from_slice(&buf[..keep]);
+            }
+        }
+        if binary {
+            return Ok(());
+        }
+        change.added = lines + u64::from(total > 0 && last != b'\n');
+        if total > 65_536 {
+            return Ok(());
+        }
+    } else {
+        return Ok(());
+    }
+    if metadata.file_type().is_symlink() {
+        change.added = u64::from(!bytes.is_empty());
+    }
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Ok(());
+    };
+    let mut patch = format!("@@ -0,0 +1,{} @@\n", change.added);
+    for line in text.split_inclusive('\n') {
+        patch.push('+');
+        patch.push_str(line);
+        if !line.ends_with('\n') {
+            patch.push_str("\n\\ No newline at end of file\n");
+        }
+        if patch.len() > 65_536 {
+            return Ok(());
+        }
+    }
+    change.patch = Some(patch);
+    Ok(())
+}
+
+#[cfg(test)]
+mod changes_tests {
+    use super::*;
+    use std::fs;
+
+    fn git_at(dir: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn changes_cover_worktree_and_merge_base_without_touching_index() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        git_at(dir, &["init", "-b", "main"]);
+        git_at(dir, &["config", "user.email", "test@example.com"]);
+        git_at(dir, &["config", "user.name", "Test"]);
+        fs::write(dir.join("base"), "before\n").unwrap();
+        git_at(dir, &["add", "."]);
+        git_at(dir, &["commit", "-m", "base"]);
+        git_at(dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git_at(
+            dir,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+        git_at(dir, &["checkout", "-b", "job"]);
+        fs::write(dir.join("committed"), "committed\n").unwrap();
+        git_at(dir, &["add", "."]);
+        git_at(dir, &["commit", "-m", "job"]);
+        git_at(dir, &["checkout", "main"]);
+        fs::write(dir.join("upstream"), "upstream\n").unwrap();
+        git_at(dir, &["add", "."]);
+        git_at(dir, &["commit", "-m", "upstream"]);
+        git_at(dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git_at(dir, &["checkout", "job"]);
+        fs::write(dir.join("base"), "after\n").unwrap();
+        git_at(dir, &["add", "base"]);
+        fs::write(dir.join("base"), "after\nmore\n").unwrap();
+        fs::write(dir.join("a space é"), "new\nline\n").unwrap();
+        fs::write(dir.join("binary"), b"\0binary").unwrap();
+        fs::write(dir.join("large"), "line\n".repeat(20_000)).unwrap();
+        fs::write(dir.join(".gitignore"), "ignored\n").unwrap();
+        fs::write(dir.join("ignored"), "ignored").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/passwd", dir.join("link")).unwrap();
+        let index = fs::read(dir.join(".git/index")).unwrap();
+        let (files, more) = changes(dir).unwrap();
+        assert!(!more);
+        assert_eq!(index, fs::read(dir.join(".git/index")).unwrap());
+        let get = |name: &str| files.iter().find(|f| f.path == name).unwrap();
+        assert_eq!((get("base").added, get("base").removed), (2, 1));
+        assert!(get("base").patch.as_ref().unwrap().starts_with("@@"));
+        assert_eq!(get("committed").added, 1);
+        assert_eq!(get("a space é").added, 2);
+        assert!(get("a space é").patch.as_ref().unwrap().contains("+line"));
+        assert_eq!(get("binary").added, 0);
+        assert!(get("binary").patch.is_none());
+        assert_eq!(get("large").added, 20_000);
+        assert!(get("large").patch.is_none());
+        assert!(!files
+            .iter()
+            .any(|f| f.path == "upstream" || f.path == "ignored"));
+        #[cfg(unix)]
+        assert!(!get("link").patch.as_ref().unwrap().contains("root:"));
+        for i in 0..105 {
+            fs::write(dir.join(format!("extra{i:03}")), "x\n").unwrap();
+        }
+        let (files, more) = changes(dir).unwrap();
+        assert!(more);
+        assert_eq!(files.len(), 100);
+    }
+}

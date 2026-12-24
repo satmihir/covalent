@@ -263,6 +263,7 @@ dependencies = [
  "reactor",
  "reagent",
  "reqwest",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

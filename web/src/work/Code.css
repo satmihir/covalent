@@ -1,0 +1,11 @@
+.jobpage-code { min-width: 0; }
+.jobpage-code-toggle { border: 0; background: none; color: var(--accent); padding: 4px 0; font-weight: 600; }
+.jobpage-code-content { min-width: 0; overflow-wrap: anywhere; }
+.jobpage-file { margin: 14px 0; min-width: 0; }
+.jobpage-file-heading { display: flex; flex-wrap: wrap; gap: 8px 16px; justify-content: space-between; }
+.jobpage-file-heading strong { min-width: 0; overflow-wrap: anywhere; }
+.jobpage-patch { max-width: 100%; max-height: 24rem; overflow: auto; padding: 12px; background: var(--code-bg); border-radius: 8px; font: 13px/1.5 var(--mono); white-space: pre; }
+.jobpage-patch span { display: inline; }
+.jobpage-patch-added { background: var(--track); }
+.jobpage-patch-removed { background: var(--danger-bg); }
+.jobpage-code :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
