@@ -5,7 +5,7 @@ import { chat, emit, expect, message, openChat, test } from "./confirmation-fixt
 const red = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAQAAAABCAIAAAB2XpiaAAAADUlEQVR4nGO4w8AARwAZ1QNx3A+qswAAAABJRU5ErkJggg==", "base64");
 const blue = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAMAAAABCAIAAACUgoPjAAAADUlEQVR4nGNgYLgDQQAKWgKVw10bbgAAAABJRU5ErkJggg==", "base64");
 
-test("tool images stay inline through live activity, the final reply, and reload", async ({ page, fixture }) => {
+test("images from one tool result stay in order through live activity, completion, and reload", async ({ page, fixture }) => {
   const path = `/api/chats/${chat.id}`;
   const redPath = `${path}/tool-images/first%2Fframe%20%231`;
   const bluePath = `${path}/tool-images/second`;
@@ -21,6 +21,7 @@ test("tool images stay inline through live activity, the final reply, and reload
   const call: Action = {
     call_id: "capture-1", tool: "mcp_call", state: "done", target: null, operation: null, error: null,
     image_source: { server: "screen", tool: "capture" },
+    image_unavailable: true,
     images: [
       { id: "first/frame #1", width: 4, height: 1, label, captured_at_ms: Date.parse(captured) },
       { id: "second", width: 3, height: 1 },
@@ -41,6 +42,7 @@ test("tool images stay inline through live activity, the final reply, and reload
     await expect(groups).toHaveCount(2);
     await expect(groups.first().getByText("Image unavailable.", { exact: true })).toBeVisible();
     await expect(groups.first().getByText("Missing frame", { exact: true })).toBeVisible();
+    await expect(groups.first().getByText("Some tool images are unavailable.", { exact: true })).toBeVisible();
     await expect(groups.last().getByText("Tool images unavailable.", { exact: true })).toBeVisible();
     await expect(frames).toHaveCount(2);
     await expect(frames.nth(0)).toHaveAccessibleName(label);

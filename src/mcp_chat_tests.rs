@@ -12,6 +12,7 @@ use axum::{
     routing::post,
     Json, Router,
 };
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use std::{
@@ -48,6 +49,7 @@ const SNAPSHOT_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlE
 const SNAPSHOT_LABEL: &str = "Synthetic snapshot";
 const SNAPSHOT_MS: u64 = 1_735_689_600_000;
 const SNAPSHOT_PRIVATE: &str = "private snapshot metadata";
+const SNAPSHOT_MULTI_PHASE: &str = "snapshot-multi-image";
 const UNSUPPORTED_SVG: &str = "PHN2Zy8+"; // <svg/>
 
 #[derive(Clone, Copy)]
@@ -55,6 +57,7 @@ enum CallResponse {
     Success,
     Snapshot,
     SnapshotPreviews,
+    SnapshotMulti,
     Hold,
     DropReply,
     Error,
@@ -101,7 +104,8 @@ async fn isolated_with(
     let server = tokio::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
     let mut command = Command::new(env::current_exe().unwrap());
     command
-        .args(["--exact", test, "--nocapture"])
+        // The outer test already selected this exact case, even if it is ignored by default.
+        .args(["--exact", test, "--nocapture", "--include-ignored"])
         .env_clear()
         .env(HOME, &home)
         .env(ORIGIN, &origin)
@@ -308,7 +312,9 @@ async fn mcp(
                 .unwrap();
             let registered_read = matches!(
                 fixture.response,
-                CallResponse::Snapshot | CallResponse::SnapshotPreviews
+                CallResponse::Snapshot
+                    | CallResponse::SnapshotPreviews
+                    | CallResponse::SnapshotMulti
             );
             assert_eq!(armed, u32::from(!registered_read));
             fs::write(fixture.home.join(DISPATCHED), "recorded").unwrap();
@@ -318,22 +324,24 @@ async fn mcp(
                     {"type": "text", "text": "snapshot"},
                     {"type": "image", "mimeType": "image/jpeg", "data": SNAPSHOT_JPEG}
                 ]}),
-                CallResponse::SnapshotPreviews => {
+                CallResponse::SnapshotPreviews | CallResponse::SnapshotMulti => {
+                    let svg = || json!({"type": "image", "mimeType": "image/svg+xml", "data": UNSUPPORTED_SVG});
+                    let png =
+                        || json!({"type": "image", "mimeType": "image/png", "data": SNAPSHOT_PNG});
                     if request["params"]["arguments"]["unsupported"] == true {
-                        json!({"content": [
-                            {"type": "image", "mimeType": "image/svg+xml", "data": UNSUPPORTED_SVG}
-                        ]})
+                        json!({"content": [svg()]})
                     } else if request["params"]["arguments"]["second"] == true {
-                        json!({"content": [
-                            {"type": "image", "mimeType": "image/png", "data": SNAPSHOT_PNG}
-                        ]})
+                        json!({"content": [png()]})
                     } else {
-                        // Pinned re:agent admits only the first image in a CallToolResult.
-                        json!({"content": [
-                            {"type": "text", "text": "snapshot"},
-                            {"type": "image", "mimeType": "image/jpeg", "data": SNAPSHOT_JPEG},
-                            {"type": "image", "mimeType": "image/png", "data": SNAPSHOT_PNG}
-                        ], "structuredContent": {
+                        let mut content = vec![
+                            json!({"type": "text", "text": "snapshot"}),
+                            json!({"type": "image", "mimeType": "image/jpeg", "data": SNAPSHOT_JPEG}),
+                            svg(),
+                        ];
+                        if matches!(fixture.response, CallResponse::SnapshotMulti) {
+                            content.push(png());
+                        }
+                        json!({"content": content, "structuredContent": {
                             "label": SNAPSHOT_LABEL, "captured_at_ms": SNAPSHOT_MS,
                             "path": SNAPSHOT_PRIVATE
                         }})
@@ -419,6 +427,7 @@ async fn model(State(traffic): State<Traffic>, Json(request): Json<Value>) -> Re
                 ("selected", 0),
                 ("snapshot-new", 0),
                 ("snapshot-previews", 0),
+                (SNAPSHOT_MULTI_PHASE, 0),
                 ("snapshot-reopened", 4),
                 ("repeat", 4),
                 ("resumed", 4),
@@ -432,21 +441,50 @@ async fn model(State(traffic): State<Traffic>, Json(request): Json<Value>) -> Re
             .unwrap_or_else(|| panic!("unexpected input: {user}"));
             assert_eq!(mcp_tools, ["mcp_list", "mcp_describe", "mcp_call"]);
             let id = |name: &str| format!("{phase}-{name}");
+            let output = |name| {
+                input
+                    .iter()
+                    .find(|item| {
+                        item["type"] == "function_call_output" && item["call_id"] == id(name)
+                    })
+                    .map(|item| &item["output"])
+            };
+            if let Some(output) = output("invoke").filter(|_| phase == SNAPSHOT_MULTI_PHASE) {
+                let images = output
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|block| block["type"] == "input_image")
+                    .count();
+                if images != 2 {
+                    // Let the child report the mismatch over SSE instead of dropping the connection.
+                    return model_reply(text(&format!(
+                        "expected 2 input_image blocks in one MCP result, got {images}"
+                    )));
+                }
+            }
             let result = |name| -> Option<Value> {
-                let output = input.iter().find(|item| {
-                    item["type"] == "function_call_output" && item["call_id"] == id(name)
-                })?;
-                let output = &output["output"];
+                let output = output(name)?;
                 let text = if phase.starts_with("snapshot-") && matches!(name, "invoke" | "second")
                 {
-                    assert_eq!(output.as_array().unwrap().len(), 2);
-                    assert_eq!(output[0]["type"], "input_text");
-                    assert_eq!(output[1]["type"], "input_image");
-                    assert!(output[1]["image_url"]
-                        .as_str()
-                        .unwrap()
-                        .starts_with("data:image/png;base64,iVBORw0KGgo"));
-                    &output[0]["text"]
+                    let sizes: &[u32] = match (name, phase) {
+                        ("second", _) => &[1],
+                        (_, SNAPSHOT_MULTI_PHASE) => &[2, 1],
+                        _ => &[2],
+                    };
+                    let blocks = output.as_array().unwrap();
+                    assert_eq!(blocks.len(), 1 + sizes.len());
+                    assert_eq!(blocks[0]["type"], "input_text");
+                    for (block, &size) in blocks[1..].iter().zip(sizes) {
+                        assert_eq!(block["type"], "input_image");
+                        let encoded = block["image_url"]
+                            .as_str()
+                            .unwrap()
+                            .strip_prefix("data:image/png;base64,")
+                            .unwrap();
+                        assert_snapshot_png(&STANDARD.decode(encoded).unwrap(), size);
+                    }
+                    &blocks[0]["text"]
                 } else {
                     output
                 };
@@ -468,14 +506,16 @@ async fn model(State(traffic): State<Traffic>, Json(request): Json<Value>) -> Re
             if let Some(outcome) = result("invoke") {
                 if phase.starts_with("snapshot-") {
                     assert_eq!(outcome["data"]["text"], json!(["snapshot"]));
-                    if phase == "snapshot-previews" {
+                    if matches!(phase, "snapshot-previews" | SNAPSHOT_MULTI_PHASE) {
                         assert_eq!(outcome["data"]["omitted"], json!(["image"]));
                         let description = result("describe").unwrap();
                         let revision = description["data"]["revision"].as_str().unwrap();
-                        let Some(second) = result("second") else {
-                            return model_reply(invoke("second", revision));
-                        };
-                        assert_eq!(second["data"]["omitted"], json!([]));
+                        if phase == "snapshot-previews" {
+                            let Some(second) = result("second") else {
+                                return model_reply(invoke("second", revision));
+                            };
+                            assert_eq!(second["data"]["omitted"], json!([]));
+                        }
                         let Some(unsupported) = result("unsupported") else {
                             return model_reply(invoke("unsupported", revision));
                         };
@@ -1094,23 +1134,47 @@ fn assert_no_snapshot_payload(value: &Value, home: &Path) {
     }
 }
 
+fn assert_snapshot_png(png: &[u8], size: u32) {
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(&png[12..16], b"IHDR");
+    assert_eq!(&png[16..20], &size.to_be_bytes(), "PNG width");
+    assert_eq!(&png[20..24], &size.to_be_bytes(), "PNG height");
+}
+
 #[tokio::test]
 async fn mcp_tool_images_stream_and_survive_reopening_without_the_agent_cache() {
-    let traffic = Traffic::default();
-    let Some(home) = isolated_with(
+    tool_image_roundtrip(
         "mcp_chat_tests::mcp_tool_images_stream_and_survive_reopening_without_the_agent_cache",
-        &traffic,
-        CallResponse::SnapshotPreviews,
-        false,
+        "snapshot-previews",
     )
-    .await
-    else {
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires re:agent support for multiple images per MCP result"]
+async fn mcp_multiple_images_from_one_result_stream_in_order_and_survive_reopen() {
+    tool_image_roundtrip(
+        "mcp_chat_tests::mcp_multiple_images_from_one_result_stream_in_order_and_survive_reopen",
+        SNAPSHOT_MULTI_PHASE,
+    )
+    .await;
+}
+
+async fn tool_image_roundtrip(test: &str, phase: &str) {
+    let multiple = phase == SNAPSHOT_MULTI_PHASE;
+    let (response, expected_calls) = if multiple {
+        (CallResponse::SnapshotMulti, 2)
+    } else {
+        (CallResponse::SnapshotPreviews, 3)
+    };
+    let traffic = Traffic::default();
+    let Some(home) = isolated_with(test, &traffic, response, false).await else {
         let traffic = traffic.lock().unwrap();
         let calls: Vec<_> = traffic
             .iter()
             .filter(|(_, rpc)| rpc["method"] == "tools/call")
             .collect();
-        assert_eq!(calls.len(), 3);
+        assert_eq!(calls.len(), expected_calls);
         assert!(calls
             .iter()
             .all(|(server, rpc)| { server == "alpha" && rpc["params"]["name"] == TOOL }));
@@ -1136,7 +1200,7 @@ async fn mcp_tool_images_stream_and_survive_reopening_without_the_agent_cache() 
         &home,
         "POST",
         &format!("{uri}/messages"),
-        json!({"request_id": "snapshot-previews", "text": "MCP fixture: snapshot-previews"}),
+        json!({"request_id": phase, "text": format!("MCP fixture: {phase}")}),
         true,
     )
     .await;
@@ -1179,32 +1243,45 @@ async fn mcp_tool_images_stream_and_survive_reopening_without_the_agent_cache() 
         .iter()
         .filter(|action| action["tool"] == "mcp_call")
         .collect();
-    assert_eq!(calls.len(), 3, "{live}");
-    let [snapshot, second, unsupported] = [calls[0], calls[1], calls[2]];
-    assert_eq!(snapshot["call_id"], "snapshot-previews-invoke");
+    assert_eq!(calls.len(), expected_calls, "{live}");
+    let snapshot = calls[0];
+    let unsupported = calls[expected_calls - 1];
+    assert_eq!(snapshot["call_id"], format!("{phase}-invoke"));
     assert_eq!(snapshot["state"], "done");
     let source = json!({"server": "alpha", "tool": TOOL});
     assert_eq!(snapshot["image_source"], source);
-    let image_id = snapshot["images"][0]["id"].as_str().unwrap();
-    assert_eq!(
-        snapshot["images"],
-        json!([{
-            "id": image_id, "width": 2, "height": 2,
-            "label": SNAPSHOT_LABEL, "captured_at_ms": SNAPSHOT_MS,
-        }])
-    );
-    assert_eq!(snapshot["image_unavailable"], true); // Another image in this result was omitted.
-    assert_eq!(second["call_id"], "snapshot-previews-second");
-    assert_eq!(second["state"], "done");
-    assert_eq!(second["image_source"], source);
-    let second_id = second["images"][0]["id"].as_str().unwrap();
+    assert_eq!(snapshot["image_unavailable"], true); // The SVG was omitted.
+    let images = snapshot["images"].as_array().unwrap();
+    assert_eq!(images.len(), if multiple { 2 } else { 1 }, "{snapshot}");
+    let image_id = images[0]["id"].as_str().unwrap();
+    let second_id = if multiple {
+        assert_eq!(images[0]["width"], 2);
+        assert_eq!(images[0]["height"], 2);
+        assert_eq!(images[1]["width"], 1);
+        assert_eq!(images[1]["height"], 1);
+        images[1]["id"].as_str().unwrap()
+    } else {
+        assert_eq!(
+            images[0],
+            json!({
+                "id": image_id, "width": 2, "height": 2,
+                "label": SNAPSHOT_LABEL, "captured_at_ms": SNAPSHOT_MS,
+            })
+        );
+        let second = calls[1];
+        assert_eq!(second["call_id"], format!("{phase}-second"));
+        assert_eq!(second["state"], "done");
+        assert_eq!(second["image_source"], source);
+        let second_id = second["images"][0]["id"].as_str().unwrap();
+        assert_eq!(
+            second["images"],
+            json!([{"id": second_id, "width": 1, "height": 1}])
+        );
+        assert!(second.get("image_unavailable").is_none());
+        second_id
+    };
     assert_ne!(image_id, second_id);
-    assert_eq!(
-        second["images"],
-        json!([{"id": second_id, "width": 1, "height": 1}])
-    );
-    assert!(second.get("image_unavailable").is_none());
-    assert_eq!(unsupported["call_id"], "snapshot-previews-unsupported");
+    assert_eq!(unsupported["call_id"], format!("{phase}-unsupported"));
     assert_eq!(unsupported["state"], "done");
     assert_eq!(unsupported["image_source"], source);
     assert!(unsupported.get("images").is_none(), "{unsupported}");
@@ -1216,31 +1293,34 @@ async fn mcp_tool_images_stream_and_survive_reopening_without_the_agent_cache() 
         assert_no_snapshot_payload(&thread, &home);
         assert_eq!(thread["messages"][1], complete);
     };
-    let media = async |app: &Arc<Chats>, chat_id: &str, signed| {
+    let media = async |app: &Arc<Chats>, chat_id: &str, image_id: &str, signed| {
         let path = format!("/api/chats/{chat_id}/tool-images/{image_id}");
         http_request(app, &home, "GET", &path, Value::Null, signed, &[]).await
     };
     check_history(&first).await;
     assert_eq!(
-        media(&first, &id, false).await.status(),
+        media(&first, &id, image_id, false).await.status(),
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        media(&first, &other, true).await.status(),
+        media(&first, &other, image_id, true).await.status(),
         StatusCode::NOT_FOUND
     );
-    let response = media(&first, &id, true).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()["content-type"], "image/png");
-    assert!(response.headers()["cache-control"]
-        .to_str()
-        .unwrap()
-        .split(',')
-        .any(|directive| directive.trim().eq_ignore_ascii_case("no-store")));
-    assert_eq!(response.headers()["x-content-type-options"], "nosniff");
-    let png = response.into_body().collect().await.unwrap().to_bytes();
-    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
-    assert_eq!(&png[12..24], b"IHDR\0\0\0\x02\0\0\0\x02");
+    let mut pngs = Vec::new();
+    for (image_id, size) in [(image_id, 2), (second_id, 1)] {
+        let response = media(&first, &id, image_id, true).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], "image/png");
+        assert!(response.headers()["cache-control"]
+            .to_str()
+            .unwrap()
+            .split(',')
+            .any(|directive| directive.trim().eq_ignore_ascii_case("no-store")));
+        assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+        let png = response.into_body().collect().await.unwrap().to_bytes();
+        assert_snapshot_png(&png, size);
+        pngs.push((image_id, png));
+    }
 
     finished(&first, &id, 1, "complete").await;
     first.test_session(&id).close().unwrap();
@@ -1254,9 +1334,11 @@ async fn mcp_tool_images_stream_and_survive_reopening_without_the_agent_cache() 
     fs::remove_dir_all(home.join(cache).join("reagent/images")).unwrap();
     let reopened = chats(&home, &["alpha"]);
     check_history(&reopened).await;
-    let image = media(&reopened, &id, true).await;
-    assert_eq!(image.status(), StatusCode::OK);
-    assert_eq!(image.into_body().collect().await.unwrap().to_bytes(), png);
+    for (image_id, png) in pngs {
+        let image = media(&reopened, &id, image_id, true).await;
+        assert_eq!(image.status(), StatusCode::OK);
+        assert_eq!(image.into_body().collect().await.unwrap().to_bytes(), png);
+    }
     let stored_images = || {
         fixture_db(&home)
             .query_row::<u32, _, _>(
@@ -1270,7 +1352,7 @@ async fn mcp_tool_images_stream_and_survive_reopening_without_the_agent_cache() 
     let (status, _) = request(&reopened, &home, "DELETE", &uri, Value::Null, true).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        media(&reopened, &id, true).await.status(),
+        media(&reopened, &id, image_id, true).await.status(),
         StatusCode::NOT_FOUND
     );
     assert_eq!(stored_images(), 0);

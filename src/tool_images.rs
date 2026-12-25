@@ -4,7 +4,7 @@ use crate::activity::Action;
 use reagent::session_api::{ContentBytes, EntryContent};
 use rustix::fs::{open, openat, Mode, OFlags};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{value::RawValue, Value};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{Cursor, Read};
@@ -99,12 +99,13 @@ fn project(
     }) else {
         return;
     };
-    let data = result_fields(&outcome.data);
+    let (data, previews_clipped) = result_fields(&outcome.data);
     let mcp = name.bytes == b"mcp_call";
-    let mut unavailable = mcp
-        && data["omitted"]
-            .as_array()
-            .is_some_and(|omitted| omitted.iter().any(|kind| kind == "image"));
+    let mut unavailable = previews_clipped
+        || (mcp
+            && data["omitted"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|kind| kind == "image")));
     let mut admit = |value: &Value, metadata: &Value| {
         let Ok(preview) = Preview::deserialize(value) else {
             unavailable = true;
@@ -188,29 +189,50 @@ fn label(value: &Value) -> Option<String> {
     .then(|| name.to_owned())
 }
 
-/// Entries cap opaque data at 4 KiB, while MCP results can be larger. Read only complete
-/// top-level fields in a clipped prefix, never search for a descriptor inside text/JSON.
-fn result_fields(data: &ContentBytes) -> Value {
+/// Entries cap opaque data at 4 KiB, while MCP results can be larger. Read complete
+/// top-level fields, or complete leading members of a clipped `previews` array.
+/// Never search for a descriptor inside arbitrary JSON or text.
+fn result_fields(data: &ContentBytes) -> (Value, bool) {
     if data.omitted_bytes == 0 {
-        return serde_json::from_slice(&data.bytes).unwrap_or_default();
-    }
-    fn space(bytes: &[u8]) -> &[u8] {
-        bytes.trim_ascii_start()
+        return (
+            serde_json::from_slice(&data.bytes).unwrap_or_default(),
+            false,
+        );
     }
     fn next<'a, T: Deserialize<'a>>(bytes: &mut &'a [u8]) -> Option<T> {
         let mut reader = serde_json::Deserializer::from_slice(bytes).into_iter::<T>();
         let item = reader.next()?.ok()?;
-        *bytes = space(&bytes[reader.byte_offset()..]);
+        *bytes = bytes[reader.byte_offset()..].trim_ascii_start();
         Some(item)
     }
     let mut fields = serde_json::Map::new();
-    if let Some(mut rest) = space(&data.bytes).strip_prefix(b"{") {
+    if let Some(mut rest) = data.bytes.trim_ascii_start().strip_prefix(b"{") {
         while let Some(key) = next::<String>(&mut rest) {
             let Some(value) = rest.strip_prefix(b":") else {
                 break;
             };
-            rest = space(value);
-            let Some(raw) = next::<&serde_json::value::RawValue>(&mut rest) else {
+            rest = value.trim_ascii_start();
+            let Some(raw) = next::<&RawValue>(&mut rest) else {
+                if key == "previews" {
+                    let mut prefix = Vec::new();
+                    if let Some(mut array) = rest.strip_prefix(b"[") {
+                        for _ in 0..MAX_PER_CALL {
+                            let Some(member) = next::<Value>(&mut array) else {
+                                break;
+                            };
+                            if !array.is_empty() && !array.starts_with(b",") {
+                                break;
+                            }
+                            prefix.push(member);
+                            let Some(more) = array.strip_prefix(b",") else {
+                                break;
+                            };
+                            array = more;
+                        }
+                    }
+                    fields.insert(key, Value::Array(prefix));
+                    return (Value::Object(fields), true);
+                }
                 break;
             };
             if matches!(
@@ -229,10 +251,10 @@ fn result_fields(data: &ContentBytes) -> Value {
             let Some(more) = rest.strip_prefix(b",") else {
                 break;
             };
-            rest = space(more);
+            rest = more.trim_ascii_start();
         }
     }
-    Value::Object(fields)
+    (Value::Object(fields), false)
 }
 
 fn cache_root() -> Option<PathBuf> {
@@ -406,7 +428,7 @@ mod tests {
     }
 
     #[test]
-    fn projects_ordered_tool_images_and_individual_failures() {
+    fn replays_ordered_images_from_one_result_after_cache_cleanup() {
         let root = tempfile::tempdir().unwrap();
         let red = png(2, 40);
         let blue = png(3, 200);
@@ -445,6 +467,72 @@ mod tests {
             !crate::activity::record(&mut actions, &entry),
             "replay doesn't settle a call again"
         );
+
+        let db = root.path().join("chat.db");
+        let mut store = crate::store::Store::open(&db).unwrap();
+        store.create_chat("photos", "test", "", None, 1).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO messages (id, chat_id, role, text, status, created_at_ms)
+            VALUES ('reply', 'photos', 'assistant', '', 'pending', 1)",
+                [],
+            )
+            .unwrap();
+        store
+            .pending_activity("photos", "reply", &actions, &captures)
+            .unwrap();
+        let mut reply = store.message("reply").unwrap().unwrap();
+        reply.status = "complete".into();
+        store.finish_message(&reply, false).unwrap();
+        drop(store);
+        fs::remove_dir_all(root.path().join("reagent")).unwrap();
+        let reopened = crate::store::Store::open(&db).unwrap();
+        let reply = reopened.messages("photos").unwrap().pop().unwrap();
+        assert_eq!(reply.activity, actions);
+        let images = &reply.activity[0].images;
+        assert_eq!(
+            reopened.tool_image("photos", &images[0].id).unwrap(),
+            Some(red)
+        );
+        assert_eq!(
+            reopened.tool_image("photos", &images[1].id).unwrap(),
+            Some(blue)
+        );
+    }
+
+    #[test]
+    fn clipped_preview_array_keeps_complete_members_and_reports_omission() {
+        let root = tempfile::tempdir().unwrap();
+        let first = publish(root.path(), &png(3, 0), 3);
+        let second = publish(root.path(), &png(1, 100), 1);
+        let data = json!({"previews":[first, second, {"label":"x".repeat(5000),"preview":first}]});
+        let (mut actions, entry) = observation("mcp_call", data, true, true);
+        let mut captures = Vec::new();
+        project(&mut actions, &entry, &mut captures, |p| {
+            load(root.path(), p)
+        });
+        let widths: Vec<_> = actions[0].images.iter().map(|i| i.width).collect();
+        assert_eq!(widths, [3, 1]);
+        assert!(actions[0].image_unavailable);
+        assert_eq!(captures.len(), 2);
+    }
+
+    #[test]
+    fn ordered_array_never_loads_more_than_the_per_call_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let image = publish(root.path(), &png(1, 0), 1);
+        let data = json!({"previews":vec![image; MAX_PER_CALL + 1]});
+        let (mut actions, entry) = observation("mcp_call", data, true, false);
+        let mut captures = Vec::new();
+        let mut attempts = 0;
+        project(&mut actions, &entry, &mut captures, |p| {
+            attempts += 1;
+            load(root.path(), p)
+        });
+        assert_eq!(attempts, MAX_PER_CALL);
+        assert_eq!(captures.len(), MAX_PER_CALL);
+        assert!(actions[0].image_unavailable);
     }
 
     #[test]

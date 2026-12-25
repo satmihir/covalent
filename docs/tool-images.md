@@ -49,19 +49,71 @@ only files saved by `generate_image`.
   layout because Session API entries do not offer a typed preview reader. A
   supported upstream API should expose ordered, run-scoped preview references
   and bytes separately from result text. Current entry payloads are clipped;
-  Covalent can read complete top-level fields present in the prefix, but cannot
-  recover fields beyond it. Missing labels or MCP names fall back to the local
-  tool name or an ordinal, without guessing from result text.
+  Covalent reads only complete top-level fields and complete leading members
+  of a clipped `previews` array. The array's omitted tail is reported inline.
+  Fields beyond the prefix cannot be recovered. Missing labels or MCP names
+  fall back to the local tool name or an ordinal, without guessing from result text.
 - Existing chat rows are not backfilled. This applies to new results in the
   Covalent chat thread, not the separate coding-session transcript. Inline
   previews are not spoken in voice mode.
 
+## Upstream handoff: multiple images in one MCP result
+
+Covalent pins [satmihir/re-agent](https://github.com/satmihir/re-agent) at
+`b90d5aef3192102ca91e61492d475aed010a9242` in `Cargo.toml` and `Cargo.lock`.
+In that revision, `rust/src/mcp/discovery.rs::call_outcome` selects the first
+image block and drops the others before publishing the outcome;
+`rust/src/image_context.rs::tool_references` also only reads `data.preview`.
+Neither Covalent nor Session entry replay can recover the discarded blocks.
+The follow-up requires changes in a separately approved re:agent worktree:
+
+1. In `mcp/discovery.rs`, validate the complete MCP result shape as today, then
+   use the existing MIME/base64 checks and `images::prepare`/`store` for each
+   admitted image in content order. Preserve the single-image outcome and
+   model-facing text budget. Emit only `data.preview` for a single accepted
+   image, or only ordered `data.previews` for two or more. Array members are the
+   same immutable descriptor objects as `preview`; optional per-image metadata
+   can use `{preview, label?, captured_at_ms?}`. These keys are runtime-owned,
+   not forwarded from remote `structuredContent`. Do not emit bytes, URLs, or
+   paths. Keep the descriptor list early in the bounded Session observation;
+   leave space for it and omission markers within the 32 KiB outcome budget.
+2. Keep the 12 MiB image-enabled MCP exchange limit (`mcp/protocol.rs`), the
+   8 MiB compressed per-image limit, and the existing decoder/pixel limits.
+   Use a per-result aggregate budget (proposed: at most 8 image decode attempts
+   and 8 MiB of base64-decoded input across them), so a maximum-size single
+   image still fits. At 512 KiB per preview the result can retain at most 4 MiB
+   of normalized PNGs. Process images serially. An unsupported or invalid
+   payload, or an exhausted budget, marks `omitted: ["image", …]` without making
+   an otherwise successful call fail. A malformed MCP result and `isError`
+   retain their existing behavior; don't publish media from either.
+3. In `image_context.rs`, extract the ordered list for successful MCP results
+   (including their recognized `recall` envelopes) and retain the single
+   descriptor path for existing sessions. Do not count duplicate projections
+   of a field under both keys. OpenAI and Anthropic already iterate the
+   reference list after the text part; check that they receive distinct pixels
+   in order and that a single-image result is unchanged. Verify checkpoint and
+   recall, trace redaction, model switching, context GC, and the existing cap of
+   eight active previews per model request; do not raise that cap to fit a new
+   result. Test disabled images, mixed text/valid/invalid media, and budgets.
+4. After the runtime change lands on re:agent `main`, update
+   [satmihir/reactor](https://github.com/satmihir/reactor) (currently pinned by
+   Covalent at `8ad74b127184eaef7767ee5fba0af1144cafc2da`) to that same re:agent
+   revision. Once reactor `main` uses it, follow `bump-reagent` to move both
+   Covalent pins together and regenerate `Cargo.lock`. Updating only the direct
+   pin would compile two incompatible copies of re:agent. Do not pin an
+   unpublished or temporary branch commit.
+
 ## Regression checks
 
-`cargo test tool_images` covers the normalized preview boundary and the live
-MCP/HTTP path with synthetic JPEG, PNG, and invalid media. It checks the model
-still gets image blocks, SSE/history carry only media references, and access,
-reopening without the upstream cache, and deletion work as intended. From
-`web/`, `npm run test:browser -- tool-images.spec.ts` checks the web thread on
-laptop and phone viewports with synthetic PNGs, including live and reloaded
-images, order, and a missing preview. No private camera data is required.
+`cargo test tool_images` covers actual single-image MCP/HTTP delivery and
+synthetic normalized multi-image results, including ordered persistence and
+reload after cache cleanup. From `web/`,
+`npm run test:browser -- tool-images.spec.ts` checks the thread on laptop and
+phone viewports, including live and reloaded images, order, and a missing
+preview. No private camera data is required.
+
+The strict loopback regression is ignored until the runtime bump. After
+bumping, run `cargo test mcp_multiple_images_from_one_result_stream_in_order_and_survive_reopen -- --ignored`
+and then remove its ignore marker. This check must verify two images from the
+**same** tool result reach the fake model and Covalent in order, not just that
+two separate tool calls can each produce a preview.
