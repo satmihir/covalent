@@ -14,6 +14,8 @@ export type Chat = {
   /** workspace names the chat's folder; chats made before folders have none. */
   workspace: string | null;
   mcp_disabled?: string[];
+  /** incognito chats live only in the server's memory and are never listed. */
+  incognito?: boolean;
 };
 
 /** Model is one offered model: Sol 6.2 is a family and a version. Its efforts are the
@@ -363,13 +365,13 @@ export const api = {
     request<{ url: string }>("POST", "/api/connections/google", { services }).then((d) => d.url),
   /** disconnectGoogle reports whether Google ended its side too. */
   disconnectGoogle: () => request<{ revoked: boolean }>("DELETE", "/api/connections/google").then((d) => d.revoked),
-  create: (model: string | null, effort: string | null, mcp_disabled?: string[]) =>
-    request<{ chat: Chat }>("POST", "/api/chats", { model, effort, mcp_disabled }).then((d) => d.chat),
+  create: (model: string | null, effort: string | null, mcp_disabled?: string[], incognito = false) =>
+    request<{ chat: Chat }>("POST", "/api/chats", incognito ? { model, effort, incognito } : { model, effort, mcp_disabled }).then((d) => d.chat),
   setMcpServer: (id: string, server: string, enabled: boolean) =>
     request<{ chat: Chat }>("POST", `/api/chats/${id}/mcp-servers`, { server, enabled }).then((d) => d.chat),
   switchModel: (id: string, model: string, effort: string) =>
     request<{ chat: Chat }>("POST", `/api/chats/${id}/model`, { model, effort }).then((d) => d.chat),
-  /** deleteChat erases a chat for good. */
+  /** deleteChat erases a chat for good, and ends an incognito one. */
   deleteChat: (id: string) => request<object>("DELETE", `/api/chats/${id}`),
   archive: (id: string) => request<object>("POST", `/api/chats/${id}/archive`),
   /** send posts a message, naming files already uploaded; a spoken one asks for a reply meant

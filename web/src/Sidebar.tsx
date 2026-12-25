@@ -1,7 +1,7 @@
 import type { RefObject } from "react";
 import type { Chat } from "./api";
 import type { CodingDot } from "./codingStatus";
-import { ArchiveIcon, ConnectIcon, DeleteIcon, MemoryIcon, Logo, NewChatIcon, ProfileIcon } from "./icons";
+import { ArchiveIcon, ConnectIcon, DeleteIcon, IncognitoIcon, MemoryIcon, Logo, NewChatIcon, ProfileIcon } from "./icons";
 
 type Props = {
   chats: Chat[];
@@ -13,6 +13,7 @@ type Props = {
   collapsed: boolean;
   onSelect: (id: string) => void;
   onNew: () => void;
+  onIncognito: () => void;
   onArchive: (id: string) => void;
   onDelete: (id: string) => void;
   onPersonalize: () => void;
@@ -38,7 +39,7 @@ const CODING_LABEL: Record<CodingDot, string> = {
   idle: "No coding in progress; all replies seen",
 };
 
-export function Sidebar({ chats, codingDots, currentId, sidebarRef, persistent, open, collapsed, onSelect, onNew, onArchive, onDelete, onPersonalize, onMemory, onConnections, onClose }: Props) {
+export function Sidebar({ chats, codingDots, currentId, sidebarRef, persistent, open, collapsed, onSelect, onNew, onIncognito, onArchive, onDelete, onPersonalize, onMemory, onConnections, onClose }: Props) {
   const midnight = new Date().setHours(0, 0, 0, 0);
   const groups: { label: string; chats: Chat[] }[] = [];
   for (const chat of chats) {
@@ -64,9 +65,14 @@ export function Sidebar({ chats, codingDots, currentId, sidebarRef, persistent, 
             <Logo />
             <span>Covalent</span>
           </a>
-          <button className="icon-button" onClick={onNew} title="New chat" aria-label="New chat">
-            <NewChatIcon />
-          </button>
+          <div className="sidebar-actions">
+            <button className="icon-button" onClick={onIncognito} title="New incognito chat" aria-label="New incognito chat">
+              <IncognitoIcon />
+            </button>
+            <button className="icon-button" onClick={onNew} title="New chat" aria-label="New chat">
+              <NewChatIcon />
+            </button>
+          </div>
         </div>
         <nav className="chat-list">
           {groups.map((g) => (

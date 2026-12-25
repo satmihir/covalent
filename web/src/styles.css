@@ -2620,3 +2620,81 @@ a.session-link:focus-visible {
 .widget-answer dt { color: var(--muted); font-size: 14px; }
 .widget-answer dd { margin: 2px 0 0; color: var(--text); }
 .widget-answer dt, .widget-answer dd { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* Incognito: a slate theme over the whole chat, so the mode is plain at a glance. */
+
+.app.incognito {
+  --incognito: #334155;
+  --incognito-text: #f8fafc;
+}
+
+@media (prefers-color-scheme: dark) {
+  .app.incognito {
+    --incognito: #cbd5e1;
+    --incognito-text: #0f172a;
+  }
+}
+
+.app.incognito .main {
+  box-shadow: inset 0 3px 0 var(--incognito);
+}
+
+.sidebar-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.incognito-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.incognito-end {
+  border: 1px solid var(--incognito);
+  border-radius: 999px;
+  background: var(--incognito);
+  color: var(--incognito-text);
+  font: inherit;
+  font-size: 13px;
+  padding: 4px 12px;
+  cursor: pointer;
+}
+
+.incognito-welcome p {
+  max-width: 460px;
+  margin: 0;
+  text-align: center;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.incognito-banner,
+.voice-incognito {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin: 0 auto 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.voice-incognito {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.voice.incognito .voice-orb {
+  background: radial-gradient(circle at 35% 30%, #e2e8f0, #475569 60%, #0f172a);
+  box-shadow: 0 6px 24px rgba(51, 65, 85, 0.35);
+}
+
+.voice-native.incognito {
+  box-shadow: inset 0 3px 0 var(--incognito);
+}

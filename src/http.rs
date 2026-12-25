@@ -74,6 +74,7 @@ pub fn router(
 ) -> Router {
     let frontend = ServeDir::new(web).fallback(ServeFile::new(web.join("index.html")));
     let admission = middleware::from_fn_with_state(token.clone(), signed_in);
+    let incognito = middleware::from_fn_with_state(chats.clone(), incognito_guard);
     let locality = middleware::from_fn_with_state(
         hosts
             .iter()
@@ -117,6 +118,7 @@ pub fn router(
                     mcp_same_origin,
                 )),
         )
+        .layer(incognito.clone())
         .layer(admission.clone())
         .layer(locality.clone())
         // Also mark host, auth, method and extractor rejections as uncacheable.
@@ -180,7 +182,8 @@ pub fn router(
         .route("/api/{*path}", any(api_not_found))
         .fallback_service(frontend)
         // The later layer runs first: a request from another site is refused before its
-        // token is looked at.
+        // token is looked at, and an incognito chat is looked up only for one signed in.
+        .layer(incognito)
         .layer(admission)
         .layer(locality)
         .merge(consent)
@@ -191,6 +194,55 @@ pub fn router(
             voice,
             token,
         })
+}
+
+/// Incognito_guard keeps requests about an incognito chat, live or ended, to what such a chat
+/// can do: read it, send to it, stop its reply, read a reply aloud and end it. Everything else is
+/// refused before any handler, so no route can reach the store, files, memory or a saved
+/// Session for one. Each of its responses is marked uncacheable.
+async fn incognito_guard(
+    State(chats): State<Arc<Chats>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path().to_owned();
+    let Some(rest) = path.strip_prefix("/api/chats/") else {
+        return next.run(request).await;
+    };
+    let (id, tail) = rest.split_once('/').unwrap_or((rest, ""));
+    if !chats.incognito_known(id) {
+        return next.run(request).await;
+    }
+    let method = request.method().as_str().to_owned();
+    let parts: Vec<&str> = tail.split('/').collect();
+    let mut response = match (method.as_str(), parts.as_slice()) {
+        ("GET", [""]) | ("DELETE", [""]) | ("POST", ["messages"]) | ("POST", ["cancel"]) => {
+            next.run(request).await
+        }
+        ("GET", ["messages", _, "speech"]) => next.run(request).await,
+        // The iPhone app and the page ask about MCP reviews in every chat; there are none here.
+        ("GET", ["mcp-consent"]) => Json(json!({"pending": null})).into_response(),
+        ("GET", ["mcp-consent", "status"]) => {
+            Json(json!({"enabled": false, "pending": false})).into_response()
+        }
+        _ if !chats.is_incognito(id) => Failure::new(
+            410,
+            "incognito_ended",
+            "This incognito chat has ended. Nothing of it was saved.",
+        )
+        .into_response(),
+        _ => Failure::new(
+            403,
+            "incognito_unsupported",
+            "Incognito chats take only typed or spoken messages.",
+        )
+        .into_response(),
+    };
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
 }
 
 async fn api_not_found() -> Response {
@@ -626,6 +678,24 @@ async fn create(
                 format!("{name} must be a string."),
             )),
         };
+        let incognito = match body.get("incognito") {
+            None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+            Some(Value::Bool(true)) => true,
+            _ => {
+                return Err(Failure::new(
+                    400,
+                    "invalid_argument",
+                    "incognito must be a boolean.",
+                ))
+            }
+        };
+        if incognito {
+            // An incognito chat has no MCP servers, whatever the selection.
+            let chat = chats.create_incognito(field("model")?, field("effort")?)?;
+            let mut chat = serde_json::to_value(chat).unwrap_or_default();
+            chat["incognito"] = json!(true);
+            return Ok(json!({ "chat": chat }));
+        }
         let chat = chats.create_with_mcp(field("model")?, field("effort")?, disabled)?;
         Ok(json!({ "chat": chat }))
     })
@@ -672,6 +742,10 @@ async fn switch_model(
 
 async fn delete_chat(State(chats): State<Arc<Chats>>, Path(id): Path<String>) -> impl IntoResponse {
     blocking(move || {
+        if chats.incognito_known(&id) {
+            chats.end_incognito(&id)?;
+            return Ok(json!({}));
+        }
         chats.delete(&id)?;
         Ok(json!({}))
     })
@@ -688,6 +762,15 @@ async fn archive(State(chats): State<Arc<Chats>>, Path(id): Path<String>) -> imp
 
 async fn chat(State(chats): State<Arc<Chats>>, Path(id): Path<String>) -> impl IntoResponse {
     blocking(move || {
+        if chats.incognito_known(&id) {
+            let (chat, messages) = chats.incognito_get(&id)?;
+            let mut chat = serde_json::to_value(chat).unwrap_or_default();
+            chat["incognito"] = json!(true);
+            let previews = chats.previews(&id);
+            return Ok(
+                json!({"chat": chat, "messages": messages, "previews": previews, "jobs": []}),
+            );
+        }
         let (chat, messages) = chats.get(&id)?;
         let previews = chats.previews(&id);
         let jobs = chats.jobs(&id)?;
@@ -914,6 +997,17 @@ async fn send(
     ObjectJson(body): ObjectJson<SendBody>,
 ) -> impl IntoResponse {
     blocking(move || {
+        if chats.incognito_known(&id) {
+            let messages = chats.send_incognito(
+                &id,
+                &body.request_id,
+                &body.text,
+                body.spoken,
+                &body.attachments,
+                &body.confirmation_id,
+            )?;
+            return Ok(json!({"messages": messages}));
+        }
         let messages = chats.send_bound(
             &id,
             &body.request_id,
@@ -929,6 +1023,10 @@ async fn send(
 
 async fn cancel(State(chats): State<Arc<Chats>>, Path(id): Path<String>) -> impl IntoResponse {
     blocking(move || {
+        if chats.incognito_known(&id) {
+            chats.cancel_incognito(&id)?;
+            return Ok(json!({}));
+        }
         chats.cancel(&id)?;
         Ok(json!({}))
     })
@@ -1228,6 +1326,40 @@ mod tests {
 
     const CHILD: &str = "COVALENT_TEST_CHILD";
 
+    /// Instructions_of reads a model request's instructions, which re:agent sends to OpenAI as
+    /// the first, developer, input message and to other providers as their own field.
+    fn instructions_of(body: &Value) -> String {
+        if let Some(text) = body["instructions"].as_str() {
+            return text.to_owned();
+        }
+        let first = &body["input"][0];
+        if first["role"] == "developer" || first["role"] == "system" {
+            if let Some(text) = first["content"][0]["text"].as_str() {
+                return text.to_owned();
+            }
+        }
+        String::new()
+    }
+
+    /// With_instructions moves an OpenAI request's developer message back to `instructions`, so
+    /// fixtures that look at what the user and model said do not also see the instructions.
+    fn with_instructions(mut body: Value) -> Value {
+        if body["instructions"].is_string() {
+            return body;
+        }
+        let text = instructions_of(&body);
+        if let Some(input) = body["input"].as_array_mut() {
+            if input
+                .first()
+                .is_some_and(|first| first["role"] == "developer" || first["role"] == "system")
+            {
+                input.remove(0);
+                body["instructions"] = Value::String(text);
+            }
+        }
+        body
+    }
+
     /// Isolated reruns a test in a child process whose HOME is a temporary directory,
     /// because re:agent writes traces below the user's cache directory.
     fn isolated(name: &str, env: &[(&str, String)]) -> bool {
@@ -1515,16 +1647,13 @@ mod tests {
                         .unwrap();
                     let mut body = vec![0; length];
                     stream.read_exact(&mut body).unwrap();
-                    let body: Value = serde_json::from_slice(&body).unwrap();
+                    let body = with_instructions(serde_json::from_slice(&body).unwrap());
                     if String::from_utf8_lossy(&request).contains("/images/generations") {
                         let reply = json!({"data": [{"b64_json": PIXEL}]}).to_string();
                         let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
                         return;
                     }
-                    let title = body["instructions"]
-                        .as_str()
-                        .unwrap_or("")
-                        .contains("titles");
+                    let title = instructions_of(&body).contains("titles");
                     if !write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").is_ok() {
                         return;
                     }
@@ -1549,7 +1678,7 @@ mod tests {
                         json!({"type":"response.completed","response":{"id":"fixture","status":"completed","model":"gpt-6.1-sol","output":output,"usage":{"input_tokens":5,"output_tokens":2}}})
                     };
                     let delta = |text: &str| json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":text});
-                    if body["instructions"] == distill::OBSERVE {
+                    if instructions_of(&body) == distill::OBSERVE {
                         send(done("{}", false));
                         return;
                     }

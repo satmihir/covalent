@@ -29,7 +29,8 @@ import { latest, upsertJob } from "./job";
 import { listen } from "./work/events";
 import { Nav } from "./work/Nav";
 import { rememberChat, route } from "./work/navigate";
-import { FolderIcon, Logo, MenuIcon, NewChatIcon, SidebarIcon } from "./icons";
+import { FolderIcon, IncognitoIcon, Logo, MenuIcon, NewChatIcon, SidebarIcon } from "./icons";
+import { endsIncognito, INCOGNITO_PATH, incognitoGone } from "./incognito";
 import { disclosure, McpServers, useMcpNotice } from "./McpServers";
 import { ModelPicker } from "./ModelPicker";
 import { emptyConsent, McpConsentState } from "./mcpConsent";
@@ -116,6 +117,9 @@ export function App({ active = true }: { active?: boolean }) {
   const bootstrapping = mcpServers === null;
   const mcpConfigured = useRef(false);
   const [chatId, setChatId] = useState<string | null>(idFromPath);
+  // An incognito view starts at /incognito and keeps its chat's ID only in memory.
+  const [incognito, setIncognito] = useState(() => location.pathname === INCOGNITO_PATH);
+  const incognitoRef = useRef(incognito);
   const [codingStatus, setCodingStatus] = useState<CodingStatus>({});
   const [refreshCodingStatus] = useState(() => codingStatusRefresh(api.codingStatus, setCodingStatus));
   const [reads] = useState(() => codingReads(() => localStorage));
@@ -298,7 +302,13 @@ export function App({ active = true }: { active?: boolean }) {
 
   const select = useCallback(
     (id: string | null) => {
+      // Leaving an incognito chat ends it: nothing of it should linger out of sight.
+      const leaving = incognitoRef.current ? current.current : null;
+      if (leaving && leaving !== id) void api.deleteChat(leaving).catch(() => {});
+      incognitoRef.current = false;
+      setIncognito(false);
       drafts.current.set(current.current, { text: draftRef.current, files: attachedRef.current, binding: draftBinding.current });
+      if (leaving) drafts.current.delete(leaving);
       const saved = drafts.current.get(id);
       draftRef.current = saved?.text ?? "";
       draftBinding.current = saved?.binding ?? null;
@@ -361,7 +371,10 @@ export function App({ active = true }: { active?: boolean }) {
         if (connected.current && epoch === connectionEpoch.current) setReadyChat(id);
         return snapshot;
       } catch (error) {
-        if (current.current === id && selection.current === target) setNotice({ text: describe(error), tone: "error" });
+        if (current.current === id && selection.current === target) {
+          if (incognitoRef.current && incognitoGone(error)) endedRef.current(id);
+          else setNotice({ text: describe(error), tone: "error" });
+        }
         return null;
       }
     },
@@ -422,12 +435,43 @@ export function App({ active = true }: { active?: boolean }) {
     [consent, select, load],
   );
 
+  /** OpenIncognito shows a new incognito chat, which exists once its first message is sent. */
+  const openIncognito = useCallback(
+    (push = true) => {
+      if (push) history.pushState(null, "", INCOGNITO_PATH);
+      rememberChat(INCOGNITO_PATH);
+      select(null);
+      drafts.current.delete(null);
+      draftRef.current = "";
+      draftBinding.current = null;
+      attachedRef.current = [];
+      setDraft("");
+      setAttached([]);
+      incognitoRef.current = true;
+      setIncognito(true);
+    },
+    [select],
+  );
+
+  /** Ended leaves an incognito chat that the server no longer has for a new incognito view. */
+  const endedRef = useRef<(id: string) => void>(() => {});
+  endedRef.current = (id: string) => {
+    if (!incognitoRef.current || current.current !== id) return;
+    stopSpeaking();
+    closeVoiceMode();
+    // The chat is gone already; select must not end it again.
+    incognitoRef.current = false;
+    openIncognito(false);
+    setNotice({ text: "This incognito chat has ended. Nothing of it was saved.", tone: "info" });
+  };
+
   /** removeChat takes a deleted chat off the page, whichever page deleted it. */
   const removeChat = useCallback(
     (id: string) => {
       chatsRevision.current++;
       setChats((list) => list.filter((chat) => chat.id !== id));
       if (current.current !== id) return;
+      if (incognitoRef.current) return endedRef.current(id);
       closeVoiceMode();
       open(null);
     },
@@ -519,9 +563,15 @@ export function App({ active = true }: { active?: boolean }) {
     addEventListener("storage", onStorage);
     void refreshModels();
     api.voice().then(setVoice, () => {});
-    open(idFromPath(), false);
+    if (location.pathname === INCOGNITO_PATH) openIncognito(false);
+    else open(idFromPath(), false);
     const onPop = () => {
       if (!onChat()) return;
+      if (location.pathname === INCOGNITO_PATH) {
+        // Coming back from the Work page finds the incognito chat as it was left.
+        if (!incognitoRef.current) openIncognito(false);
+        return;
+      }
       const id = idFromPath();
       rememberChat(location.pathname);
       if (id !== current.current) open(id, false);
@@ -533,7 +583,7 @@ export function App({ active = true }: { active?: boolean }) {
       consent.select(null);
       closeVoiceMode();
     };
-  }, [closeVoiceMode, consent, open, refreshChats, refreshCodingStatus, refreshModels]);
+  }, [closeVoiceMode, consent, open, openIncognito, refreshChats, refreshCodingStatus, refreshModels]);
 
   useEffect(() => {
     const foreground = () => { if (document.visibilityState === "visible") resync(); };
@@ -567,7 +617,9 @@ export function App({ active = true }: { active?: boolean }) {
           setMessages((list) => (list.some((m) => m.id === `local:${user.id}`) ? list : event.messages.reduce(upsert, list)));
           if (mcpConfigured.current) void consent.refresh();
         }
-        if (!chatsRef.current.some((chat) => chat.id === event.chat_id)) {
+        if (incognitoRef.current && event.chat_id === current.current) {
+          // An incognito chat is never listed.
+        } else if (!chatsRef.current.some((chat) => chat.id === event.chat_id)) {
           // A first message from another device names a chat this page has never loaded.
           void refreshChats().catch(() => {});
           void refreshCodingStatus();
@@ -653,8 +705,16 @@ export function App({ active = true }: { active?: boolean }) {
     const epoch = connectionEpoch.current;
     const target = selection.current;
     const merge = mergeMcp();
-    const chat = merge(await api.create(newChoice?.model ?? null, newChoice?.effort ?? null, newDisabled ?? undefined));
-    setChats((list) => [chat, ...list]);
+    const secret = incognitoRef.current;
+    const chat = secret
+      ? await api.create(newChoice?.model ?? null, newChoice?.effort ?? null, undefined, true)
+      : merge(await api.create(newChoice?.model ?? null, newChoice?.effort ?? null, newDisabled ?? undefined));
+    if (secret && (!incognitoRef.current || selection.current !== target || current.current)) {
+      // The incognito view was left while the chat was being made: end it at once.
+      void api.deleteChat(chat.id).catch(() => {});
+      throw new Error("The incognito chat was left before it started.");
+    }
+    if (!secret) setChats((list) => [chat, ...list]);
     createdDrafts.current.set(target, chat.id);
     // Another chat was opened meanwhile: this one is ready, but it is not the one showing.
     if (selection.current !== target || current.current) {
@@ -671,8 +731,11 @@ export function App({ active = true }: { active?: boolean }) {
     current.current = chat.id;
     consent.select(chat.id);
     setChatId(chat.id);
-    history.pushState(null, "", `/c/${chat.id}`);
-    rememberChat(`/c/${chat.id}`);
+    // An incognito chat's address stays /incognito, so its ID is in no history entry.
+    if (!secret) {
+      history.pushState(null, "", `/c/${chat.id}`);
+      rememberChat(`/c/${chat.id}`);
+    }
     return chat.id;
   };
 
@@ -789,6 +852,10 @@ export function App({ active = true }: { active?: boolean }) {
         return null;
       }
       setMessages((list) => list.filter((m) => !isOptimistic(m)));
+      if (incognitoRef.current && id && incognitoGone(error)) {
+        endedRef.current(id);
+        return null;
+      }
       if (spoken && !voiceAllowed()) return null;
       if (!spoken && !binary && !fromRetry) {
         // A new draft may have been typed while the request was in flight. Restore the
@@ -812,6 +879,11 @@ export function App({ active = true }: { active?: boolean }) {
   };
 
   const sendSpoken = async (text: string, binding: VoiceContext | null = null) => {
+    // "End incognito" said in voice mode ends the chat here; the words go nowhere.
+    if (incognitoRef.current && endsIncognito(text)) {
+      void exitIncognito();
+      return null;
+    }
     const reply = await send(text, true, { binding });
     if (!voiceAllowed() || (reply && current.current !== reply.chatId)) return null;
     if (reply) setVoiceReply(reply.replyId);
@@ -853,7 +925,8 @@ export function App({ active = true }: { active?: boolean }) {
     const choice = { model, effort };
     if (!chatId) {
       setNewChoice(choice);
-      remember(choice);
+      // An incognito pick leaves the remembered default for new chats alone.
+      if (!incognitoRef.current) remember(choice);
       return;
     }
     if (consent.view.blocked || savingSettings) return;
@@ -874,6 +947,22 @@ export function App({ active = true }: { active?: boolean }) {
       setNotice({ text: describe(error), tone: "error" });
     } finally {
       setSavingSettings(false);
+    }
+  };
+
+  /** ExitIncognito ends the incognito chat, if it began, and returns to a new regular chat. */
+  const exitIncognito = async () => {
+    const id = incognitoRef.current ? current.current : null;
+    stopSpeaking();
+    closeVoiceMode();
+    incognitoRef.current = false;
+    open(null);
+    if (!id) return;
+    try {
+      await api.deleteChat(id);
+      setNotice({ text: "Incognito chat ended. Nothing of it was saved.", tone: "info" });
+    } catch (error) {
+      setNotice({ text: `Could not confirm the incognito chat ended: ${describe(error)} It ends by itself after 30 minutes, or when Covalent restarts.`, tone: "error" });
     }
   };
 
@@ -956,11 +1045,11 @@ export function App({ active = true }: { active?: boolean }) {
   // A notice about a re:agent session can arrive while a reply is still being written.
   const last = [...messages].reverse().find((m) => m.role !== "notice");
   const running = last?.role === "assistant" && last.status === "pending";
-  const title = chats.find((c) => c.id === chatId)?.title ?? openChat?.title;
+  const title = incognito ? "Incognito" : chats.find((c) => c.id === chatId)?.title ?? openChat?.title;
   const empty = !chatId && messages.length === 0;
   const archived = openChat?.archived_at_ms != null;
-  const settingsPending = bootstrapping || savingSettings || (!!mcpServers?.length && !!chatId && !openChat);
-  const showMcp = !archived && !!mcpServers?.length && (!chatId || !!openChat);
+  const settingsPending = bootstrapping || savingSettings || (!incognito && !!mcpServers?.length && !!chatId && !openChat);
+  const showMcp = !incognito && !archived && !!mcpServers?.length && (!chatId || !!openChat);
   const disabledServers = chatId ? openChat?.mcp_disabled ?? [] : newDisabled ?? mcpOptIn;
   const enabledServers = mcpServers?.filter((alias) => !disabledServers.includes(alias)) ?? [];
   const showMcpDisclosure = showMcp && enabledServers.length > 0 && !!dismissMcp;
@@ -1060,7 +1149,7 @@ export function App({ active = true }: { active?: boolean }) {
   const choice: Choice | null = chatId ? opened : (newChoice ?? defaultChoice);
   const folder = chatId && openChat?.workspace ? chatId : null;
   // A new chat will have a folder; an older one without a folder takes no files.
-  const takesFiles = !archived && !voiceMode && (!chatId || !!openChat?.workspace);
+  const takesFiles = !incognito && !archived && !voiceMode && (!chatId || !!openChat?.workspace);
   // The latest reply's work marks the files it changed and refreshes the panel as it goes.
   const reply = [...messages].reverse().find((m) => m.role === "assistant");
   const work = (reply?.status === "pending" ? previews[reply.id]?.activity : reply?.activity) ?? [];
@@ -1073,7 +1162,7 @@ export function App({ active = true }: { active?: boolean }) {
 
   const composerSelection = selection.current;
   return (
-    <div className="app" ref={appRef} hidden={!active}>
+    <div className={`app ${incognito ? "incognito" : ""}`} ref={appRef} hidden={!active}>
       <Sidebar
         chats={chats}
         codingDots={dots}
@@ -1084,6 +1173,7 @@ export function App({ active = true }: { active?: boolean }) {
         collapsed={collapsed}
         onSelect={(id) => open(id)}
         onNew={() => open(null)}
+        onIncognito={() => openIncognito()}
         onArchive={(id) => void archive(id)}
         onDelete={setDeleting}
         onPersonalize={() => setPersonalizing(true)}
@@ -1134,10 +1224,22 @@ export function App({ active = true }: { active?: boolean }) {
           {active && <ModelPicker
             models={models}
             value={choice}
-            disabled={running || archived || savingSettings || mcpView.blocked || (chatId !== null && !openChat)}
+            disabled={running || archived || savingSettings || mcpView.blocked || (chatId !== null && (incognito || !openChat))}
             onChange={(model, effort) => void chooseModel(model, effort)}
           />}
-          <span className="topbar-title">{chatId ? (title ?? "New chat") : ""}</span>
+          {incognito ? (
+            <span className="topbar-title incognito-title" role="status">
+              <IncognitoIcon size={16} />
+              <span>Incognito</span>
+            </span>
+          ) : (
+            <span className="topbar-title">{chatId ? (title ?? "New chat") : ""}</span>
+          )}
+          {incognito && (
+            <button className="incognito-end" onClick={() => void exitIncognito()} title="End incognito: nothing of it is kept">
+              End incognito
+            </button>
+          )}
           {showMcp && (
             <button ref={mcpButton} className={`icon-button mcp-button ${mcpOpen ? "active" : ""}`}
               aria-expanded={mcpOpen} title="MCP servers for this chat"
@@ -1156,7 +1258,7 @@ export function App({ active = true }: { active?: boolean }) {
               <FolderIcon />
             </button>
           )}
-          <button className="icon-button mobile-only" onClick={() => open(null)} aria-label="New chat">
+          <button className="icon-button mobile-only" onClick={() => incognito ? void exitIncognito() : open(null)} aria-label="New chat">
             <NewChatIcon />
           </button>
         </header>
@@ -1167,7 +1269,17 @@ export function App({ active = true }: { active?: boolean }) {
             <button className="icon-button" aria-label="Dismiss MCP notice" onClick={dismissMcp}>×</button>
           </div>
         )}
-        {empty ? (
+        {empty && incognito ? (
+          <div className="welcome incognito-welcome">
+            <IncognitoIcon size={64} />
+            <h1>Incognito chat</h1>
+            <p>
+              Not saved on this computer, no personalization or memory, and gone when you end it, after 30 quiet minutes,
+              or when Covalent restarts. Your words still go to the model's provider{voice ? ", and in voice mode to OpenAI" : ""}.
+              No files, pictures, connected servers or coding here.
+            </p>
+          </div>
+        ) : empty ? (
           <div className="welcome">
             <Logo size={76} />
             <h1>What can I help with?</h1>
@@ -1196,6 +1308,12 @@ export function App({ active = true }: { active?: boolean }) {
           />
         )}
         <div className="composer-dock">
+          {incognito && !empty && (
+            <div className="incognito-banner" role="note">
+              <IncognitoIcon size={14} />
+              <span>Incognito: not saved, no memory.</span>
+            </div>
+          )}
           {draftChanged && (
             <div className="confirmation-review">
               <p role="status">The question changed. Review it before sending this answer.</p>
@@ -1229,10 +1347,11 @@ export function App({ active = true }: { active?: boolean }) {
               </button>
             </p>
           ) : voiceMode && nativeApp ? (
-            <div className="voice-native" />
+            <div className={`voice-native ${incognito ? "incognito" : ""}`} />
           ) : voiceMode ? (
             <Suspense fallback={<p className="voice-status voice-loading">Starting voice mode…</p>}>
               <Voice
+              incognito={incognito}
               send={sendSpoken}
               onUtteranceStart={captureBinding}
               pending={pending}

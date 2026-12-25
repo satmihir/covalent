@@ -17,6 +17,7 @@ mod empty_repository_recovers;
 mod failed_coding_turn_not_waiting;
 mod file_write_survives_restart;
 mod ignored_create_effort;
+mod incognito;
 mod interrupted_reply_loses_activity;
 mod invalid_default_effort;
 mod live_links_only_when_attachable;
