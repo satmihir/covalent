@@ -2,7 +2,8 @@ import { MicVAD } from "@ricky0123/vad-web";
 import { useEffect, useRef, useState } from "react";
 import { api, describe } from "./api";
 import { play, wav } from "./audio";
-import { CloseIcon, MicIcon, MicOffIcon } from "./icons";
+import { CloseIcon, IncognitoIcon, MicIcon, MicOffIcon } from "./icons";
+import { incognitoCue } from "./incognito";
 import { Listen } from "./listen";
 import { VoiceLoop, type Reply, type VoiceStatus, type VoiceContext } from "./voiceLoop";
 
@@ -10,6 +11,8 @@ import { VoiceLoop, type Reply, type VoiceStatus, type VoiceContext } from "./vo
 const RATE = 16000;
 
 type Props = {
+  /** incognito marks voice mode in a chat that is not saved, on screen and with a cue. */
+  incognito?: boolean;
   /** send posts a spoken message and says where its reply will appear, or null on failure. */
   send: (text: string, context?: VoiceContext) => Promise<Reply | null>;
   onUtteranceStart: () => VoiceContext;
@@ -41,7 +44,7 @@ function label(status: VoiceStatus | "starting", muted: boolean, searching: bool
 
 /** Voice is voice mode: it listens, sends what it hears as a message, and reads the reply aloud,
  *  until closed. The thread above shows the same conversation as text. */
-export function Voice({ send, pending, allowed, cancel, searching, onError, onClose, onUtteranceStart }: Props) {
+export function Voice({ incognito = false, send, pending, allowed, cancel, searching, onError, onClose, onUtteranceStart }: Props) {
   const [status, setStatus] = useState<VoiceStatus | "starting">("starting");
   const [muted, setMuted] = useState(false);
   const [paused, setPaused] = useState(false);
@@ -55,6 +58,7 @@ export function Voice({ send, pending, allowed, cancel, searching, onError, onCl
   // Callbacks change on every render of the app; the loop always calls the latest ones.
   const utterance = useRef<VoiceContext | undefined>(undefined);
   const latest = useRef({ send, pending, allowed, cancel, onError, onClose, onUtteranceStart });
+  const incognitoAtStart = useRef(incognito);
   latest.current = { send, pending, allowed, cancel, onError, onClose, onUtteranceStart };
 
   useEffect(() => {
@@ -161,6 +165,7 @@ export function Voice({ send, pending, allowed, cancel, searching, onError, onCl
       (vad) => {
         if (closed) return void vad.destroy();
         detector.current = vad;
+        if (incognitoAtStart.current) incognitoCue();
         setStatus("listening");
         awake();
       },
@@ -203,7 +208,13 @@ export function Voice({ send, pending, allowed, cancel, searching, onError, onCl
   const scale = status === "listening" && !muted && !paused ? 1 + level * 0.18 : 1;
   const text = label(status, muted, searching, paused);
   return (
-    <div className="voice" role="region" aria-label="Voice mode">
+    <div className={`voice ${incognito ? "incognito" : ""}`} role="region" aria-label={incognito ? "Voice mode, incognito" : "Voice mode"}>
+      {incognito && (
+        <p className="voice-incognito">
+          <IncognitoIcon size={14} />
+          <span>Incognito · not saved · say “end incognito” to end it</span>
+        </p>
+      )}
       <button
         className={`voice-orb ${status} ${muted || paused ? "muted" : ""}`}
         style={{ transform: `scale(${scale})` }}

@@ -2,8 +2,84 @@
 
 Written 2026-12-25 against the `incognito-voice-design` worktree at `a307f58`,
 with re:agent pinned to `b90d5ae`, reactor to `8ad74b1` and Distill to `88ac483`
-(`Cargo.toml:8-10`). **Status: design only, not implemented.** Line numbers
-record this baseline and will drift.
+(`Cargo.toml:8-10`). **Status: implemented, 2026-12-25** (see
+[Implementation notes](#implementation-notes) below). The design text that
+follows records the baseline; line numbers will drift, and the code is the
+source of truth.
+
+## Implementation notes
+
+What was built, and where it departs from the design below:
+
+- **re:agent.** Covalent builds on re:agent `e43a334` (satmihir/re-agent#357),
+  whose `SessionOptions { in_memory: true, .. }` turns off checkpoints and every
+  trace at the source. That closes the gating dependency in §6.1. reactor's
+  `main` still pins re:agent `1a3665c`, so a temporary `[patch]` in
+  `Cargo.toml` builds reactor `8ad74b1` on the same re:agent. It names the
+  `www.github.com` host because Cargo needs a patch to name another source.
+  Remove it once reactor pins `e43a334` or later.
+- **One in-memory registry, not an in-memory SQLite store (§4.2).** The
+  incognito code is its own module, `src/chats/incognito.rs`. Each chat is a
+  `Room` holding its live in-memory `SessionApi` and the displayed messages.
+  The durable `Chats` paths are untouched, and they never see an incognito ID:
+  - `incognito_guard` in `src/http.rs` sends every `/api/chats/{id}/…` request
+    for a live or recently ended incognito ID to the incognito handlers.
+  - It allows only GET and DELETE on the chat, POST `messages` and `cancel`,
+    and GET `…/speech`. Everything else gets `403 incognito_unsupported`, or
+    `410 incognito_ended` once the chat has ended.
+  - It answers the two MCP review GETs as empty, because the page and the
+    iPhone app poll them.
+  - It marks every response `Cache-Control: no-store`.
+
+  The `Chats::reply` lookup used for reading aloud checks the registry first,
+  so voice needed no client change.
+- **Session.** `Launch::incognito_options` sets `in_memory`, `tool_free`, web
+  search, no host tools, no MCP and no images. The instructions are
+  `prompt.txt` without its personalization, memory and files sections, plus
+  an incognito section. The Session's tool-free workspace path is never
+  created. Web search reaching the provider with `tool_free` set (§6.3) is
+  confirmed in re:agent's `run_loop.rs` and by test. Confirmations and widgets
+  stay off (§6.2).
+- **Lifecycle.**
+  - Ended IDs are remembered in memory, up to 4096 of them, so they get `410`.
+    After a restart they get `404` from the durable path, which checks the
+    store before any Session.
+  - The idle sweep ends a chat 30 minutes after its last request, unless a
+    reply is pending. `COVALENT_INCOGNITO_IDLE_MS` exists for tests.
+  - A full Session ends with `409 incognito_full`, never a reopen.
+  - A spoken "end incognito" ends the chat on the server too, so the iPhone
+    app's voice gets the same command. The web app ends the chat locally and
+    doesn't send the words.
+- **Web.**
+  - The sidebar's hat-and-glasses button opens `/incognito`, which is a chat
+    route.
+  - In incognito, the view shows a slate stripe, an "Incognito" title, an End
+    incognito button, a banner above the composer, and a voice-mode label and
+    orb.
+  - Voice mode plays a two-tone cue made in the browser. There is no spoken
+    "Incognito.", which would have needed a recorded clip.
+  - Leaving for another chat ends the incognito chat without asking, because a
+    native `confirm()` doesn't show in the iPhone app's WKWebView. Unlike §9,
+    the ID is not kept in `sessionStorage`, so a reload leaves the chat to idle
+    out.
+  - The model pick in incognito doesn't overwrite the remembered default.
+- **Not done:**
+  - an ephemeral `URLSession` and a lock-screen "Incognito" title in the
+    iPhone app. The app relies on `no-store` and on the web page's indicator.
+    This environment has no Xcode.
+  - `RLIMIT_CORE`.
+  - the `strace` audit (§10.1 N3).
+- **Tests:**
+  - `tests/bugs/incognito.rs` drives the real binary against a fake provider
+    for chat, transcription and read-aloud, with isolated `HOME`,
+    `XDG_CACHE_HOME` and data folders and unique markers. It covers N1, N2,
+    N4 (by route), N5, N6, P1–P4, V1–V3 and V6.
+  - `src/chats/incognito.rs` has unit tests for the Session options and the
+    end phrase.
+  - The web app has `src/incognito.test.ts` and
+    `tests/browser/bug-incognito-chat.spec.ts`.
+  - Two mutations were tried: incognito saving to disk, and incognito reading
+    personalization. The tests failed on each.
 
 Each claim is marked as one of:
 

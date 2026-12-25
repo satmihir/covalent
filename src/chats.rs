@@ -1,5 +1,6 @@
 mod answer;
 mod delivery_history;
+mod incognito;
 mod job_answer;
 mod lists;
 mod notes;
@@ -461,6 +462,8 @@ pub struct Chats {
     widget_voice_script: Mutex<Option<PathBuf>>,
     /// previews holds each pending reply's chat ID and text so far, keyed by message ID.
     previews: Mutex<HashMap<String, (String, Preview)>>,
+    /// incognito holds the chats that live only in memory, apart from the store.
+    incognito: incognito::Incognito,
     events: broadcast::Sender<Event>,
     launch: Launch,
     memory: Memory,
@@ -500,6 +503,7 @@ impl Chats {
             #[cfg(test)]
             widget_voice_script: Mutex::new(None),
             previews: Mutex::new(HashMap::new()),
+            incognito: incognito::Incognito::new(),
             // Previews arrive many times a second; a reader that still falls behind reloads.
             events: broadcast::channel(1024).0,
             coding,
@@ -703,6 +707,10 @@ impl Chats {
 
     /// Reply returns one of a chat's replies for reading aloud.
     pub fn reply(&self, chat_id: &str, message_id: &str) -> Result<Reply, Failure> {
+        // An incognito reply is only in memory; never look for it in the store.
+        if let Some(reply) = self.incognito_reply(chat_id, message_id) {
+            return reply;
+        }
         // The store lock comes first, as in await_reply, which removes a preview and records
         // the final text under it: a read sees one or the other.
         let store = self.store.lock().unwrap();

@@ -1,6 +1,6 @@
 /** Client routes that share a document. Session and other URLs retain normal navigation. */
 export function route(path: string): { page: "chat" | "work" | "job"; id?: string } | null {
-  if (path === "/" || /^\/c\/[0-9a-f]{16}$/.test(path)) return { page: "chat" };
+  if (path === "/" || path === "/incognito" || /^\/c\/[0-9a-f]{16}$/.test(path)) return { page: "chat" };
   if (path === "/work") return { page: "work" };
   const job = /^\/j\/([^/]+)$/.exec(path);
   if (!job) return null;

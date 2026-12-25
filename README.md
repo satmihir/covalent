@@ -375,6 +375,29 @@ says so.
 All of memory is in `memory/` in Covalent's data folder, kept by
 [Distill](https://github.com/satmihir/distill).
 
+## Incognito
+
+The hat-and-glasses button at the top of the sidebar starts an incognito chat.
+Type or talk as usual, voice mode included; the chat is marked Incognito
+throughout, and voice mode plays two short tones when it starts in one. It
+ends with End incognito, by saying "end incognito" in voice mode, by leaving
+it for another chat, after 30 minutes with nothing happening, or when Covalent
+stops. Then it is gone.
+
+While it lasts, it is kept only in Covalent's memory, never in the store or
+anywhere on disk: no messages, title, files, search index, memory or log
+lines with what was said. re:agent keeps the model's side in memory too, with
+no saved Session or trace. It reads no personalization or memory and saves
+none, and it has no tools but web search: no files, pictures, connected
+servers, Google or coding sessions. It is never in the sidebar, and its
+address is `/incognito`, without the chat's ID. A reload of the page leaves
+the chat behind, to end by itself.
+
+Its words still go to the chat model's provider and, in voice, to OpenAI, as
+in any chat, and what they keep is up to them. Covalent asks OpenAI's chat API
+not to store responses; its speech requests have no such setting. Nor can
+Covalent keep the computer from writing its memory to swap.
+
 ## Web search
 
 New chats can search the web through the provider's hosted search (re:agent's

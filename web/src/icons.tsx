@@ -30,6 +30,18 @@ export function NewChatIcon() {
   );
 }
 
+/** IncognitoIcon is a hat and glasses: the mark of a chat that is not saved. */
+export function IncognitoIcon({ size = 18 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M3 11h18M6 11l1.5-5.5h9L18 11" {...stroke} />
+      <circle cx="7.5" cy="16" r="2.5" {...stroke} />
+      <circle cx="16.5" cy="16" r="2.5" {...stroke} />
+      <path d="M10 16h4" {...stroke} />
+    </svg>
+  );
+}
+
 export function ProfileIcon() {
   return (
     <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
