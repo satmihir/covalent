@@ -511,13 +511,16 @@ impl Chats {
         chats
     }
 
-    /// Keep lets one chat, or every chat, be searched as far as it has come.
-    fn keep(&self, chat_id: Option<&str>) {
+    /// Keep lets one chat, or every chat, be searched as far as it has come: by words at once, and
+    /// by meaning when a thread in the background is done.
+    fn keep(self: &Arc<Self>, chat_id: Option<&str>) {
         let turns = self.store.lock().unwrap().turns(chat_id);
         match turns {
             Ok(turns) => self.memory.keep(&turns),
             Err(error) => eprintln!("covalent: keep a chat for searching: {error}"),
         }
+        let chats = self.clone();
+        std::thread::spawn(move || chats.memory.embed());
     }
 
     /// Coding is how these chats reach coding Sessions.
@@ -811,6 +814,7 @@ impl Chats {
             Failure::new(500, "workspace", format!("create the chat's folder: {e}"))
         })?;
         let mut options = self.launch.chat_options(chosen, workspace.clone());
+        options.host_tools.extend(self.memory.tools());
         if model.is_none() && effort.is_some() {
             options.reasoning_effort = effort.map(str::to_owned);
         }
@@ -1867,10 +1871,12 @@ impl Chats {
         outcome
     }
 
-    /// Search_memory finds what was said about something in every chat, for the Memory screen.
+    /// Search_memory finds what was said about something in every chat, for the Memory screen. It
+    /// goes by words alone, so that what is offered for forgetting has some of them.
     pub fn search_memory(&self, query: &str) -> Result<Vec<Said>, Failure> {
         let found = self.memory.search(&distill::Search {
             query,
+            meaning: None,
             since_ms: None,
             until_ms: None,
             except: None,
@@ -1922,8 +1928,10 @@ impl Chats {
         };
         let found = (|| {
             let query = argument("query").unwrap_or_default();
+            let meaning = self.memory.meaning(query);
             let mut found = self.memory.search(&distill::Search {
                 query,
+                meaning: meaning.as_ref(),
                 since_ms: day("since", false)?,
                 until_ms: day("until", true)?,
                 except: Some(chat_id),

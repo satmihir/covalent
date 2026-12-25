@@ -1,6 +1,7 @@
 use crate::common::{Covalent, Reply};
 use serde_json::{json, Value};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 /// Search has a new chat call `search_memory` and returns what the model was given for it.
 fn search(app: &Covalent, arguments: Value) -> String {
@@ -190,4 +191,49 @@ fn a_fact_said_in_passing_gathers_evidence_but_is_not_pinned() {
     assert_eq!(app.api("DELETE", &path, Value::Null).0, 200);
     app.stop();
     assert_eq!(files_with(app.home(), "walnut"), Vec::<String>::new());
+}
+
+/// The model in `tests/bugs/model` has random weights and takes all words it does not know for the
+/// same one, so to it a zebra is a quokka.
+#[test]
+fn with_a_model_a_chat_finds_what_was_said_in_other_words() {
+    let mut app = Covalent::start(vec![]);
+    let first = app.chat();
+    app.say(&first, "Quokkas");
+    let zebras = || json!({"query": "Zebras"});
+    assert!(!search(&app, zebras()).contains("Quokkas"));
+    let asks_for = |app: &Covalent, what: &str| {
+        let request = app.model.requests().last().unwrap()["tools"].to_string();
+        assert!(request.contains(what), "{request}");
+    };
+    asks_for(&app, "The words to look for.");
+
+    // What was said before there was a model can be found too, once its vector is made.
+    let model = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bugs/model");
+    let folder = app.data().join("memory/model");
+    std::fs::create_dir(&folder).unwrap();
+    for file in std::fs::read_dir(model).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), folder.join(file.file_name())).unwrap();
+    }
+    app.restart();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !search(&app, zebras()).contains("Quokkas") {
+        assert!(Instant::now() < deadline, "{}", app.log());
+    }
+
+    asks_for(&app, "One short sentence");
+
+    // The Memory screen still goes by words, and what is forgotten there is not found by meaning.
+    assert!(found(&app, "Zebras").is_empty());
+    let ids = json!({"ids": [found(&app, "Quokkas")[0]["id"]]});
+    assert_eq!(app.api("POST", "/api/history/forget", ids).0, 200);
+    assert!(!search(&app, zebras()).contains("Quokkas"));
+
+    // A damaged model leaves the search by words.
+    std::fs::write(folder.join("model.safetensors"), "").unwrap();
+    app.restart();
+    app.say(&first, "Wombats");
+    assert!(search(&app, json!({"query": "Wombats"})).contains("Wombats"));
+    assert!(app.log().contains("searched by words alone"));
 }
