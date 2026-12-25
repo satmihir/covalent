@@ -128,6 +128,8 @@ impl Fake {
                     }
                     Err(e) => panic!("{e}"),
                 };
+                // macOS hands the listener's nonblocking mode on to its connections.
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(30)))
                     .unwrap();

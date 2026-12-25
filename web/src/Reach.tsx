@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { describe, request } from "./api";
 import { nativeApp } from "./nativeApp";
-import { restoreSubscription, subscribe, unsupportedMessage, type Preferences, type PushSettings } from "./reach";
+import { restoreSubscription, subscribe, unsupportedMessage, type Preferences, type PushSettings } from "./push";
 import "./reach.css";
 
 const rows: { key: keyof Preferences; label: string; detail: string }[] = [

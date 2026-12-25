@@ -488,7 +488,7 @@ button {
 .job-status-line .job-line { color: var(--muted); flex: 1 1 auto; min-width: 0; }
 .job-status-line .time-summary { font-size: 14px; }
 @media (max-width: 760px) {
-  .job-status-line .time-summary { flex: 0 0 100%; }
+  .job-status-line .time-summary { flex: 0 0 100%; font-size: 13px; }
 }
 .job-status-line .time-summary strong { color: var(--text); }
 .job-chart, .job-question { margin-top: 10px; }

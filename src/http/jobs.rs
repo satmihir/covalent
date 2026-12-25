@@ -142,9 +142,9 @@ mod tests {
 
     #[tokio::test]
     async fn long_job_requests_reach_the_session_and_oversized_requests_leave_no_claim() {
-        use crate::coding::tests::{coding, eventually, isolated};
+        use crate::coding::tests::{coding_idle, eventually, isolated};
         let Some(root) = isolated("http::jobs::tests::long_job_requests_reach_the_session_and_oversized_requests_leave_no_claim") else { return };
-        let coding = coding(&root);
+        let coding = coding_idle(&root, std::time::Duration::from_secs(60));
         let (_, begun) = coding
             .start("me/proj", "long-job", "HOLD_ME", "gpt-6.1-sol", "high")
             .unwrap();

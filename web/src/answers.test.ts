@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
 import type { Question } from "./api.ts";
-import { answerSummary, shownQuestion } from "./work/question.ts";
+import { answerSummary, shownQuestion } from "./work/answers.ts";
 
 const open: Question = { id: "q1", text: "Choose", options: [{ label: "One", cost: null }, { label: "Two", cost: "More memory" }], state: "open", answer: null, asked_at_ms: 1, answered_at_ms: null };
 const answered: Question = { ...open, state: "answered", answer: "One", answered_at_ms: 2 };

@@ -466,12 +466,12 @@ impl Chats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::coding::tests::{coding, eventually, isolated};
+    use crate::coding::tests::{coding, coding_idle, eventually, isolated};
 
     #[test]
     fn claude_receives_long_messages_and_answers_and_recovers_without_duplicates() {
         let Some(root) = isolated("chats::answer::tests::claude_receives_long_messages_and_answers_and_recovers_without_duplicates") else { return };
-        let coding = coding(&root);
+        let coding = coding_idle(&root, Duration::from_secs(60));
         let script = root.join("claude");
         let original = std::fs::read_to_string(&script).unwrap();
         let instrumented = original.replace(

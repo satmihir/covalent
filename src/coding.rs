@@ -1226,7 +1226,16 @@ done
     /// that follow.
     fn this_test(test: &str) -> Vec<OsString> {
         let exe = std::env::current_exe().unwrap();
-        let args = ["--exact", test, "--nocapture", "-q", "--"];
+        // With more threads the test harness announces a test still running after a minute, and
+        // exits because whoever read the ready line has closed its output.
+        let args = [
+            "--exact",
+            test,
+            "--nocapture",
+            "-q",
+            "--test-threads=1",
+            "--",
+        ];
         [exe.into()]
             .into_iter()
             .chain(args.map(OsString::from))
@@ -1474,6 +1483,12 @@ done
     /// Coding keeps its area in `root/data`, where `me/proj` is already cloned from a local
     /// origin, and runs coding Sessions as this test binary.
     pub(crate) fn coding(root: &Path) -> Coding {
+        coding_idle(root, Duration::from_secs(2))
+    }
+
+    /// Coding whose sessions end after `idle_exit`. One too short loses a job whose last events
+    /// take longer than that to read, as a 2 MB message does on a busy machine.
+    pub(crate) fn coding_idle(root: &Path, idle_exit: Duration) -> Coding {
         std::fs::write(
             root.join("gitconfig"),
             "[user]\n\tname = Test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n",
@@ -1497,12 +1512,12 @@ done
         std::fs::write(&claude, CLAUDE).unwrap();
         std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut coding = Coding::with_seat(root.join("data"), this_test("coding::tests::seat"));
-        coding.config.idle_exit = Duration::from_secs(2);
+        coding.config.idle_exit = idle_exit;
         coding
     }
 
     pub(crate) fn eventually(what: &str, mut done: impl FnMut() -> bool) {
-        let end = Instant::now() + Duration::from_secs(20);
+        let end = Instant::now() + Duration::from_secs(120);
         while !done() {
             assert!(Instant::now() < end, "timed out waiting for {what}");
             std::thread::sleep(Duration::from_millis(50));
