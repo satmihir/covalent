@@ -325,6 +325,16 @@ it opens.
 A chat can also search what was said in all other chats with its `search_memory`
 tool. Chats from before this feature can be found, but cannot search.
 
+The search goes by words. To also find what was said in other words, put
+`config.json`, `tokenizer.json` and `model.safetensors` (133 MB) of
+[bge-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5) into
+`memory/model/` in Covalent's data folder and start Covalent again. The model
+runs in Covalent itself, so nothing leaves the computer, and it reads English
+only. It works through the messages you have in the background, on one processor
+core, which takes minutes for a few thousand. Chats opened from then on are told
+how to search with it. On x86-64 it needs a processor with AVX2 and FMA. Memory's
+own search, below, always goes by words.
+
 There are two ways to forget, and neither can be undone:
 
 - **Forget what was said.** Memory searches past messages too, and forgets the
