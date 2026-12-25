@@ -13,11 +13,9 @@ What was built, and where it departs from the design below:
 
 - **re:agent.** Covalent builds on re:agent `e43a334` (satmihir/re-agent#357),
   whose `SessionOptions { in_memory: true, .. }` turns off checkpoints and every
-  trace at the source. That closes the gating dependency in §6.1. reactor's
-  `main` still pins re:agent `1a3665c`, so a temporary `[patch]` in
-  `Cargo.toml` builds reactor `8ad74b1` on the same re:agent. It names the
-  `www.github.com` host because Cargo needs a patch to name another source.
-  Remove it once reactor pins `e43a334` or later.
+  trace at the source. That closes the gating dependency in §6.1. reactor is
+  pinned to `2924f51`, its `main`, which builds on the same re:agent, so no
+  patch or second re:agent is needed.
 - **One in-memory registry, not an in-memory SQLite store (§4.2).** The
   incognito code is its own module, `src/chats/incognito.rs`. Each chat is a
   `Room` holding its live in-memory `SessionApi` and the displayed messages.

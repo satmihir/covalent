@@ -7,7 +7,7 @@ license = "Apache-2.0"
 [dependencies]
 reagent = { git = "https://github.com/satmihir/re-agent", rev = "e43a334d75e569930710831e92b15d9e20caffa0" }
 distill = { git = "https://github.com/satmihir/distill", rev = "88ac483c1c282f16edd123547150b8814238dcd3" }
-reactor = { git = "https://github.com/satmihir/reactor", rev = "8ad74b127184eaef7767ee5fba0af1144cafc2da" }
+reactor = { git = "https://github.com/satmihir/reactor", rev = "2924f517e162f451beca68925bdfa73352cc0716" }
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
@@ -31,9 +31,3 @@ http-body-util = "0.1"
 
 [profile.release]
 panic = "abort"
-
-# Temporary: reactor's main still pins re:agent 1a3665c, which lacks in-memory Sessions. This
-# makes reactor build on the same re:agent as Covalent. Patches must name another source, hence
-# the www host, which GitHub redirects. Remove once reactor pins e43a334 or later.
-[patch."https://github.com/satmihir/re-agent"]
-reagent = { git = "https://www.github.com/satmihir/re-agent", rev = "e43a334d75e569930710831e92b15d9e20caffa0" }
