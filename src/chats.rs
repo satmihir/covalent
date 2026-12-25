@@ -2,6 +2,7 @@ mod answer;
 mod delivery_history;
 mod job_answer;
 mod lists;
+mod notes;
 mod open_questions;
 #[cfg(test)]
 mod open_questions_tests;
@@ -962,7 +963,12 @@ impl Chats {
             .filter(|m| m.role == "user" && !m.text.trim().is_empty())
             .map(|m| m.text.clone())
             .collect();
-        let helpers = [TITLE_PROMPT, crate::widget_voice::PROMPT, distill::OBSERVE];
+        let helpers = [
+            TITLE_PROMPT,
+            crate::widget_voice::PROMPT,
+            distill::OBSERVE,
+            distill::READ,
+        ];
         let mut erased = crate::erase::session(chat_id, chat.created_at_ms, &said, &helpers);
         match self.launch.workspace(&chat) {
             Some(folder) => erased = erased.and_then(|()| crate::erase::remove(&folder)),

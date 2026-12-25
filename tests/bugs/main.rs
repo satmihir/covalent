@@ -27,6 +27,7 @@ mod moved_workspace_refused;
 mod multi_file_edit_activity;
 mod multi_file_read_activity;
 mod multi_read_hides_errors;
+mod noted_chats;
 mod omitted_failed_coding_notice;
 mod oversized_coding_failure_notice;
 mod personalization_after_canceled_message;

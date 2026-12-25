@@ -155,6 +155,7 @@ cd web && npm run dev
 | `COVALENT_WEB_DIR` | `web/dist` | The built frontend. |
 | `COVALENT_MODEL`, `COVALENT_EFFORT` | `gpt-6-sol` with OpenAI credentials, else re:agent's default; the model's own effort | Model and reasoning effort for new chats whose model was not picked. |
 | `COVALENT_TITLE_MODEL`, `COVALENT_TITLE_EFFORT` | re:agent's defaults | Model and effort for writing titles. |
+| `COVALENT_NOTES_MODEL`, `COVALENT_NOTES_EFFORT` | unset; the model's own effort | Model and effort for taking [notes](#notes) of chats. Without a model none are taken. |
 | `REAGENT_MODEL` | re:agent's provider default | CLI model for new re:agent coding sessions unless overridden. Also applies wherever chats or titles defer to re:agent. |
 | `COVALENT_CLAUDE_CODE` | `claude` on the `PATH` | The Claude Code program that [Claude Code sessions](#claude-code) run. |
 | `COVALENT_HOSTS` | none | Extra host names to answer to, separated by commas, such as a Tailscale name. |
@@ -167,10 +168,10 @@ there, set `COVALENT_DATA_DIR` to that directory explicitly to find them. A
 relative data directory is resolved against the working directory where Covalent
 starts; use the same location when starting it from another directory.
 
-For a catalog model, an unsupported `COVALENT_EFFORT` or
-`COVALENT_TITLE_EFFORT` stops startup with an error naming the setting and
-model. Unlisted models may use gateway-specific efforts and are not checked
-against the catalog.
+For a catalog model, an unsupported `COVALENT_EFFORT`,
+`COVALENT_TITLE_EFFORT` or `COVALENT_NOTES_EFFORT` stops startup with an error
+naming the setting and model. Unlisted models may use gateway-specific efforts
+and are not checked against the catalog.
 
 re:agent's own settings, such as `REAGENT_OPENAI_BASE_URL`, apply as usual.
 Sessions are saved in re:agent's session store with the origin label
@@ -351,7 +352,24 @@ collects evidence for them, such as the days you mentioned them on. This is one
 more small request per message, and nothing is pinned by it yet. The command
 `covalent candidates` prints the facts and what would be pinned.
 
-All of it is in `memory/` in Covalent's data folder, kept by
+### Notes
+
+Notes are on trial. Set `COVALENT_NOTES_MODEL`, and that model reads each chat
+once nothing was said in it for 30 minutes, starting with all the chats you
+have, the oldest first. This sends their text to the model's provider, which may
+be another than the one you had the chat with. It writes short notes about you,
+by topic, and corrects earlier ones.
+
+Memory lists the notes under the pinned facts, each with the messages it came
+from. No chat is told of them yet. Take out a note that is wrong with Wrong,
+which keeps its messages, or have the messages forgotten, which takes their
+notes along. Forgetting messages elsewhere and deleting a chat do that too.
+
+If the model cannot be reached, Covalent tries again after an hour. A chat that
+it answers three times with something else than notes is passed over, and the log
+says so.
+
+All of memory is in `memory/` in Covalent's data folder, kept by
 [Distill](https://github.com/satmihir/distill).
 
 ## Web search

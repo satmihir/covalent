@@ -1,6 +1,7 @@
 use crate::chats::Failure;
 use distill::{
-    Candidates, Embedder, Error, Fact, Found, History, Pinned, Role, Search, Source, Turn, Vector,
+    Candidates, Embedder, Error, Fact, Found, History, Note, Notes, Pinned, Reading, Role, Search,
+    Source, Turn, Vector,
 };
 use reagent::session_api::{HostTool, HostToolCall, HostToolOutcome};
 use serde_json::{json, Value};
@@ -36,6 +37,8 @@ pub struct Memory {
     pinned: Mutex<Pinned>,
     /// history is None when it could not be opened, which leaves chats working without it.
     history: Option<Mutex<History>>,
+    /// notes is None when it could not be opened. Whoever needs history too locks this first.
+    notes: Option<Mutex<Notes>>,
     /// embedder is None without a model, and searches then go by words alone.
     embedder: Option<Embedder>,
     /// embedding lets one thread at a time make vectors. Searches do not wait for it.
@@ -52,16 +55,20 @@ impl Memory {
         let history = History::open(data.join("memory/history"))
             .inspect_err(|e| eprintln!("covalent: chats cannot be searched: {e}"))
             .ok();
+        let notes = Notes::open(data.join("memory/notes"))
+            .inspect_err(|e| eprintln!("covalent: no notes are taken of chats: {e}"))
+            .ok();
         let memory = Self {
             pinned: Mutex::new(Pinned::new(data.join("memory"))),
             history: history.map(Mutex::new),
+            notes: notes.map(Mutex::new),
             embedder: embedder(&data.join("memory/model")),
             embedding: Mutex::new(()),
             candidates: Mutex::new(Candidates::new(data.join("memory"))),
             reading: Mutex::new(()),
         };
         if let Err(error) = memory.drop_forgotten() {
-            eprintln!("covalent: check evidence against what was forgotten: {error}");
+            eprintln!("covalent: check memory against what was forgotten: {error}");
         }
         memory
     }
@@ -165,16 +172,66 @@ impl Memory {
 
     /// Forget_turns removes turns from what can be searched, for good.
     pub fn forget_turns(&self, ids: &[String]) -> Result<usize, Failure> {
-        let forgotten = self.history()?.lock().unwrap().forget(ids)?;
+        let mut notes = self.notes.as_ref().map(|notes| notes.lock().unwrap());
+        let mut history = self.history()?.lock().unwrap();
+        let forgotten = history.forget(ids)?;
+        if let Some(notes) = &mut notes {
+            notes.forget(&history)?;
+        }
+        drop((notes, history));
         self.candidates.lock().unwrap().forget(ids)?;
         Ok(forgotten)
     }
 
-    /// Drop_forgotten removes evidence that a crash kept from being forgotten with its turn.
+    /// Unread gives the next chat to take notes of, or None while there is nothing to read.
+    pub fn unread(
+        &self,
+        now_ms: i64,
+        day: impl Fn(i64) -> String,
+    ) -> Result<Option<Reading>, Error> {
+        let (Some(notes), Some(history)) = (&self.notes, &self.history) else {
+            return Ok(None);
+        };
+        let mut notes = notes.lock().unwrap();
+        let history = history.lock().unwrap();
+        notes.next(&history, now_ms, day)
+    }
+
+    /// Note keeps what a model noted of a reading.
+    pub fn note(&self, reading: &Reading, reply: &str) -> Result<(), Error> {
+        let (Some(notes), Some(history)) = (&self.notes, &self.history) else {
+            return Ok(());
+        };
+        let mut notes = notes.lock().unwrap();
+        notes.apply(reading, reply, &history.lock().unwrap())?;
+        match &self.embedder {
+            Some(embedder) => notes.embed(embedder),
+            None => Ok(()),
+        }
+    }
+
+    /// Notes lists the notes, the latest first.
+    pub fn notes(&self) -> Vec<Note> {
+        let notes = self.notes.as_ref();
+        notes.map_or_else(Vec::new, |notes| notes.lock().unwrap().list())
+    }
+
+    /// Remove_note deletes a note that is wrong, and keeps what was said.
+    pub fn remove_note(&self, id: &str) -> Result<(), Failure> {
+        let notes = self.notes.as_ref();
+        let notes = notes.ok_or_else(|| Error::NotFound(id.into()))?;
+        Ok(notes.lock().unwrap().remove(id)?)
+    }
+
+    /// Drop_forgotten removes evidence and notes that a crash kept from being forgotten with
+    /// their turns.
     fn drop_forgotten(&self) -> Result<(), Error> {
         let Some(history) = &self.history else {
             return Ok(());
         };
+        if let Some(notes) = &self.notes {
+            notes.lock().unwrap().forget(&history.lock().unwrap())?;
+        }
         let candidates = self.candidates.lock().unwrap();
         let history = history.lock().unwrap();
         let mut turns: Vec<String> = Vec::new();
@@ -282,7 +339,8 @@ pub fn fitted(found: Vec<Found>, query: &str) -> Vec<Found> {
     fitted
 }
 
-fn around(text: &str, query: &str, limit: usize) -> String {
+/// Around gives at most `limit` bytes of a text, the part with most words of the query.
+pub fn around(text: &str, query: &str, limit: usize) -> String {
     if text.len() <= limit {
         return text.to_owned();
     }

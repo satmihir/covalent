@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 /// HEAD is how much of a trace is read to tell whose it is. The first event starts with its
-/// Session's ID, and those of the small requests about one message fit whole.
-const HEAD: u64 = 64 * 1024;
+/// Session's ID, and those of the small requests about messages fit whole.
+const HEAD: u64 = 512 * 1024;
 
 /// Session removes what re:agent saved of a chat: its Session, and the trace of every Run. The
 /// requests that title a chat or read a spoken answer have Sessions of their own, known by one

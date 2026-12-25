@@ -25,7 +25,7 @@ fn found(app: &Covalent, query: &str) -> Vec<Value> {
 }
 
 /// Files_with lists the files under a folder that have the word.
-fn files_with(folder: &Path, word: &str) -> Vec<String> {
+pub fn files_with(folder: &Path, word: &str) -> Vec<String> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(folder).unwrap() {
         let path = entry.unwrap().path();

@@ -12,7 +12,7 @@ use axum::http::{header, uri::Authority, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::routing::{any, get, post, put};
+use axum::routing::{any, delete, get, post, put};
 use axum::{Form, Json, Router};
 use reagent::session_api::{McpApprovalRef, McpDecision, RunRef, SessionRef};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -151,6 +151,8 @@ pub fn router(
         .route("/api/memory", get(memory))
         .route("/api/memory/{id}", put(edit_memory).delete(forget))
         .route("/api/memory/{id}/undo", post(undo_memory))
+        .route("/api/notes", get(notes))
+        .route("/api/notes/{id}", delete(remove_note))
         .route("/api/history/search", post(search_memory))
         .route("/api/history/forget", post(forget_turns))
         .route("/api/chats", get(list).post(create))
@@ -546,6 +548,14 @@ async fn forget(State(chats): State<Arc<Chats>>, Path(id): Path<String>) -> impl
 
 async fn undo_memory(State(chats): State<Arc<Chats>>, Path(id): Path<String>) -> impl IntoResponse {
     blocking(move || Ok(json!({"undone": chats.undo_memory(&id)?}))).await
+}
+
+async fn notes(State(chats): State<Arc<Chats>>) -> impl IntoResponse {
+    blocking(move || Ok(json!({"notes": chats.notes()?}))).await
+}
+
+async fn remove_note(State(chats): State<Arc<Chats>>, Path(id): Path<String>) -> impl IntoResponse {
+    blocking(move || Ok(json!({"removed": chats.remove_note(&id)?}))).await
 }
 
 #[derive(Deserialize)]

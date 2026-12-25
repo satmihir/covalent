@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, describe, type Fact } from "./api";
 import { History } from "./History";
+import { Notes } from "./Notes";
 
 type Props = {
   /** facts is null until they have loaded. */
@@ -21,6 +22,8 @@ export function Memory({ facts, onRefresh, onOpenChat, onClose }: Props) {
   const [query, setQuery] = useState("");
   /** deleted is the last fact deleted here, which a search may still find where it was said. */
   const [deleted, setDeleted] = useState<string | null>(null);
+  /** forgotten counts the messages forgotten since the screen opened. */
+  const [forgotten, setForgotten] = useState(0);
 
   useEffect(() => {
     dialog.current?.showModal();
@@ -38,6 +41,11 @@ export function Memory({ facts, onRefresh, onOpenChat, onClose }: Props) {
       setError(describe(e));
     }
     setBusy(false);
+  };
+
+  const openChat = (id: string) => {
+    dialog.current?.close();
+    onOpenChat(id);
   };
 
   return (
@@ -109,13 +117,12 @@ export function Memory({ facts, onRefresh, onOpenChat, onClose }: Props) {
           Deleted. Chats can still find where you said it: search below to have that forgotten too.
         </p>
       )}
+      <Notes forgotten={forgotten} onOpenChat={openChat} />
       <History
         query={query}
         onQuery={setQuery}
-        onOpenChat={(id) => {
-          dialog.current?.close();
-          onOpenChat(id);
-        }}
+        onForgotten={(messages) => setForgotten((before) => before + messages)}
+        onOpenChat={openChat}
       />
       <div className="personalization-actions">
         <button type="button" onClick={() => dialog.current?.close()}>
