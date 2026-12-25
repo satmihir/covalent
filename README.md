@@ -224,9 +224,12 @@ a call. Voice mode stops for review without cancelling the reply; start it again
 when you're ready. Unanswered requests expire after two minutes.
 
 Tool arguments go to the selected MCP server. Results can reach the model
-provider. Covalent privately caches validated image previews on the server
-running Covalent and can send them to an image-capable model, including in
-later turns that retain the result. This does not require image generation.
+provider. Validated tool image previews appear inline in the chat, grouped by
+call, and remain in that chat's history. An image-capable model can also see
+these previews, including in later turns that retain the result. This does not
+require image generation. The current MCP runtime admits only the first image
+in each result; separate calls can each show an image. Covalent does not fetch
+image links returned by tools. See [tool image delivery](docs/tool-images.md).
 
 If a reply warns that the server may have acted,
 check the remote state before asking Covalent to try again. Covalent does not

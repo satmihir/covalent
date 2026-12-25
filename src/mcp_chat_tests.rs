@@ -12,6 +12,7 @@ use axum::{
     routing::post,
     Json, Router,
 };
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use std::{
@@ -42,10 +43,21 @@ const DISPATCHED: &str = "fixture-dispatched";
 const CRASHED_CHAT: &str = "fixture-crashed-chat";
 const CRASH_EXIT: i32 = 73;
 
+// Synthetic 2x2 grayscale JPEG and 1x1 RGBA PNG.
+const SNAPSHOT_JPEG: &str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAACAAIBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAABP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AO//Z";
+const SNAPSHOT_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+const SNAPSHOT_LABEL: &str = "Synthetic snapshot";
+const SNAPSHOT_MS: u64 = 1_735_689_600_000;
+const SNAPSHOT_PRIVATE: &str = "private snapshot metadata";
+const SNAPSHOT_MULTI_PHASE: &str = "snapshot-multi-image";
+const UNSUPPORTED_SVG: &str = "PHN2Zy8+"; // <svg/>
+
 #[derive(Clone, Copy)]
 enum CallResponse {
     Success,
     Snapshot,
+    SnapshotPreviews,
+    SnapshotMulti,
     Hold,
     DropReply,
     Error,
@@ -92,7 +104,8 @@ async fn isolated_with(
     let server = tokio::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
     let mut command = Command::new(env::current_exe().unwrap());
     command
-        .args(["--exact", test, "--nocapture"])
+        // The outer test already selected this exact case, even if it is ignored by default.
+        .args(["--exact", test, "--nocapture", "--include-ignored"])
         .env_clear()
         .env(HOME, &home)
         .env(ORIGIN, &origin)
@@ -200,6 +213,23 @@ async fn request_with(
     signed: bool,
     headers: &[(&'static str, &'static str)],
 ) -> (StatusCode, HeaderMap, Value) {
+    let response = http_request(chats, home, method, uri, body, signed, headers).await;
+    let (parts, body) = response.into_parts();
+    let bytes = body.collect().await.unwrap().to_bytes();
+    let json = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|error| panic!("{method} {uri} returned {}: {error}", parts.status));
+    (parts.status, parts.headers, json)
+}
+
+async fn http_request(
+    chats: &Arc<Chats>,
+    home: &Path,
+    method: &str,
+    uri: &str,
+    body: Value,
+    signed: bool,
+    headers: &[(&'static str, &'static str)],
+) -> Response {
     let mut request = Request::builder()
         .method(method)
         .uri(uri)
@@ -214,7 +244,7 @@ async fn request_with(
             .unwrap()
             .insert(name, value.parse().unwrap());
     }
-    let response = http::router(
+    http::router(
         chats.clone(),
         None,
         &home.join("web"),
@@ -223,12 +253,7 @@ async fn request_with(
     )
     .oneshot(request.body(Body::from(body.to_string())).unwrap())
     .await
-    .unwrap();
-    let (parts, body) = response.into_parts();
-    let bytes = body.collect().await.unwrap().to_bytes();
-    let json = serde_json::from_slice(&bytes)
-        .unwrap_or_else(|error| panic!("{method} {uri} returned {}: {error}", parts.status));
-    (parts.status, parts.headers, json)
+    .unwrap()
 }
 
 fn start_turn(chats: &Arc<Chats>, id: &str, phase: &str) {
@@ -285,16 +310,43 @@ async fn mcp(
                     |row| row.get(0),
                 )
                 .unwrap();
-            let registered_read = matches!(fixture.response, CallResponse::Snapshot);
+            let registered_read = matches!(
+                fixture.response,
+                CallResponse::Snapshot
+                    | CallResponse::SnapshotPreviews
+                    | CallResponse::SnapshotMulti
+            );
             assert_eq!(armed, u32::from(!registered_read));
             fs::write(fixture.home.join(DISPATCHED), "recorded").unwrap();
             match fixture.response {
                 CallResponse::Success => json!({"content": [{"type": "text", "text": "recorded"}]}),
                 CallResponse::Snapshot => json!({"content": [
                     {"type": "text", "text": "snapshot"},
-                    // Synthetic 2x2 grayscale JPEG.
-                    {"type": "image", "mimeType": "image/jpeg", "data": "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAACAAIBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAABP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AO//Z"}
+                    {"type": "image", "mimeType": "image/jpeg", "data": SNAPSHOT_JPEG}
                 ]}),
+                CallResponse::SnapshotPreviews | CallResponse::SnapshotMulti => {
+                    let svg = || json!({"type": "image", "mimeType": "image/svg+xml", "data": UNSUPPORTED_SVG});
+                    let png =
+                        || json!({"type": "image", "mimeType": "image/png", "data": SNAPSHOT_PNG});
+                    if request["params"]["arguments"]["unsupported"] == true {
+                        json!({"content": [svg()]})
+                    } else if request["params"]["arguments"]["second"] == true {
+                        json!({"content": [png()]})
+                    } else {
+                        let mut content = vec![
+                            json!({"type": "text", "text": "snapshot"}),
+                            json!({"type": "image", "mimeType": "image/jpeg", "data": SNAPSHOT_JPEG}),
+                            svg(),
+                        ];
+                        if matches!(fixture.response, CallResponse::SnapshotMulti) {
+                            content.push(png());
+                        }
+                        json!({"content": content, "structuredContent": {
+                            "label": SNAPSHOT_LABEL, "captured_at_ms": SNAPSHOT_MS,
+                            "path": SNAPSHOT_PRIVATE
+                        }})
+                    }
+                }
                 CallResponse::Hold => std::future::pending::<Value>().await,
                 CallResponse::DropReply => {
                     let dropped = Err::<axum::body::Bytes, _>(std::io::Error::new(
@@ -374,6 +426,8 @@ async fn model(State(traffic): State<Traffic>, Json(request): Json<Value>) -> Re
             let (phase, prior_rpc_count) = [
                 ("selected", 0),
                 ("snapshot-new", 0),
+                ("snapshot-previews", 0),
+                (SNAPSHOT_MULTI_PHASE, 0),
                 ("snapshot-reopened", 4),
                 ("repeat", 4),
                 ("resumed", 4),
@@ -387,35 +441,87 @@ async fn model(State(traffic): State<Traffic>, Json(request): Json<Value>) -> Re
             .unwrap_or_else(|| panic!("unexpected input: {user}"));
             assert_eq!(mcp_tools, ["mcp_list", "mcp_describe", "mcp_call"]);
             let id = |name: &str| format!("{phase}-{name}");
+            let output = |name| {
+                input
+                    .iter()
+                    .find(|item| {
+                        item["type"] == "function_call_output" && item["call_id"] == id(name)
+                    })
+                    .map(|item| &item["output"])
+            };
+            if let Some(output) = output("invoke").filter(|_| phase == SNAPSHOT_MULTI_PHASE) {
+                let images = output
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|block| block["type"] == "input_image")
+                    .count();
+                if images != 2 {
+                    // Let the child report the mismatch over SSE instead of dropping the connection.
+                    return model_reply(text(&format!(
+                        "expected 2 input_image blocks in one MCP result, got {images}"
+                    )));
+                }
+            }
             let result = |name| -> Option<Value> {
-                let output = input.iter().find(|item| {
-                    item["type"] == "function_call_output" && item["call_id"] == id(name)
-                })?;
-                let output = &output["output"];
-                let text = if phase.starts_with("snapshot-") && name == "invoke" {
-                    assert_eq!(output[0]["type"], "input_text");
-                    assert_eq!(output[1]["type"], "input_image");
-                    assert!(output[1]["image_url"]
-                        .as_str()
-                        .unwrap()
-                        .starts_with("data:image/png;base64,iVBORw0KGgo"));
-                    &output[0]["text"]
+                let output = output(name)?;
+                let text = if phase.starts_with("snapshot-") && matches!(name, "invoke" | "second")
+                {
+                    let sizes: &[u32] = match (name, phase) {
+                        ("second", _) => &[1],
+                        (_, SNAPSHOT_MULTI_PHASE) => &[2, 1],
+                        _ => &[2],
+                    };
+                    let blocks = output.as_array().unwrap();
+                    assert_eq!(blocks.len(), 1 + sizes.len());
+                    assert_eq!(blocks[0]["type"], "input_text");
+                    for (block, &size) in blocks[1..].iter().zip(sizes) {
+                        assert_eq!(block["type"], "input_image");
+                        let encoded = block["image_url"]
+                            .as_str()
+                            .unwrap()
+                            .strip_prefix("data:image/png;base64,")
+                            .unwrap();
+                        assert_snapshot_png(&STANDARD.decode(encoded).unwrap(), size);
+                    }
+                    &blocks[0]["text"]
                 } else {
                     output
                 };
                 Some(serde_json::from_str(text.as_str().unwrap()).unwrap())
             };
             let invoke = |name, revision: &str| {
+                let arguments = match name {
+                    "unsupported" => r#"{"unsupported":true}"#,
+                    "second" => r#"{"second":true}"#,
+                    _ => ARGUMENTS,
+                };
                 call(
                     &id(name),
                     "mcp_call",
                     json!({"server": "alpha", "tool": TOOL,
-                        "revision": revision, "arguments_json": ARGUMENTS}),
+                        "revision": revision, "arguments_json": arguments}),
                 )
             };
             if let Some(outcome) = result("invoke") {
                 if phase.starts_with("snapshot-") {
                     assert_eq!(outcome["data"]["text"], json!(["snapshot"]));
+                    if matches!(phase, "snapshot-previews" | SNAPSHOT_MULTI_PHASE) {
+                        assert_eq!(outcome["data"]["omitted"], json!(["image"]));
+                        let description = result("describe").unwrap();
+                        let revision = description["data"]["revision"].as_str().unwrap();
+                        if phase == "snapshot-previews" {
+                            let Some(second) = result("second") else {
+                                return model_reply(invoke("second", revision));
+                            };
+                            assert_eq!(second["data"]["omitted"], json!([]));
+                        }
+                        let Some(unsupported) = result("unsupported") else {
+                            return model_reply(invoke("unsupported", revision));
+                        };
+                        assert_eq!(unsupported["code"], "ok");
+                        assert_eq!(unsupported["data"]["omitted"], json!(["image"]));
+                    }
                 } else if phase == "selected" {
                     assert_eq!(outcome["code"], "ok", "{outcome}");
                     assert_eq!(outcome["effect"], "applied", "{outcome}");
@@ -460,6 +566,10 @@ async fn model(State(traffic): State<Traffic>, Json(request): Json<Value>) -> Re
             }
         }
     };
+    model_reply(output)
+}
+
+fn model_reply(output: Value) -> Response {
     let event = json!({"type": "response.completed", "response": {
         "id": "fixture", "status": "completed", "model": MODEL, "output": [output],
         "usage": {"input_tokens": 11, "output_tokens": 3}
@@ -1007,6 +1117,245 @@ async fn registered_read_sends_image_on_create_and_resume_without_review() {
     start_turn(&reopened, &id, "snapshot-reopened");
     finished(&reopened, &id, 2, "complete").await;
     reopened.test_session(&id).close().unwrap();
+}
+
+fn assert_no_snapshot_payload(value: &Value, home: &Path) {
+    let wire = value.to_string();
+    for private in [
+        home.to_str().unwrap(),
+        "reagent/images",
+        "data:image/",
+        "iVBORw0KGgo",
+        SNAPSHOT_JPEG,
+        UNSUPPORTED_SVG,
+        SNAPSHOT_PRIVATE,
+    ] {
+        assert!(!wire.contains(private), "leaked {private:?}: {wire}");
+    }
+}
+
+fn assert_snapshot_png(png: &[u8], size: u32) {
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(&png[12..16], b"IHDR");
+    assert_eq!(&png[16..20], &size.to_be_bytes(), "PNG width");
+    assert_eq!(&png[20..24], &size.to_be_bytes(), "PNG height");
+}
+
+#[tokio::test]
+async fn mcp_tool_images_stream_and_survive_reopening_without_the_agent_cache() {
+    tool_image_roundtrip(
+        "mcp_chat_tests::mcp_tool_images_stream_and_survive_reopening_without_the_agent_cache",
+        "snapshot-previews",
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires re:agent support for multiple images per MCP result"]
+async fn mcp_multiple_images_from_one_result_stream_in_order_and_survive_reopen() {
+    tool_image_roundtrip(
+        "mcp_chat_tests::mcp_multiple_images_from_one_result_stream_in_order_and_survive_reopen",
+        SNAPSHOT_MULTI_PHASE,
+    )
+    .await;
+}
+
+async fn tool_image_roundtrip(test: &str, phase: &str) {
+    let multiple = phase == SNAPSHOT_MULTI_PHASE;
+    let (response, expected_calls) = if multiple {
+        (CallResponse::SnapshotMulti, 2)
+    } else {
+        (CallResponse::SnapshotPreviews, 3)
+    };
+    let traffic = Traffic::default();
+    let Some(home) = isolated_with(test, &traffic, response, false).await else {
+        let traffic = traffic.lock().unwrap();
+        let calls: Vec<_> = traffic
+            .iter()
+            .filter(|(_, rpc)| rpc["method"] == "tools/call")
+            .collect();
+        assert_eq!(calls.len(), expected_calls);
+        assert!(calls
+            .iter()
+            .all(|(server, rpc)| { server == "alpha" && rpc["params"]["name"] == TOOL }));
+        return;
+    };
+    let origin = env::var(ORIGIN).unwrap();
+    configure(
+        &home,
+        json!({"servers": {"alpha": {
+            "url": format!("{origin}/mcp/alpha"), "read_only_tools": [TOOL]
+        }}}),
+    );
+    let first = chats(&home, &["alpha"]);
+    let id = first.create(None, None).unwrap().id;
+    let other = first.create(None, None).unwrap().id;
+    let uri = format!("/api/chats/{id}");
+    let events = http_request(&first, &home, "GET", "/api/events", Value::Null, true, &[]).await;
+    assert_eq!(events.status(), StatusCode::OK);
+    assert_eq!(events.headers()["content-type"], "text/event-stream");
+    let mut events = events.into_body();
+    let (status, sent) = request(
+        &first,
+        &home,
+        "POST",
+        &format!("{uri}/messages"),
+        json!({"request_id": phase, "text": format!("MCP fixture: {phase}")}),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let reply_id = sent["messages"][1]["id"].as_str().unwrap();
+    let (live, complete) = tokio::time::timeout(WAIT, async {
+        let mut live = Value::Null;
+        loop {
+            let frame = events.frame().await.unwrap().unwrap().into_data().unwrap();
+            let Some(data) = std::str::from_utf8(&frame)
+                .unwrap()
+                .trim()
+                .strip_prefix("data: ")
+            else {
+                continue;
+            };
+            let event: Value = serde_json::from_str(data).unwrap();
+            assert_no_snapshot_payload(&event, &home);
+            if event["type"] == "activity" && event["message_id"] == reply_id {
+                assert_eq!(event["chat_id"], id);
+                live = event["activity"].clone();
+            }
+            if event["type"] == "message" && event["message"]["id"] == reply_id {
+                break (live, event["message"].clone());
+            }
+        }
+    })
+    .await
+    .expect("tool image turn did not complete over SSE");
+    drop(events);
+    assert_eq!(complete["status"], "complete", "{complete}");
+    assert_eq!(complete["text"], REPLY);
+    assert_eq!(
+        live, complete["activity"],
+        "completed without live activity"
+    );
+    let calls: Vec<_> = live
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|action| action["tool"] == "mcp_call")
+        .collect();
+    assert_eq!(calls.len(), expected_calls, "{live}");
+    let snapshot = calls[0];
+    let unsupported = calls[expected_calls - 1];
+    assert_eq!(snapshot["call_id"], format!("{phase}-invoke"));
+    assert_eq!(snapshot["state"], "done");
+    let source = json!({"server": "alpha", "tool": TOOL});
+    assert_eq!(snapshot["image_source"], source);
+    assert_eq!(snapshot["image_unavailable"], true); // The SVG was omitted.
+    let images = snapshot["images"].as_array().unwrap();
+    assert_eq!(images.len(), if multiple { 2 } else { 1 }, "{snapshot}");
+    let image_id = images[0]["id"].as_str().unwrap();
+    let second_id = if multiple {
+        assert_eq!(images[0]["width"], 2);
+        assert_eq!(images[0]["height"], 2);
+        assert_eq!(images[1]["width"], 1);
+        assert_eq!(images[1]["height"], 1);
+        images[1]["id"].as_str().unwrap()
+    } else {
+        assert_eq!(
+            images[0],
+            json!({
+                "id": image_id, "width": 2, "height": 2,
+                "label": SNAPSHOT_LABEL, "captured_at_ms": SNAPSHOT_MS,
+            })
+        );
+        let second = calls[1];
+        assert_eq!(second["call_id"], format!("{phase}-second"));
+        assert_eq!(second["state"], "done");
+        assert_eq!(second["image_source"], source);
+        let second_id = second["images"][0]["id"].as_str().unwrap();
+        assert_eq!(
+            second["images"],
+            json!([{"id": second_id, "width": 1, "height": 1}])
+        );
+        assert!(second.get("image_unavailable").is_none());
+        second_id
+    };
+    assert_ne!(image_id, second_id);
+    assert_eq!(unsupported["call_id"], format!("{phase}-unsupported"));
+    assert_eq!(unsupported["state"], "done");
+    assert_eq!(unsupported["image_source"], source);
+    assert!(unsupported.get("images").is_none(), "{unsupported}");
+    assert_eq!(unsupported["image_unavailable"], true);
+
+    let check_history = async |app: &Arc<Chats>| {
+        let (status, thread) = request(app, &home, "GET", &uri, Value::Null, true).await;
+        assert_eq!(status, StatusCode::OK, "{thread}");
+        assert_no_snapshot_payload(&thread, &home);
+        assert_eq!(thread["messages"][1], complete);
+    };
+    let media = async |app: &Arc<Chats>, chat_id: &str, image_id: &str, signed| {
+        let path = format!("/api/chats/{chat_id}/tool-images/{image_id}");
+        http_request(app, &home, "GET", &path, Value::Null, signed, &[]).await
+    };
+    check_history(&first).await;
+    assert_eq!(
+        media(&first, &id, image_id, false).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        media(&first, &other, image_id, true).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let mut pngs = Vec::new();
+    for (image_id, size) in [(image_id, 2), (second_id, 1)] {
+        let response = media(&first, &id, image_id, true).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], "image/png");
+        assert!(response.headers()["cache-control"]
+            .to_str()
+            .unwrap()
+            .split(',')
+            .any(|directive| directive.trim().eq_ignore_ascii_case("no-store")));
+        assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+        let png = response.into_body().collect().await.unwrap().to_bytes();
+        assert_snapshot_png(&png, size);
+        pngs.push((image_id, png));
+    }
+
+    finished(&first, &id, 1, "complete").await;
+    first.test_session(&id).close().unwrap();
+    first.test_session(&other).close().unwrap();
+    drop(first);
+    let cache = if cfg!(target_os = "macos") {
+        "Library/Caches"
+    } else {
+        "cache"
+    };
+    fs::remove_dir_all(home.join(cache).join("reagent/images")).unwrap();
+    let reopened = chats(&home, &["alpha"]);
+    check_history(&reopened).await;
+    for (image_id, png) in pngs {
+        let image = media(&reopened, &id, image_id, true).await;
+        assert_eq!(image.status(), StatusCode::OK);
+        assert_eq!(image.into_body().collect().await.unwrap().to_bytes(), png);
+    }
+    let stored_images = || {
+        fixture_db(&home)
+            .query_row::<u32, _, _>(
+                "SELECT count(*) FROM chat_tool_images WHERE chat_id = ?1",
+                [&id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(stored_images(), 2);
+    let (status, _) = request(&reopened, &home, "DELETE", &uri, Value::Null, true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        media(&reopened, &id, image_id, true).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(stored_images(), 0);
 }
 
 #[tokio::test]

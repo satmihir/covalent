@@ -26,6 +26,13 @@ pub struct Action {
     /// memory is the ID of the fact a `remember` call pinned, so the thread can offer Undo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<String>,
+    /// Images are chat-owned media references, never the tool's raw result or a file path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<crate::tool_images::Image>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_source: Option<crate::tool_images::Source>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub image_unavailable: bool,
 }
 
 /// Record adds a Run's new tool calls, and the outcomes of earlier ones, from one Entry.
@@ -58,6 +65,9 @@ pub fn record(activity: &mut Vec<Action>, content: &EntryContent) -> bool {
                     error: None,
                     session: None,
                     memory: None,
+                    images: Vec::new(),
+                    image_source: None,
+                    image_unavailable: false,
                 });
             }
             activity.len() > before
@@ -77,8 +87,8 @@ pub fn record(activity: &mut Vec<Action>, content: &EntryContent) -> bool {
                 action.tool.as_str(),
                 "mcp_list" | "mcp_describe" | "mcp_call"
             ) {
-                // Never project remote result data, review fields, or free-form errors into
-                // the activity sent to browsers and stored in the message row.
+                // Don't project raw result data, review fields, or free-form errors here.
+                // Chat capture handles admitted previews separately.
                 if !outcome.ok {
                     action.error = Some(if outcome.effect_unknown {
                         "The server may have acted. Check it before trying again."

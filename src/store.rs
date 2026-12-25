@@ -105,6 +105,12 @@ impl Store {
                 created_at_ms INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS messages_by_chat ON messages(chat_id);
+            CREATE TABLE IF NOT EXISTS chat_tool_images (
+                chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+                id TEXT NOT NULL,
+                png BLOB NOT NULL CHECK (length(png) BETWEEN 1 AND 524288),
+                PRIMARY KEY (chat_id, id)
+            );
             CREATE TABLE IF NOT EXISTS conversation_confirmations (
                 id TEXT PRIMARY KEY NOT NULL,
                 chat_id TEXT NOT NULL REFERENCES chats(id),
@@ -1092,21 +1098,39 @@ impl Store {
         Ok(())
     }
 
-    /// Save the visible activity before publishing it, without overwriting a finished reply.
+    /// Commit visible activity and its new media together, without overwriting a finished reply.
     pub fn pending_activity(
-        &self,
+        &mut self,
         chat_id: &str,
         id: &str,
         activity: &[Action],
+        images: &[crate::tool_images::Capture],
     ) -> rusqlite::Result<()> {
-        let changed = self.conn.execute(
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
             "UPDATE messages SET activity = ?3 WHERE id = ?1 AND chat_id = ?2 AND role = 'assistant' AND status = 'pending'",
             params![id, chat_id, list(activity)],
         )?;
         if changed != 1 {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         }
-        Ok(())
+        for image in images {
+            tx.execute(
+                "INSERT INTO chat_tool_images (chat_id, id, png) VALUES (?1, ?2, ?3)",
+                params![chat_id, image.id, image.png],
+            )?;
+        }
+        tx.commit()
+    }
+
+    pub fn tool_image(&self, chat_id: &str, id: &str) -> rusqlite::Result<Option<Vec<u8>>> {
+        self.conn
+            .query_row(
+                "SELECT png FROM chat_tool_images WHERE chat_id = ?1 AND id = ?2",
+                params![chat_id, id],
+                |row| row.get(0),
+            )
+            .optional()
     }
 
     /// Finish_message records a finished reply and returns the updated message. A refusal

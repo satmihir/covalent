@@ -2955,7 +2955,7 @@ impl Chats {
                         page.events.iter().any(|e| e.entries_available.is_some()),
                     )
                 }
-                Err(error) if mcp_enabled && error.code == "cursor_expired" => {
+                Err(error) if error.code == "cursor_expired" => {
                     let Ok(snapshot) = api.get_snapshot() else {
                         break;
                     };
@@ -2971,27 +2971,8 @@ impl Chats {
                 }
                 Err(_) => break,
             };
-            if (added || ended) && read_activity(api, run, &mut entries, &mut activity, &self.store)
-            {
-                // Never announce work that a restart would forget. Lock in the same
-                // order as reply completion (store, then previews).
-                let store = self.store.lock().unwrap();
-                match store.pending_activity(chat_id, &run.run_id, &activity) {
-                    Ok(()) => {
-                        let mut previews = self.previews.lock().unwrap();
-                        if let Some((_, preview)) = previews.get_mut(&run.run_id) {
-                            preview.activity = activity.clone();
-                            let _ = self.events.send(Event::Activity {
-                                chat_id: chat_id.into(),
-                                message_id: run.run_id.clone(),
-                                activity: activity.clone(),
-                            });
-                        }
-                    }
-                    Err(error) => {
-                        eprintln!("covalent: record activity for {}: {error}", run.run_id)
-                    }
-                }
+            if added || ended {
+                self.publish_activity(chat_id, api, run, &mut entries, &mut activity);
             }
             if ended {
                 set_pending(&mut pending, None, false);
@@ -3001,8 +2982,47 @@ impl Chats {
         // An unrecoverable event error leaves the Entries readable after the Run.
         set_pending(&mut pending, None, false);
         let _ = api.wait_run(run);
-        read_activity(api, run, &mut entries, &mut activity, &self.store);
+        self.publish_activity(chat_id, api, run, &mut entries, &mut activity);
         activity
+    }
+
+    fn publish_activity(
+        &self,
+        chat_id: &str,
+        api: &SessionApi,
+        run: &RunRef,
+        entries: &mut Option<EntryCursor>,
+        activity: &mut Vec<Action>,
+    ) {
+        let mut images = Vec::new();
+        if !read_activity(api, run, entries, activity, &mut images, &self.store) {
+            return;
+        }
+        // Never announce media or activity that a restart would forget. Lock in the
+        // same order as reply completion (store, then previews).
+        let mut store = self.store.lock().unwrap();
+        if let Err(error) = store.pending_activity(chat_id, &run.run_id, activity, &images) {
+            // The final reply can still be saved later; never include uncommitted media IDs.
+            let uncommitted: HashSet<_> = images.iter().map(|image| &image.id).collect();
+            for action in activity {
+                let before = action.images.len();
+                action
+                    .images
+                    .retain(|image| !uncommitted.contains(&image.id));
+                action.image_unavailable |= before != action.images.len();
+            }
+            eprintln!("covalent: record activity for {}: {error}", run.run_id);
+            return;
+        }
+        let mut previews = self.previews.lock().unwrap();
+        if let Some((_, preview)) = previews.get_mut(&run.run_id) {
+            preview.activity = activity.clone();
+            let _ = self.events.send(Event::Activity {
+                chat_id: chat_id.into(),
+                message_id: run.run_id.clone(),
+                activity: activity.clone(),
+            });
+        }
     }
 
     /// Saved_image describes a generated file by the size in its PNG header.
@@ -3031,6 +3051,18 @@ impl Chats {
             return Err(missing());
         }
         std::fs::read(self.launch.data.join("images").join(name)).map_err(|_| missing())
+    }
+
+    pub fn tool_image(&self, chat_id: &str, id: &str) -> Result<Vec<u8>, Failure> {
+        let missing = || Failure::new(404, "not_found", "No such tool image in this chat.");
+        if !crate::tool_images::valid_id(id) {
+            return Err(missing());
+        }
+        self.store
+            .lock()
+            .unwrap()
+            .tool_image(chat_id, id)?
+            .ok_or_else(missing)
     }
 
     /// Files lists a chat's folder; a chat from before folders has none.
@@ -3282,6 +3314,7 @@ fn read_activity(
     run: &RunRef,
     entries: &mut Option<EntryCursor>,
     activity: &mut Vec<Action>,
+    captures: &mut Vec<crate::tool_images::Capture>,
     store: &Mutex<Store>,
 ) -> bool {
     let mut changed = false;
@@ -3311,8 +3344,10 @@ fn read_activity(
                     }
                 }
             }
-            if entry.run.as_ref().is_some_and(|r| r.run_id == run.run_id) {
-                changed |= crate::activity::record(activity, &entry.content);
+            if entry.run.as_ref() == Some(run) && crate::activity::record(activity, &entry.content)
+            {
+                crate::tool_images::record(activity, &entry.content, captures);
+                changed = true;
             }
         }
         *entries = Some(page.next_cursor);

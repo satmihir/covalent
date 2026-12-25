@@ -66,6 +66,9 @@ export type Source = { url: string; title: string };
  *  served at `/api/images/{name}`. */
 export type Image = { name: string; width: number; height: number };
 
+/** ToolImage references media served by Covalent, not a URL supplied by a tool. */
+export type ToolImage = { id: string; width: number; height: number; label?: string; captured_at_ms?: number };
+
 /** Action is one tool call a reply made. */
 export type Action = {
   call_id: string;
@@ -83,6 +86,9 @@ export type Action = {
   session?: string;
   /** memory is the ID of the fact a remember call pinned, for its Undo. */
   memory?: string;
+  images?: ToolImage[];
+  image_source?: { server: string; tool: string };
+  image_unavailable?: boolean;
 };
 
 /** Fact is one thing pinned for every chat; at_ms is when it was saved or last edited. */
@@ -415,6 +421,7 @@ export const api = {
   },
   files: (id: string) => request<Listing>("GET", `/api/chats/${id}/files`),
   imageUrl: (name: string) => `/api/images/${name}`,
+  toolImageUrl: (chatId: string, id: string) => `/api/chats/${encodeURIComponent(chatId)}/tool-images/${encodeURIComponent(id)}`,
   fileUrl: (chatId: string, path: string) =>
     `/api/chats/${chatId}/files/${path.split("/").map(encodeURIComponent).join("/")}`,
   speechUrl: (chatId: string, messageId: string) => `/api/chats/${chatId}/messages/${messageId}/speech`,

@@ -136,6 +136,7 @@ pub fn router(
         .route("/api/listen", get(listen))
         .route("/api/chats/{id}/messages/{message}/speech", get(speak))
         .route("/api/images/{name}", get(image))
+        .route("/api/chats/{id}/tool-images/{image}", get(tool_image))
         .route("/api/chats/{id}/files", get(files))
         .route(
             "/api/chats/{id}/files/{*path}",
@@ -1033,7 +1034,26 @@ async fn image(
     Ok((headers, bytes).into_response())
 }
 
-/// Events streams every chat's changes; a client that falls behind reloads what it shows.
+/// Tool images are private conversation media, not files in the model's workspace.
+async fn tool_image(
+    State(chats): State<Arc<Chats>>,
+    Path((chat, id)): Path<(String, String)>,
+) -> Response {
+    let response = match tokio::task::spawn_blocking(move || chats.tool_image(&chat, &id)).await {
+        Ok(Ok(bytes)) => ([(header::CONTENT_TYPE, "image/png")], bytes).into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => Failure::new(500, "internal", "Could not read the tool image.").into_response(),
+    };
+    (
+        [
+            (header::CACHE_CONTROL, "private, no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        response,
+    )
+        .into_response()
+}
+
 async fn files(State(chats): State<Arc<Chats>>, Path(id): Path<String>) -> impl IntoResponse {
     blocking(move || chats.files(&id)).await
 }
