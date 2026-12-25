@@ -22,7 +22,7 @@ fn longer_fenced_code_is_not_read_at_shorter_inner_fence() {
         runtime.block_on(async move {
             let app = Router::new()
                 .route("/v1/responses", post(move |Json(body): Json<Value>| async move {
-                    let text = if body["instructions"].as_str().unwrap_or("").contains("titles") { "A title" } else { reply };
+                    let text = if crate::common::instructions_of(&body).contains("titles") { "A title" } else { reply };
                     let delta = json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":text});
                     let done = json!({"type":"response.completed","response":{"id":"fixture","status":"completed","model":body["model"],"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":text,"annotations":[]}]}],"usage":{"input_tokens":5,"output_tokens":2}}});
                     ([ (axum::http::header::CONTENT_TYPE, "text/event-stream") ], format!("event: response.output_text.delta\ndata: {delta}\n\nevent: response.completed\ndata: {done}\n\n"))

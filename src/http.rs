@@ -1228,6 +1228,40 @@ mod tests {
 
     const CHILD: &str = "COVALENT_TEST_CHILD";
 
+    /// Instructions_of reads a model request's instructions, which re:agent sends to OpenAI as
+    /// the first, developer, input message and to other providers as their own field.
+    fn instructions_of(body: &Value) -> String {
+        if let Some(text) = body["instructions"].as_str() {
+            return text.to_owned();
+        }
+        let first = &body["input"][0];
+        if first["role"] == "developer" || first["role"] == "system" {
+            if let Some(text) = first["content"][0]["text"].as_str() {
+                return text.to_owned();
+            }
+        }
+        String::new()
+    }
+
+    /// With_instructions moves an OpenAI request's developer message back to `instructions`, so
+    /// fixtures that look at what the user and model said do not also see the instructions.
+    fn with_instructions(mut body: Value) -> Value {
+        if body["instructions"].is_string() {
+            return body;
+        }
+        let text = instructions_of(&body);
+        if let Some(input) = body["input"].as_array_mut() {
+            if input
+                .first()
+                .is_some_and(|first| first["role"] == "developer" || first["role"] == "system")
+            {
+                input.remove(0);
+                body["instructions"] = Value::String(text);
+            }
+        }
+        body
+    }
+
     /// Isolated reruns a test in a child process whose HOME is a temporary directory,
     /// because re:agent writes traces below the user's cache directory.
     fn isolated(name: &str, env: &[(&str, String)]) -> bool {
@@ -1515,16 +1549,13 @@ mod tests {
                         .unwrap();
                     let mut body = vec![0; length];
                     stream.read_exact(&mut body).unwrap();
-                    let body: Value = serde_json::from_slice(&body).unwrap();
+                    let body = with_instructions(serde_json::from_slice(&body).unwrap());
                     if String::from_utf8_lossy(&request).contains("/images/generations") {
                         let reply = json!({"data": [{"b64_json": PIXEL}]}).to_string();
                         let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
                         return;
                     }
-                    let title = body["instructions"]
-                        .as_str()
-                        .unwrap_or("")
-                        .contains("titles");
+                    let title = instructions_of(&body).contains("titles");
                     if !write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").is_ok() {
                         return;
                     }
@@ -1549,7 +1580,7 @@ mod tests {
                         json!({"type":"response.completed","response":{"id":"fixture","status":"completed","model":"gpt-6.1-sol","output":output,"usage":{"input_tokens":5,"output_tokens":2}}})
                     };
                     let delta = |text: &str| json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":text});
-                    if body["instructions"] == distill::OBSERVE {
+                    if instructions_of(&body) == distill::OBSERVE {
                         send(done("{}", false));
                         return;
                     }

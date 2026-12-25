@@ -123,16 +123,11 @@ impl Model {
             .unwrap_or(0);
         let mut body = vec![0; length];
         stream.read_exact(&mut body).ok()?;
-        let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-        let title = body["instructions"]
-            .as_str()
-            .is_some_and(|text| text.contains("titles"));
-        let evidence = body["instructions"]
-            .as_str()
-            .is_some_and(|text| text.contains("keep notes on lasting facts"));
-        let notes = body["instructions"]
-            .as_str()
-            .is_some_and(|text| text.contains("keep notes about a user"));
+        let body = with_instructions(serde_json::from_slice(&body).unwrap_or(Value::Null));
+        let instructions = instructions_of(&body);
+        let title = instructions.contains("titles");
+        let evidence = instructions.contains("keep notes on lasting facts");
+        let notes = instructions.contains("keep notes about a user");
         let reply = if notes {
             self.notes_requests.lock().unwrap().push(body.clone());
             let next = self.notes_replies.lock().unwrap().pop_front();
@@ -203,6 +198,40 @@ impl Model {
             Reply::Error(..) => unreachable!(),
         }
     }
+}
+
+/// Instructions_of reads a model request's instructions, which re:agent sends to OpenAI as the
+/// first, developer, input message and to other providers as their own field.
+pub fn instructions_of(body: &Value) -> String {
+    if let Some(text) = body["instructions"].as_str() {
+        return text.to_owned();
+    }
+    let first = &body["input"][0];
+    if first["role"] == "developer" || first["role"] == "system" {
+        if let Some(text) = first["content"][0]["text"].as_str() {
+            return text.to_owned();
+        }
+    }
+    String::new()
+}
+
+/// With_instructions moves an OpenAI request's developer message back to `instructions`, so what
+/// tests read of a request's input is what the user and the model said.
+pub fn with_instructions(mut body: Value) -> Value {
+    if body["instructions"].is_string() {
+        return body;
+    }
+    let text = instructions_of(&body);
+    if let Some(input) = body["input"].as_array_mut() {
+        if input
+            .first()
+            .is_some_and(|first| first["role"] == "developer" || first["role"] == "system")
+        {
+            input.remove(0);
+            body["instructions"] = Value::String(text);
+        }
+    }
+    body
 }
 
 /// A covalent that runs. It ends when this is dropped, and its folder goes with it.

@@ -5,7 +5,7 @@ edition = "2021"
 license = "Apache-2.0"
 
 [dependencies]
-reagent = { git = "https://github.com/satmihir/re-agent", rev = "b90d5aef3192102ca91e61492d475aed010a9242" }
+reagent = { git = "https://github.com/satmihir/re-agent", rev = "e43a334d75e569930710831e92b15d9e20caffa0" }
 distill = { git = "https://github.com/satmihir/distill", rev = "88ac483c1c282f16edd123547150b8814238dcd3" }
 reactor = { git = "https://github.com/satmihir/reactor", rev = "8ad74b127184eaef7767ee5fba0af1144cafc2da" }
 axum = { version = "0.8", features = ["ws"] }
@@ -31,3 +31,9 @@ http-body-util = "0.1"
 
 [profile.release]
 panic = "abort"
+
+# Temporary: reactor's main still pins re:agent 1a3665c, which lacks in-memory Sessions. This
+# makes reactor build on the same re:agent as Covalent. Patches must name another source, hence
+# the www host, which GitHub redirects. Remove once reactor pins e43a334 or later.
+[patch."https://github.com/satmihir/re-agent"]
+reagent = { git = "https://www.github.com/satmihir/re-agent", rev = "e43a334d75e569930710831e92b15d9e20caffa0" }

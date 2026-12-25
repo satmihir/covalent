@@ -26,7 +26,7 @@ fn provider_failure_after_audio_is_not_a_completed_reading() {
         tokio::runtime::Runtime::new().unwrap().block_on(async move {
             let app = Router::new()
                 .route("/v1/responses", post(|Json(body): Json<Value>| async move {
-                    let text = if body["instructions"].as_str().unwrap_or("").contains("titles") { "A title" } else { "First sentence. Second sentence." };
+                    let text = if crate::common::instructions_of(&body).contains("titles") { "A title" } else { "First sentence. Second sentence." };
                     let delta = json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":text});
                     let done = json!({"type":"response.completed","response":{"id":"fixture","status":"completed","model":body["model"],"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":text,"annotations":[]}]}],"usage":{"input_tokens":5,"output_tokens":2}}});
                     ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], format!("event: response.output_text.delta\ndata: {delta}\n\nevent: response.completed\ndata: {done}\n\n"))
