@@ -606,6 +606,8 @@ fn untracked_change(worktree: &Path, change: &mut FileChange) -> Result<(), Stri
         // O_NOFOLLOW prevents a replacement symlink from exposing its target.
         #[cfg(target_os = "linux")]
         options.custom_flags(0x20000);
+        #[cfg(target_os = "macos")]
+        options.custom_flags(0x100);
         let file = options
             .open(&path)
             .map_err(|e| format!("Could not read {}: {e}", change.path))?;

@@ -1,7 +1,7 @@
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import { api, describe } from "../api";
 import type { Job, Question as QuestionData } from "../api";
-import { answerSummary, shownQuestion } from "./question";
+import { answerSummary, shownQuestion } from "./answers";
 import "./ask.css";
 
 export function Question({ job, onAnswered }: { job: Job; onAnswered?: (questionId: string) => void }) {

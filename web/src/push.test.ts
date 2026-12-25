@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { keyBytes, sameKey, restoreSubscription, unsupportedMessage } from "./reach.ts";
+import { keyBytes, sameKey, restoreSubscription, unsupportedMessage } from "./push.ts";
 
 test("the VAPID key is decoded and compared byte for byte", () => {
   const bytes = keyBytes("BP_-AA");
