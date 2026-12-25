@@ -21,6 +21,8 @@ futures-util = { version = "0.3", default-features = false, features = ["sink"] 
 base64 = "0.22"
 sha2 = "0.10"
 ring = "0.17"
+png = "0.18"
+rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
 tempfile = "3"

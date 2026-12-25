@@ -20,6 +20,7 @@ mod speakable;
 mod speech;
 mod store;
 mod title;
+mod tool_images;
 mod tools;
 mod widget;
 mod widget_voice;

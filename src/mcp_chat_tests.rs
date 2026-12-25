@@ -42,10 +42,19 @@ const DISPATCHED: &str = "fixture-dispatched";
 const CRASHED_CHAT: &str = "fixture-crashed-chat";
 const CRASH_EXIT: i32 = 73;
 
+// Synthetic 2x2 grayscale JPEG and 1x1 RGBA PNG.
+const SNAPSHOT_JPEG: &str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAACAAIBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAABP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AO//Z";
+const SNAPSHOT_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+const SNAPSHOT_LABEL: &str = "Synthetic snapshot";
+const SNAPSHOT_MS: u64 = 1_735_689_600_000;
+const SNAPSHOT_PRIVATE: &str = "private snapshot metadata";
+const UNSUPPORTED_SVG: &str = "PHN2Zy8+"; // <svg/>
+
 #[derive(Clone, Copy)]
 enum CallResponse {
     Success,
     Snapshot,
+    SnapshotPreviews,
     Hold,
     DropReply,
     Error,
@@ -200,6 +209,23 @@ async fn request_with(
     signed: bool,
     headers: &[(&'static str, &'static str)],
 ) -> (StatusCode, HeaderMap, Value) {
+    let response = http_request(chats, home, method, uri, body, signed, headers).await;
+    let (parts, body) = response.into_parts();
+    let bytes = body.collect().await.unwrap().to_bytes();
+    let json = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|error| panic!("{method} {uri} returned {}: {error}", parts.status));
+    (parts.status, parts.headers, json)
+}
+
+async fn http_request(
+    chats: &Arc<Chats>,
+    home: &Path,
+    method: &str,
+    uri: &str,
+    body: Value,
+    signed: bool,
+    headers: &[(&'static str, &'static str)],
+) -> Response {
     let mut request = Request::builder()
         .method(method)
         .uri(uri)
@@ -214,7 +240,7 @@ async fn request_with(
             .unwrap()
             .insert(name, value.parse().unwrap());
     }
-    let response = http::router(
+    http::router(
         chats.clone(),
         None,
         &home.join("web"),
@@ -223,12 +249,7 @@ async fn request_with(
     )
     .oneshot(request.body(Body::from(body.to_string())).unwrap())
     .await
-    .unwrap();
-    let (parts, body) = response.into_parts();
-    let bytes = body.collect().await.unwrap().to_bytes();
-    let json = serde_json::from_slice(&bytes)
-        .unwrap_or_else(|error| panic!("{method} {uri} returned {}: {error}", parts.status));
-    (parts.status, parts.headers, json)
+    .unwrap()
 }
 
 fn start_turn(chats: &Arc<Chats>, id: &str, phase: &str) {
@@ -285,16 +306,39 @@ async fn mcp(
                     |row| row.get(0),
                 )
                 .unwrap();
-            let registered_read = matches!(fixture.response, CallResponse::Snapshot);
+            let registered_read = matches!(
+                fixture.response,
+                CallResponse::Snapshot | CallResponse::SnapshotPreviews
+            );
             assert_eq!(armed, u32::from(!registered_read));
             fs::write(fixture.home.join(DISPATCHED), "recorded").unwrap();
             match fixture.response {
                 CallResponse::Success => json!({"content": [{"type": "text", "text": "recorded"}]}),
                 CallResponse::Snapshot => json!({"content": [
                     {"type": "text", "text": "snapshot"},
-                    // Synthetic 2x2 grayscale JPEG.
-                    {"type": "image", "mimeType": "image/jpeg", "data": "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAACAAIBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAABP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AO//Z"}
+                    {"type": "image", "mimeType": "image/jpeg", "data": SNAPSHOT_JPEG}
                 ]}),
+                CallResponse::SnapshotPreviews => {
+                    if request["params"]["arguments"]["unsupported"] == true {
+                        json!({"content": [
+                            {"type": "image", "mimeType": "image/svg+xml", "data": UNSUPPORTED_SVG}
+                        ]})
+                    } else if request["params"]["arguments"]["second"] == true {
+                        json!({"content": [
+                            {"type": "image", "mimeType": "image/png", "data": SNAPSHOT_PNG}
+                        ]})
+                    } else {
+                        // Pinned re:agent admits only the first image in a CallToolResult.
+                        json!({"content": [
+                            {"type": "text", "text": "snapshot"},
+                            {"type": "image", "mimeType": "image/jpeg", "data": SNAPSHOT_JPEG},
+                            {"type": "image", "mimeType": "image/png", "data": SNAPSHOT_PNG}
+                        ], "structuredContent": {
+                            "label": SNAPSHOT_LABEL, "captured_at_ms": SNAPSHOT_MS,
+                            "path": SNAPSHOT_PRIVATE
+                        }})
+                    }
+                }
                 CallResponse::Hold => std::future::pending::<Value>().await,
                 CallResponse::DropReply => {
                     let dropped = Err::<axum::body::Bytes, _>(std::io::Error::new(
@@ -374,6 +418,7 @@ async fn model(State(traffic): State<Traffic>, Json(request): Json<Value>) -> Re
             let (phase, prior_rpc_count) = [
                 ("selected", 0),
                 ("snapshot-new", 0),
+                ("snapshot-previews", 0),
                 ("snapshot-reopened", 4),
                 ("repeat", 4),
                 ("resumed", 4),
@@ -392,7 +437,9 @@ async fn model(State(traffic): State<Traffic>, Json(request): Json<Value>) -> Re
                     item["type"] == "function_call_output" && item["call_id"] == id(name)
                 })?;
                 let output = &output["output"];
-                let text = if phase.starts_with("snapshot-") && name == "invoke" {
+                let text = if phase.starts_with("snapshot-") && matches!(name, "invoke" | "second")
+                {
+                    assert_eq!(output.as_array().unwrap().len(), 2);
                     assert_eq!(output[0]["type"], "input_text");
                     assert_eq!(output[1]["type"], "input_image");
                     assert!(output[1]["image_url"]
@@ -406,16 +453,35 @@ async fn model(State(traffic): State<Traffic>, Json(request): Json<Value>) -> Re
                 Some(serde_json::from_str(text.as_str().unwrap()).unwrap())
             };
             let invoke = |name, revision: &str| {
+                let arguments = match name {
+                    "unsupported" => r#"{"unsupported":true}"#,
+                    "second" => r#"{"second":true}"#,
+                    _ => ARGUMENTS,
+                };
                 call(
                     &id(name),
                     "mcp_call",
                     json!({"server": "alpha", "tool": TOOL,
-                        "revision": revision, "arguments_json": ARGUMENTS}),
+                        "revision": revision, "arguments_json": arguments}),
                 )
             };
             if let Some(outcome) = result("invoke") {
                 if phase.starts_with("snapshot-") {
                     assert_eq!(outcome["data"]["text"], json!(["snapshot"]));
+                    if phase == "snapshot-previews" {
+                        assert_eq!(outcome["data"]["omitted"], json!(["image"]));
+                        let description = result("describe").unwrap();
+                        let revision = description["data"]["revision"].as_str().unwrap();
+                        let Some(second) = result("second") else {
+                            return model_reply(invoke("second", revision));
+                        };
+                        assert_eq!(second["data"]["omitted"], json!([]));
+                        let Some(unsupported) = result("unsupported") else {
+                            return model_reply(invoke("unsupported", revision));
+                        };
+                        assert_eq!(unsupported["code"], "ok");
+                        assert_eq!(unsupported["data"]["omitted"], json!(["image"]));
+                    }
                 } else if phase == "selected" {
                     assert_eq!(outcome["code"], "ok", "{outcome}");
                     assert_eq!(outcome["effect"], "applied", "{outcome}");
@@ -460,6 +526,10 @@ async fn model(State(traffic): State<Traffic>, Json(request): Json<Value>) -> Re
             }
         }
     };
+    model_reply(output)
+}
+
+fn model_reply(output: Value) -> Response {
     let event = json!({"type": "response.completed", "response": {
         "id": "fixture", "status": "completed", "model": MODEL, "output": [output],
         "usage": {"input_tokens": 11, "output_tokens": 3}
@@ -1007,6 +1077,203 @@ async fn registered_read_sends_image_on_create_and_resume_without_review() {
     start_turn(&reopened, &id, "snapshot-reopened");
     finished(&reopened, &id, 2, "complete").await;
     reopened.test_session(&id).close().unwrap();
+}
+
+fn assert_no_snapshot_payload(value: &Value, home: &Path) {
+    let wire = value.to_string();
+    for private in [
+        home.to_str().unwrap(),
+        "reagent/images",
+        "data:image/",
+        "iVBORw0KGgo",
+        SNAPSHOT_JPEG,
+        UNSUPPORTED_SVG,
+        SNAPSHOT_PRIVATE,
+    ] {
+        assert!(!wire.contains(private), "leaked {private:?}: {wire}");
+    }
+}
+
+#[tokio::test]
+async fn mcp_tool_images_stream_and_survive_reopening_without_the_agent_cache() {
+    let traffic = Traffic::default();
+    let Some(home) = isolated_with(
+        "mcp_chat_tests::mcp_tool_images_stream_and_survive_reopening_without_the_agent_cache",
+        &traffic,
+        CallResponse::SnapshotPreviews,
+        false,
+    )
+    .await
+    else {
+        let traffic = traffic.lock().unwrap();
+        let calls: Vec<_> = traffic
+            .iter()
+            .filter(|(_, rpc)| rpc["method"] == "tools/call")
+            .collect();
+        assert_eq!(calls.len(), 3);
+        assert!(calls
+            .iter()
+            .all(|(server, rpc)| { server == "alpha" && rpc["params"]["name"] == TOOL }));
+        return;
+    };
+    let origin = env::var(ORIGIN).unwrap();
+    configure(
+        &home,
+        json!({"servers": {"alpha": {
+            "url": format!("{origin}/mcp/alpha"), "read_only_tools": [TOOL]
+        }}}),
+    );
+    let first = chats(&home, &["alpha"]);
+    let id = first.create(None, None).unwrap().id;
+    let other = first.create(None, None).unwrap().id;
+    let uri = format!("/api/chats/{id}");
+    let events = http_request(&first, &home, "GET", "/api/events", Value::Null, true, &[]).await;
+    assert_eq!(events.status(), StatusCode::OK);
+    assert_eq!(events.headers()["content-type"], "text/event-stream");
+    let mut events = events.into_body();
+    let (status, sent) = request(
+        &first,
+        &home,
+        "POST",
+        &format!("{uri}/messages"),
+        json!({"request_id": "snapshot-previews", "text": "MCP fixture: snapshot-previews"}),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let reply_id = sent["messages"][1]["id"].as_str().unwrap();
+    let (live, complete) = tokio::time::timeout(WAIT, async {
+        let mut live = Value::Null;
+        loop {
+            let frame = events.frame().await.unwrap().unwrap().into_data().unwrap();
+            let Some(data) = std::str::from_utf8(&frame)
+                .unwrap()
+                .trim()
+                .strip_prefix("data: ")
+            else {
+                continue;
+            };
+            let event: Value = serde_json::from_str(data).unwrap();
+            assert_no_snapshot_payload(&event, &home);
+            if event["type"] == "activity" && event["message_id"] == reply_id {
+                assert_eq!(event["chat_id"], id);
+                live = event["activity"].clone();
+            }
+            if event["type"] == "message" && event["message"]["id"] == reply_id {
+                break (live, event["message"].clone());
+            }
+        }
+    })
+    .await
+    .expect("tool image turn did not complete over SSE");
+    drop(events);
+    assert_eq!(complete["status"], "complete", "{complete}");
+    assert_eq!(complete["text"], REPLY);
+    assert_eq!(
+        live, complete["activity"],
+        "completed without live activity"
+    );
+    let calls: Vec<_> = live
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|action| action["tool"] == "mcp_call")
+        .collect();
+    assert_eq!(calls.len(), 3, "{live}");
+    let [snapshot, second, unsupported] = [calls[0], calls[1], calls[2]];
+    assert_eq!(snapshot["call_id"], "snapshot-previews-invoke");
+    assert_eq!(snapshot["state"], "done");
+    let source = json!({"server": "alpha", "tool": TOOL});
+    assert_eq!(snapshot["image_source"], source);
+    let image_id = snapshot["images"][0]["id"].as_str().unwrap();
+    assert_eq!(
+        snapshot["images"],
+        json!([{
+            "id": image_id, "width": 2, "height": 2,
+            "label": SNAPSHOT_LABEL, "captured_at_ms": SNAPSHOT_MS,
+        }])
+    );
+    assert_eq!(snapshot["image_unavailable"], true); // Another image in this result was omitted.
+    assert_eq!(second["call_id"], "snapshot-previews-second");
+    assert_eq!(second["state"], "done");
+    assert_eq!(second["image_source"], source);
+    let second_id = second["images"][0]["id"].as_str().unwrap();
+    assert_ne!(image_id, second_id);
+    assert_eq!(
+        second["images"],
+        json!([{"id": second_id, "width": 1, "height": 1}])
+    );
+    assert!(second.get("image_unavailable").is_none());
+    assert_eq!(unsupported["call_id"], "snapshot-previews-unsupported");
+    assert_eq!(unsupported["state"], "done");
+    assert_eq!(unsupported["image_source"], source);
+    assert!(unsupported.get("images").is_none(), "{unsupported}");
+    assert_eq!(unsupported["image_unavailable"], true);
+
+    let check_history = async |app: &Arc<Chats>| {
+        let (status, thread) = request(app, &home, "GET", &uri, Value::Null, true).await;
+        assert_eq!(status, StatusCode::OK, "{thread}");
+        assert_no_snapshot_payload(&thread, &home);
+        assert_eq!(thread["messages"][1], complete);
+    };
+    let media = async |app: &Arc<Chats>, chat_id: &str, signed| {
+        let path = format!("/api/chats/{chat_id}/tool-images/{image_id}");
+        http_request(app, &home, "GET", &path, Value::Null, signed, &[]).await
+    };
+    check_history(&first).await;
+    assert_eq!(
+        media(&first, &id, false).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        media(&first, &other, true).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let response = media(&first, &id, true).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "image/png");
+    assert!(response.headers()["cache-control"]
+        .to_str()
+        .unwrap()
+        .split(',')
+        .any(|directive| directive.trim().eq_ignore_ascii_case("no-store")));
+    assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+    let png = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(&png[12..24], b"IHDR\0\0\0\x02\0\0\0\x02");
+
+    finished(&first, &id, 1, "complete").await;
+    first.test_session(&id).close().unwrap();
+    first.test_session(&other).close().unwrap();
+    drop(first);
+    let cache = if cfg!(target_os = "macos") {
+        "Library/Caches"
+    } else {
+        "cache"
+    };
+    fs::remove_dir_all(home.join(cache).join("reagent/images")).unwrap();
+    let reopened = chats(&home, &["alpha"]);
+    check_history(&reopened).await;
+    let image = media(&reopened, &id, true).await;
+    assert_eq!(image.status(), StatusCode::OK);
+    assert_eq!(image.into_body().collect().await.unwrap().to_bytes(), png);
+    let stored_images = || {
+        fixture_db(&home)
+            .query_row::<u32, _, _>(
+                "SELECT count(*) FROM chat_tool_images WHERE chat_id = ?1",
+                [&id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(stored_images(), 2);
+    let (status, _) = request(&reopened, &home, "DELETE", &uri, Value::Null, true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        media(&reopened, &id, true).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(stored_images(), 0);
 }
 
 #[tokio::test]

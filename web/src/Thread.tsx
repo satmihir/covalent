@@ -1,4 +1,4 @@
-import { Fragment, memo, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { Fragment, memo, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { api, describe, type Action, type Attachment, type Image, type Job, type Message, type Preview, type Source } from "./api";
@@ -203,31 +203,80 @@ function Searching() {
   );
 }
 
-/** Images shows a reply's pictures at their own proportions, so loading does not move the page. */
+type ImageTileProps = Pick<Image, "width" | "height"> & {
+  url: string;
+  alt: string;
+  downloadName?: string;
+  caption?: ReactNode;
+};
+
+/** Reserve the picture's own proportions, so loading does not move the page. */
+function ImageTile({ width, height, url, alt, downloadName = "", caption }: ImageTileProps) {
+  const [failed, setFailed] = useState(false);
+  return (
+    <figure className="image-figure">
+      {failed ? <p className="image-unavailable">Image unavailable.</p> : (
+        <div
+          className="image"
+          style={{
+            aspectRatio: `${width} / ${height}`,
+            // A tall image is limited by the window's height, so its box narrows with it.
+            maxWidth: `min(480px, calc(70vh * ${width / height}))`,
+          }}
+        >
+          <a href={url} target="_blank" rel="noreferrer" aria-label="Open image at full size">
+            <img src={url} width={width} height={height} alt={alt} loading="lazy" onError={() => setFailed(true)} />
+          </a>
+          <a className="image-download" href={url} download={downloadName} aria-label="Download image" title="Download">
+            <DownloadIcon />
+          </a>
+        </div>
+      )}
+      {caption && <figcaption className="tool-image-caption">{caption}</figcaption>}
+    </figure>
+  );
+}
+
 function Images({ images, fileUrl }: { images: Image[]; fileUrl: (path: string) => string }) {
   return (
     <div className="images">
-      {images.map((image) => {
-        const url = fileUrl(image.name);
+      {images.map(({ name, width, height }) => (
+        <ImageTile key={name} url={fileUrl(name)} width={width} height={height} alt="Generated image" downloadName={name.split("/").pop()} />
+      ))}
+    </div>
+  );
+}
+
+/** Keep images with their originating call, even when its activity rows are folded. */
+function ToolImages({ chatId, actions }: { chatId: string; actions: Action[] }) {
+  return actions.map((action) => (action.images?.length || action.image_unavailable) ? (
+    <ToolImageGroup key={action.call_id} chatId={chatId} action={action} />
+  ) : null);
+}
+
+function ToolImageGroup({ chatId, action }: { chatId: string; action: Action }) {
+  const heading = useId();
+  const { images, image_source: source, image_unavailable: unavailable } = action;
+  const origin = source ? `${source.server} · ${source.tool}` : action.tool;
+  return (
+    <div className="images tool-images" role="group" aria-labelledby={heading}>
+      <p className="tool-image-heading" id={heading}>Images from {origin}</p>
+      {images?.map(({ id, width, height, label, captured_at_ms }, index) => {
+        const name = label?.trim();
+        const captured = captured_at_ms == null ? null : new Date(captured_at_ms);
+        const time = captured && Number.isFinite(captured.valueOf()) ? (
+          <time dateTime={captured.toISOString()}>{captured.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}</time>
+        ) : null;
+        const url = api.toolImageUrl(chatId, id);
         return (
-          <figure
-            key={image.name}
-            className="image"
-            style={{
-              aspectRatio: `${image.width} / ${image.height}`,
-              // A tall image is limited by the window's height, so its box narrows with it.
-              maxWidth: `min(480px, calc(70vh * ${image.width / image.height}))`,
-            }}
-          >
-            <a href={url} target="_blank" rel="noreferrer" aria-label="Open image at full size">
-              <img src={url} width={image.width} height={image.height} alt="Generated image" loading="lazy" />
-            </a>
-            <a className="image-download" href={url} download={image.name.split("/").pop()} aria-label="Download image" title="Download">
-              <DownloadIcon />
-            </a>
-          </figure>
+          <ImageTile
+            key={url} url={url} width={width} height={height} downloadName="tool-image.png"
+            alt={name || `Tool image ${index + 1} from ${origin}`}
+            caption={(name || time) && <>{name}{name && time && " · "}{time}</>}
+          />
         );
       })}
+      {unavailable && <p className="tool-image-note">{images?.length ? "Some tool images are unavailable." : "Tool images unavailable."}</p>}
     </div>
   );
 }
@@ -580,6 +629,7 @@ export function Thread({ chatId, messages, jobs, previews, fileUrl, onOpenFile, 
               (previews[m.id].text || previews[m.id].searching || previews[m.id].generating || previews[m.id].activity.length > 0) ? (
                 <>
                   {previews[m.id].activity.length > 0 && <Activity actions={previews[m.id].activity} live onOpenFile={onOpenFile} memory={memory} />}
+                  <ToolImages chatId={m.chat_id} actions={previews[m.id].activity} />
                   {previews[m.id].generating && <Generating />}
                   {previews[m.id].text && <Reply text={previews[m.id].text} />}
                   {previews[m.id].searching && <Searching />}
@@ -587,6 +637,7 @@ export function Thread({ chatId, messages, jobs, previews, fileUrl, onOpenFile, 
               ) : (
                 <>
                   {m.activity.length > 0 && <Activity actions={m.activity} live={false} onOpenFile={onOpenFile} memory={memory} />}
+                  <ToolImages chatId={m.chat_id} actions={m.activity} />
                   {m.images.length > 0 && <Images images={m.images} fileUrl={fileUrl} />}
                   {messageConfirmation(m) ? (
                     <>
