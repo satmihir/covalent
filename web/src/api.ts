@@ -91,6 +91,9 @@ export type Fact = { id: string; text: string; at_ms: number };
 /** Said is a message that a search of every chat found; date is its day, as YYYY-MM-DD. */
 export type Said = { id: string; chat_id: string; chat: string | null; date: string; speaker: "user" | "assistant"; text: string };
 
+/** Noted is a note taken of earlier chats, with the messages it rests on; date is when it was last said. */
+export type Noted = { id: string; topic: string; text: string; date: string; said: Said[] };
+
 /** Attachment is a file the user sent with a message, saved in the chat's folder. */
 export type Attachment = { path: string; size: number };
 
@@ -341,6 +344,10 @@ export const api = {
   forgetFact: (id: string) => request<unknown>("DELETE", `/api/memory/${id}`),
   /** undoFact takes back the saving of a fact, and brings back the one it replaced. */
   undoFact: (id: string) => request<unknown>("POST", `/api/memory/${id}/undo`),
+  /** notes lists what was noted from earlier chats, the latest first. */
+  notes: () => request<{ notes: Noted[] }>("GET", "/api/notes").then((d) => d.notes),
+  /** removeNote deletes a note that is wrong, and keeps the messages it came from. */
+  removeNote: (id: string) => request<unknown>("DELETE", `/api/notes/${id}`),
   searchHistory: (query: string) => request<{ results: Said[] }>("POST", "/api/history/search", { query }).then((d) => d.results),
   /** forgetMessages keeps messages from ever being found again; their chats still show them. */
   forgetMessages: (ids: string[]) => request<unknown>("POST", "/api/history/forget", { ids }),

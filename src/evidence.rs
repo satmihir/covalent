@@ -18,18 +18,21 @@ pub fn gather(launch: &Launch, memory: &Memory, turn: &Turn) {
         return;
     }
     let message: String = turn.text.chars().take(LONGEST).collect();
-    let gathered = memory.gather(turn, &message, |question| ask(launch, question));
+    let gathered = memory.gather(turn, &message, |question| {
+        let options = SessionOptions {
+            instructions: Some(OBSERVE.into()),
+            ..launch.title_options()
+        };
+        ask(options, question)
+    });
     if let Err(error) = gathered {
         eprintln!("covalent: read a message for evidence: {error}");
     }
 }
 
-fn ask(launch: &Launch, question: &str) -> Result<String, String> {
-    let api = open_session(SessionOptions {
-        instructions: Some(OBSERVE.into()),
-        ..launch.title_options()
-    })
-    .map_err(|e| e.message)?;
+/// Ask has a model without tools answer one question, and leaves no trace of it.
+pub fn ask(options: SessionOptions, question: &str) -> Result<String, String> {
+    let api = open_session(options).map_err(|e| e.message)?;
     let answer = request(&api, question);
     let _ = api.close();
     answer
@@ -37,7 +40,7 @@ fn ask(launch: &Launch, question: &str) -> Result<String, String> {
 
 fn request(api: &SessionApi, question: &str) -> Result<String, String> {
     let run = api
-        .send_message("evidence", question.as_bytes(), PlanMode::Keep)
+        .send_message("memory", question.as_bytes(), PlanMode::Keep)
         .map_err(|e| e.message)?
         .run
         .ok_or("the request was admitted without a Run")?;

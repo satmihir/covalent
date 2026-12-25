@@ -1953,6 +1953,32 @@ button {
   color: var(--faint);
 }
 
+.notes {
+  margin-bottom: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+  font-size: 14px;
+}
+
+.notes summary {
+  padding: 8px 0;
+  cursor: pointer;
+}
+
+.notes summary span {
+  color: var(--muted);
+}
+
+.note-messages {
+  margin-top: 12px;
+  padding-left: 12px;
+  border-left: 2px solid var(--border);
+}
+
+.note-messages .memory-foot {
+  margin-bottom: 12px;
+}
+
 .history-results {
   max-height: 40vh;
   margin: 0 0 12px;

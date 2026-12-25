@@ -5,11 +5,12 @@ type Props = {
   /** query is what to look for, kept by the screen so that deleting a fact can fill it in. */
   query: string;
   onQuery: (query: string) => void;
+  onForgotten: (messages: number) => void;
   onOpenChat: (id: string) => void;
 };
 
 /** History finds what was said in every chat, and forgets the messages the user picks. */
-export function History({ query, onQuery, onOpenChat }: Props) {
+export function History({ query, onQuery, onForgotten, onOpenChat }: Props) {
   /** results is null until something was searched for. */
   const [results, setResults] = useState<Said[] | null>(null);
   const [picked, setPicked] = useState<ReadonlySet<string>>(new Set());
@@ -42,6 +43,7 @@ export function History({ query, onQuery, onOpenChat }: Props) {
       await api.forgetMessages([...picked]);
       setResults((list) => list && list.filter((said) => !picked.has(said.id)));
       setForgotten(picked.size);
+      onForgotten(picked.size);
       setPicked(new Set());
     });
 

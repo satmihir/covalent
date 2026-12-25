@@ -47,6 +47,8 @@ pub struct Model {
     title_requests: Mutex<Vec<Value>>,
     hold_titles: std::sync::atomic::AtomicBool,
     evidence_replies: Mutex<VecDeque<Reply>>,
+    notes_replies: Mutex<VecDeque<Reply>>,
+    notes_requests: Mutex<Vec<Value>>,
 }
 
 impl Model {
@@ -68,7 +70,20 @@ impl Model {
         self.evidence_replies.lock().unwrap().push_back(reply);
     }
 
-    /// The bodies of the chat requests so far, titles and evidence left out.
+    /// Script what is noted of the next quiet chat; without this, nothing.
+    pub fn push_notes(&self, reply: &str) {
+        self.notes_replies
+            .lock()
+            .unwrap()
+            .push_back(Reply::text(reply));
+    }
+
+    /// The bodies of the requests for notes so far.
+    pub fn notes_requests(&self) -> Vec<Value> {
+        self.notes_requests.lock().unwrap().clone()
+    }
+
+    /// The bodies of the chat requests so far, titles, evidence and notes left out.
     pub fn requests(&self) -> Vec<Value> {
         self.requests.lock().unwrap().clone()
     }
@@ -115,7 +130,14 @@ impl Model {
         let evidence = body["instructions"]
             .as_str()
             .is_some_and(|text| text.contains("keep notes on lasting facts"));
-        let reply = if evidence {
+        let notes = body["instructions"]
+            .as_str()
+            .is_some_and(|text| text.contains("keep notes about a user"));
+        let reply = if notes {
+            self.notes_requests.lock().unwrap().push(body.clone());
+            let next = self.notes_replies.lock().unwrap().pop_front();
+            next.unwrap_or(Reply::text("{}"))
+        } else if evidence {
             let next = self.evidence_replies.lock().unwrap().pop_front();
             next.unwrap_or(Reply::text("{}"))
         } else if title {

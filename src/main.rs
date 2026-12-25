@@ -271,6 +271,13 @@ async fn serve() -> Result<(), String> {
         title_model.as_deref(),
         title_effort.as_deref(),
     )?;
+    let notes_model = env("COVALENT_NOTES_MODEL");
+    let notes_effort = env("COVALENT_NOTES_EFFORT");
+    validate_effort(
+        "COVALENT_NOTES_EFFORT",
+        notes_model.as_deref(),
+        notes_effort.as_deref(),
+    )?;
     let data = data_dir()?;
     // Recovery changes the store on open, so exclude another server before touching it,
     // even if this instance will later fail to bind its port.
@@ -330,6 +337,10 @@ async fn serve() -> Result<(), String> {
     // without them, so a failure is only said.
     if let Err(error) = chats.follow_jobs() {
         eprintln!("covalent: {error}");
+    }
+    // Notes are on trial, so that without a model for them no chat is read.
+    if let Some(model) = notes_model {
+        chats.take_notes(model, notes_effort);
     }
     let app = http::router(chats, voice, &web, &hosts, token);
     // No graceful shutdown: open event streams never finish, and re:agent has already saved

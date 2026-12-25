@@ -1,4 +1,4 @@
-import type { Fact, Message, Said } from "../../src/api";
+import type { Fact, Message, Noted, Said } from "../../src/api";
 import { test, expect, existingChat } from "./fixtures";
 
 const oslo: Fact = { id: "m1", text: "Lives in Oslo.", at_ms: 1_800_000_000_000 };
@@ -107,6 +107,44 @@ test("the Memory screen forgets the messages that were picked", async ({ page, i
   await expect(dialog.getByText("I live in Oslo now.")).toHaveCount(0);
   expect(kept.map((message) => message.id)).toEqual(["t2"]);
   await dialog.getByRole("button", { name: "Moving" }).click();
+  await expect(page).toHaveURL(`/c/${existingChat.id}`);
+});
+
+test("notes are listed by topic, and are taken out as wrong or with their messages", async ({ page, isMobile }, testInfo) => {
+  const said = (id: string, text: string): Said => ({ id, chat_id: existingChat.id, chat: "Weekend", date: "2026-12-01", speaker: "user", text });
+  let notes: Noted[] = [
+    { id: "n3", topic: "Music", text: "Listens to Opeth.", date: "2026-12-03", said: [said("t3", "Opeth all day")] },
+    { id: "n2", topic: "Garden", text: "Grows tomatoes.", date: "2026-12-02", said: [said("t2", "My tomatoes have blight")] },
+    { id: "n1", topic: "Music", text: "Has seen Mastodon live.", date: "2026-12-01", said: [said("t0", "Mastodon!"), said("t1", "What a concert")] },
+  ];
+  let forgotten: string[] = [];
+  await page.route("**/api/notes", (route) => route.fulfill({ json: { notes } }));
+  await page.route("**/api/notes/*", (route) => {
+    notes = notes.filter((note) => !route.request().url().endsWith(note.id));
+    return route.fulfill({ json: {} });
+  });
+  await page.route("**/api/history/forget", (route) => {
+    forgotten = route.request().postDataJSON().ids;
+    notes = notes.filter((note) => !note.said.some((message) => forgotten.includes(message.id)));
+    return route.fulfill({ json: { forgotten: forgotten.length } });
+  });
+  await page.goto("/");
+  if (isMobile) await page.getByRole("button", { name: "Open sidebar" }).click();
+  await page.getByRole("button", { name: "Memory", exact: true }).click();
+  const section = page.getByRole("region", { name: "Notes" });
+  await expect(section.locator("summary")).toHaveText(["Music 2", "Garden 1"]);
+  await section.getByText("Music").click();
+  await section.getByRole("button", { name: "2 messages" }).click();
+  await expect(section.getByText("What a concert")).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath("notes.png") });
+  await section.getByRole("button", { name: "Forget these 2 messages for good" }).click();
+  await expect(section.getByText("Has seen Mastodon live.")).toHaveCount(0);
+  expect(forgotten).toEqual(["t0", "t1"]);
+  await section.getByRole("button", { name: "Wrong: Listens to Opeth." }).click();
+  await expect(section.locator("summary")).toHaveText(["Garden 1"]);
+  await section.getByText("Garden").click();
+  await section.getByRole("button", { name: "1 message" }).click();
+  await section.getByRole("button", { name: "Weekend" }).click();
   await expect(page).toHaveURL(`/c/${existingChat.id}`);
 });
 
