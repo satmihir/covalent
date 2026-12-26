@@ -7,6 +7,7 @@ mod notes;
 mod open_questions;
 #[cfg(test)]
 mod open_questions_tests;
+mod pulls;
 #[cfg(test)]
 mod recovery_tests;
 mod steer_review;
@@ -2355,6 +2356,11 @@ impl Chats {
         let git = self.coding.git(session_id);
         let job = self.store.lock().unwrap().set_job_git(id, &git);
         self.show_jobs(job.map(Vec::from_iter));
+        let pull = &git["pull_request"];
+        if let Some(url) = pull["url"].as_str() {
+            let read = crate::repos::pull_request_at(url);
+            self.show_pull(id, read.as_ref().unwrap_or(pull), None);
+        }
     }
 
     fn start_watch(&self, chat_id: &str, run: &RunRef) -> bool {
@@ -2511,13 +2517,23 @@ impl Chats {
         let outcome = |ok, message: String, data| HostToolOutcome { ok, message, data };
         match coding.steer(&begun.run, message) {
             Ok(None) => None,
-            Ok(Some(())) => Some(outcome(
-                true,
-                String::new(),
-                json!({"name": begun.name, "backend": begun.backend, "session_id": id, "state": "working",
-                    "viewable": coding.attachable(&id).is_some(),
-                    "delivery": "It reads this in its current turn, once the tool calls it is making finish."}),
-            )),
+            Ok(Some(())) => {
+                let title = text("title");
+                let ask = if title.is_empty() { message } else { title };
+                let job =
+                    self.store
+                        .lock()
+                        .unwrap()
+                        .job_asked(chat_id, &begun.run.run_id, ask, now_ms());
+                self.show_jobs(job.map(Vec::from_iter));
+                Some(outcome(
+                    true,
+                    String::new(),
+                    json!({"name": begun.name, "backend": begun.backend, "session_id": id, "state": "working",
+                        "viewable": coding.attachable(&id).is_some(),
+                        "delivery": "It reads this in its current turn, once the tool calls it is making finish."}),
+                ))
+            }
             Err(message) => Some(outcome(false, message, Value::Null)),
         }
     }
@@ -2557,6 +2573,7 @@ impl Chats {
         if let Err(error) = taken {
             eprintln!("covalent: coding sessions cannot report: {}", error.message);
         }
+        self.follow_pulls();
         // Re-evaluate silence-driven lateness even after a server restart. The
         // weak reference and the unlocked sleep let a Chats instance go away.
         let timer = Arc::downgrade(self);
@@ -3765,21 +3782,29 @@ mod tests {
         assert!(first.has_reply);
         assert_eq!(first.git.as_ref().unwrap()["branch"], "fix-it");
 
-        // Work asked for after the ending is a new job; guidance given while it works is not,
-        // and reaches the turn in progress.
+        // Work asked for after the ending goes on in the same card, which moves under the reply
+        // that asked for it; guidance given while it works reaches the turn in progress.
         send("HOLD_TEST_SESSION");
         eventually("the session to work", || {
             coding.status("fix-it").unwrap()["state"] == "working"
         });
         send("SEND_TEST_SESSION");
-        assert_eq!(jobs().len(), 2);
-        assert_eq!(jobs()[1].state, "working");
+        assert_eq!(jobs().len(), 1);
+        assert_eq!(jobs()[0].state, "working");
         std::fs::write(root.join("release-held-model"), "").unwrap();
-        eventually("the steered job to end", || jobs()[1].state == "finished");
+        eventually("the steered job to end", || jobs()[0].state == "finished");
         let history = coding.read("fix-it", None).unwrap()["history"].to_string();
         assert!(history.contains("user: SECOND_TEST_TURN"), "{history}");
         assert_eq!(notices(), 2, "the guidance had no turn of its own");
-        assert_eq!(jobs()[0], first);
+        let job = jobs().remove(0);
+        assert_eq!((&job.id, &job.title), (&first.id, &first.title));
+        assert_eq!(job.earlier[0].ask, first.title);
+        assert_eq!(job.earlier[0].outcome.as_deref(), Some("Done."));
+        assert_eq!(job.earlier.len(), 2, "{:?}", job.earlier);
+        assert_eq!(job.notice_ids.len(), 2);
+        let rows = chats.get(&chat).unwrap().1;
+        let reply = rows.iter().rfind(|m| m.role == "assistant").unwrap();
+        assert_eq!(job.message_id.as_ref(), Some(&reply.id));
 
         // Another Covalent opens the store as it was while a turn worked.
         std::fs::remove_file(root.join("release-held-model")).unwrap();
@@ -3788,9 +3813,9 @@ mod tests {
             .unwrap();
         chats.watch(&chat, begun);
         eventually("the session's update", || {
-            jobs()[2].doing.as_deref() == Some("Measuring")
+            jobs()[1].doing.as_deref() == Some("Measuring")
         });
-        assert_eq!((jobs()[2].done, jobs()[2].total), (Some(1), Some(3)));
+        assert_eq!((jobs()[1].done, jobs()[1].total), (Some(1), Some(3)));
         let copy = root.join("copy.db");
         let store = rusqlite::Connection::open(root.join("covalent.db")).unwrap();
         store
@@ -3802,18 +3827,17 @@ mod tests {
             .execute("UPDATE jobs SET git = NULL", [])
             .unwrap();
         let again = open("copy.db");
-        assert_eq!(again.jobs(&chat).unwrap()[2].state, "working");
+        assert_eq!(again.jobs(&chat).unwrap()[1].state, "working");
         again.follow_jobs().unwrap();
         assert!(again.coding_status().unwrap()[&chat].active);
         std::fs::write(root.join("release-held-model"), "").unwrap();
         eventually("the restarted Covalent to see the ending", || {
-            again.jobs(&chat).unwrap()[2].state == "finished"
+            again.jobs(&chat).unwrap()[1].state == "finished"
         });
         eventually("the unchecked job's branch to be read", || {
-            again.jobs(&chat).unwrap()[1].git.is_some()
+            again.jobs(&chat).unwrap()[0].git.is_some()
         });
-        assert!(again.jobs(&chat).unwrap()[0].git.is_none());
-        let job = again.jobs(&chat).unwrap().remove(2);
+        let job = again.jobs(&chat).unwrap().remove(1);
         assert_eq!(job.result.as_deref(), Some("Starts twice as fast"));
         assert_eq!(job.evidence.as_deref(), Some("2.1 s before, 1.0 s after"));
 
@@ -3823,11 +3847,11 @@ mod tests {
             .start("me/proj", "stop-me", "HOLD_ME", "gpt-6.1-sol", "high")
             .unwrap();
         chats.watch(&chat, begun);
-        let job = jobs().remove(3);
+        let job = jobs().remove(2);
         assert_eq!(chats.stop_job("other", &job.id).unwrap_err().status, 404);
         chats.stop_job(&chat, &job.id).unwrap();
-        eventually("the job to stop", || jobs()[3].state == "stopped");
-        assert_eq!(jobs()[3].notice_id, None);
+        eventually("the job to stop", || jobs()[2].state == "stopped");
+        assert_eq!(jobs()[2].notice_id, None);
         chats.stop_job(&chat, &job.id).unwrap();
         eventually("the sessions' processes to exit", || {
             let saved = reagent::session_api::saved_sessions().unwrap();

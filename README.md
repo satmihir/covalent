@@ -665,8 +665,18 @@ what Covalent read on the branch itself: commits, whether it is pushed, and its
 pull request. The card is drawn from Covalent's own record, so it stays current
 without the chat asking the session anything, and after a restart. A session
 that never reports, or was started before the job tools existed, still shows
-its latest tool call and the first lines of its final reply. Work asked for
-after a card ended gets a card of its own.
+its latest tool call and the first lines of its final reply.
+
+A card belongs to its session and lasts as long as the work does. Whatever you
+ask of the session next, such as opening a pull request or watching it, goes on
+in the same card, which moves under the reply that asked for it. It keeps its
+title, says what the current step is, and folds the earlier steps and their
+results. Once there is a pull request, Covalent reads it from GitHub with `gh`
+every minute or so, whether or not the session is working, and the card says how
+it stands: checks running or failed, ready to merge, merged. A card is over when
+its pull request is merged or closed, or when you press **Dismiss**; more work in
+its session brings it back. Until then it is listed above the message box
+whenever the card itself is out of sight.
 
 A job can ask when a choice is yours. Answer with a button on its card, on
 **Work**, on the job's own page, or from a notification; you can also choose
@@ -687,7 +697,7 @@ states, as the session reports them.
 **See the work** opens the job's page, with its question, charts and lists,
 history, and **Show code** for changes in its worktree. The field **Steer it,
 or ask why** sends the session a message; if the job has ended, the message
-starts another job in that session. **Work** gathers jobs from unarchived chats,
+starts its next step. **Work** gathers jobs from unarchived chats,
 puts questions needing you first, and shows running and recent finished work.
 Each job links back to its page.
 

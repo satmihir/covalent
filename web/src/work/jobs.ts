@@ -56,9 +56,6 @@ function start() {
   read();
 }
 
-/** A POST reply may add or update a job without waiting for the event stream. */
-export function putJob(job: Job) { change({ type: "job", job }); }
-
 export function useJobs(): View {
   return useSyncExternalStore(notify => {
     subscribers.add(notify);

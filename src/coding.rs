@@ -630,6 +630,12 @@ impl Coding {
     }
 
     /// Git reads the worktree of a session once its work ended.
+    /// Pull_request is that of the branch a session's worktree is on now, if GitHub has one.
+    pub(crate) fn pull_request(&self, session_id: &str) -> Option<Value> {
+        let session = self.find(session_id).ok()?;
+        repos::pull_request_of(Path::new(&session.saved.workspace))
+    }
+
     pub(crate) fn git(&self, session_id: &str) -> Value {
         self.find(session_id)
             .map_or(Value::Null, |s| repos::facts(Path::new(&s.saved.workspace)))

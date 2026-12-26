@@ -19,17 +19,15 @@ test("event wins over a slow snapshot and history refreshes", async ({ page, ser
   await expect(page.getByText("Newer work")).toBeVisible();
 });
 
-test("steering a finished job opens the new job without a reload", async ({ page, server }) => {
-  const newId = "00000000000000b2";
-  const next = job({ id: newId, title: "New work" });
-  server.jobs = [job({ state: "finished", result: "Done", ended_at_ms: Date.now() }), next];
-  server.on[`POST /api/chats/${CHAT}/jobs/${JOB}/messages`] = route => route.fulfill({ json: { job: next } });
+test("steering a finished job goes on with it on the same page", async ({ page, server }) => {
+  server.jobs = [job({ state: "finished", result: "Done", ended_at_ms: Date.now() })];
+  const next = job({ step: "Do more", since_ms: Date.now() });
+  server.on[`POST /api/chats/${CHAT}/jobs/${JOB}/messages`] = async route => { server.jobs = [next]; await route.fulfill({ json: { job: next } }); };
   await page.goto(`/j/${JOB}`);
   await page.getByRole("textbox", { name: "Steer it, or ask why" }).fill("Do more");
   await page.getByRole("button", { name: "Send", exact: true }).click();
-  await expect(page).toHaveURL(new RegExp(`/j/${newId}$`));
-  await expect(page.getByRole("heading", { level: 1, name: "New work" })).toBeVisible();
-  await page.goBack();
+  await expect(page.locator(".jobpage-step")).toHaveText("Do more");
+  await expect(page).toHaveURL(new RegExp(`/j/${JOB}$`));
   await expect(page.getByRole("heading", { level: 1, name: "Faster memory lookup" })).toBeVisible();
 });
 

@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import { api, ApiError, describe } from "../api";
 import type { HistoryLine, Job } from "../api";
+import { PullLine } from "../JobCard";
 import { checked, nowText, outcome, stateText } from "../job";
 import { ChartView } from "./ChartView";
 import { Code } from "./Code";
@@ -11,7 +12,7 @@ import { Question } from "./Question";
 import { Steer } from "./Steer";
 import { Progress, TimeLeft } from "./TimeLeft";
 import { listen } from "./events";
-import { needsYou, putJob, useJobs } from "./jobs";
+import { needsYou, useJobs } from "./jobs";
 import { usefulNote } from "./jobParts";
 import "./jobpage.css";
 
@@ -115,13 +116,6 @@ function JobPageBody({ id }: { id: string }) {
     catch (err) { setStopError(describe(err)); }
     finally { stopGuard.current = false; setStopping(false); }
   }
-  function sent(next: Job) {
-    if (next.id !== id) {
-      putJob(next);
-      window.history.pushState(null, "", `/j/${encodeURIComponent(next.id)}`);
-      window.dispatchEvent(new PopStateEvent("popstate"));
-    } else reload.current();
-  }
   const others = jobs.filter(other => other.id !== id && (other.state === "working" || other.state === "waiting" || needsYou(other)));
   const active = job?.state === "working" || job?.state === "waiting";
   const facts = job ? checked(job) : [];
@@ -139,17 +133,18 @@ function JobPageBody({ id }: { id: string }) {
           <div className="jobpage-title-row"><h1 dir="auto" className={job.title.length > 90 ? "jobpage-title-long" : undefined}>{job.title}</h1>
             {active && <div className="jobpage-stop"><button type="button" disabled={stopping} onClick={() => void stop()}>Stop</button></div>}
           </div>
+          {job.step && <p className="jobpage-step" dir="auto">{job.step}</p>}
           {stopError && active && <p className="jobpage-stop-error" role="alert">{stopError}</p>}
           <div className="jobpage-status"><strong className={needsYou(job) ? "jobpage-needs" : undefined}>{needsYou(job) ? "Needs you" : stateText(job, Date.now())}</strong> <TimeLeft job={job} /></div>
           {active && <p className="jobpage-doing" dir="auto">{nowText(job)}</p>}
           <Progress job={job} />
+          <PullLine job={job} />
         </header>
         {job.question && job.question.state !== "withdrawn" && <div className="jobpage-question"><Question job={job} /></div>}
         {!active && <section className="jobpage-outcome">{job.state === "finished" && <h2>Result</h2>}<p dir="auto">{outcome(job)}</p>
           {job.evidence && job.state === "finished" && <p dir="auto">{job.evidence}</p>}
           {job.note && job.state === "finished" && job.result && usefulNote(job.note, job.result) && <p dir="auto">{job.note}</p>}
           {(job.git?.branch || facts.length > 0) && <p className="jobpage-git" dir="auto">{job.git?.branch ? `Branch ${job.git.branch}${facts.length ? `, ${facts.join(", ")}` : ""}` : facts.join(", ")}</p>}
-          {job.git?.pull_request && <p><a href={job.git.pull_request.url} target="_blank" rel="noreferrer">Pull request {job.git.pull_request.number}</a></p>}
         </section>}
         {job.charts?.map((chart, index) => <section className="jobpage-chart" key={`${chart.title}-${index}`}><ChartView chart={chart} size="full" /></section>)}
         <Lists items={job.items} />
@@ -157,7 +152,7 @@ function JobPageBody({ id }: { id: string }) {
         <History lines={history} />
         {error && <p role="alert">Could not refresh: {error} <button type="button" onClick={() => reload.current()}>Retry</button></p>}
       </div>
-      <aside ref={side} className="jobpage-side" aria-label="Steer this work"><Steer job={job} onSent={sent} /></aside>
+      <aside ref={side} className="jobpage-side" aria-label="Steer this work"><Steer job={job} onSent={() => reload.current()} /></aside>
     </div>}
   </main>;
 }

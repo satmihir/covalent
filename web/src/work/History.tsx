@@ -4,7 +4,7 @@ import { historyTime, orderedHistory } from "./jobParts";
 import "./History.css";
 
 const labels: Record<HistoryLine["kind"], string> = {
-  started: "Started", update: "Update", asked: "Asked", answered: "Answered", message: "You said", ended: "Ended",
+  started: "Started", step: "You asked", update: "Update", asked: "Asked", answered: "Answered", message: "You said", ended: "Ended",
 };
 
 export function History({ lines }: { lines: HistoryLine[] }) {

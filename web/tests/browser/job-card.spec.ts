@@ -332,3 +332,77 @@ test("wide cards keep the time and activity on the same line", async ({ page }) 
   expect(Math.abs(time!.y - activity!.y)).toBeLessThan(3);
   expect(activity!.x).toBeGreaterThan(time!.x + time!.width);
 });
+
+
+const long = message("reply-2", "assistant", "A way to store sorted data.\n\n".repeat(60));
+const pull = { url: "https://github.com/me/edge-cache/pull/7", number: 7, state: "OPEN", status: "running" as const, passed: 3, running: 2, failing: [] };
+
+test("a follow-up goes on in the same card, which moves under the reply that asked for it", async ({ page }, info) => {
+  const first = job({ state: "finished", ended_at_ms: start + 60_000, result: "The cache was opened twice.", notice_id: "notice-1", notice_ids: ["notice-1"], closed_at_ms: null });
+  const messages = [...asked, message("notice-1", "notice", "re:agent session faster-start reports: Done."), message("ask-2", "user", "Open a PR for it"), message("reply-3", "assistant", "Opening it.")];
+  await open(page, messages, [first]);
+  await emit(page, { type: "job", job: job({
+    message_id: "reply-3", step: "Open a pull request", since_ms: Date.now() - 65_000, notice_ids: ["notice-1"], pull, closed_at_ms: null,
+    earlier: [{ ask: "Find why cold starts are slow and fix it", outcome: "The cache was opened twice.", at_ms: start }],
+  }) });
+  const card = page.getByRole("article");
+  await expect(card).toHaveCount(1);
+  await expect(card.getByRole("heading")).toHaveText("Find why cold starts are slow and fix it");
+  await expect(card.locator(".job-step")).toHaveText("Open a pull request");
+  await expect(card).toContainText("Working for 1 min");
+  await expect(page.locator(".session-notice")).toHaveCount(0);
+  const reply = await page.getByText("Opening it.").boundingBox();
+  expect((await card.boundingBox())!.y).toBeGreaterThan(reply!.y);
+  await card.getByText("1 earlier step").click();
+  await expect(card).toContainText("The cache was opened twice.");
+  await page.screenshot({ path: info.outputPath("follow-up.png") });
+});
+
+test("a card follows its pull request until it is merged, and can be dismissed", async ({ page }, info) => {
+  const ended = { state: "finished" as const, ended_at_ms: start + 60_000, result: "Opened it.", closed_at_ms: null };
+  await open(page, asked, [job({ ...ended, pull })]);
+  const card = page.getByRole("article");
+  await expect(card.locator(".job-pull")).toContainText("Checks running, 3 of 5 done");
+  await emit(page, { type: "job", job: job({ ...ended, pull: { ...pull, status: "failing", running: 0, failing: ["macOS"] } }) });
+  await expect(card.locator(".job-pull")).toContainText("Check failed: macOS");
+  await page.screenshot({ path: info.outputPath("failed-check.png") });
+  await emit(page, { type: "job", job: job({ ...ended, pull: { ...pull, status: "ready", passed: 5, running: 0 } }) });
+  await expect(card.locator(".job-pull")).toContainText("Checks passed, ready to merge");
+
+  let calls = 0;
+  await page.route("**/jobs/job-1/dismiss", (route) => ++calls === 1
+    ? route.fulfill({ status: 503, json: { error: "x", message: "Try again." } }) : route.fulfill({ json: { job: job(ended) } }));
+  await card.getByRole("button", { name: "Dismiss" }).click();
+  await expect(card.getByRole("alert")).toHaveText("Try again.");
+  await card.getByRole("button", { name: "Dismiss" }).click();
+  await expect(card.getByRole("alert")).toHaveCount(0);
+  expect(calls).toBe(2);
+  await emit(page, { type: "job", job: job({ ...ended, closed_at_ms: Date.now(), pull: { ...pull, state: "MERGED", status: "merged" } }) });
+  await expect(card.locator(".job-pull")).toContainText("Merged");
+  await expect(card.getByRole("button", { name: "Dismiss" })).toHaveCount(0);
+});
+
+test("open work stays within reach at the bottom once its card is out of sight", async ({ page }, info) => {
+  const messages = [...asked, message("ask-2", "user", "Meanwhile, what is an LSM tree?"), long];
+  const jobs = [
+    job({ state: "finished", ended_at_ms: start + 60_000, closed_at_ms: null, pull }),
+    job({ id: "job-2", title: "Handle curly quotes", doing: "Running the checks", closed_at_ms: null }),
+    job({ id: "job-3", title: "Name the release", state: "finished", ended_at_ms: start + 1, closed_at_ms: null, result: "Named it." }),
+    job({ id: "job-4", title: "Over and done with", state: "finished", ended_at_ms: start + 1, closed_at_ms: start + 1 }),
+  ];
+  await open(page, messages, jobs);
+  const strip = page.getByRole("group", { name: "Open jobs" });
+  await expect(strip.getByRole("button")).toHaveCount(3);
+  await expect(strip.getByRole("button").first()).toContainText("Running the checks");
+  await expect(strip).toContainText("PR 7: Checks running, 3 of 5 done");
+  await expect(strip).not.toContainText("Over and done with");
+  // The strip takes its room without hiding the end of the chat from a reader who is at it.
+  await expect.poll(() => page.locator(".thread").evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThan(2);
+  await page.screenshot({ path: info.outputPath("strip.png") });
+  await strip.getByRole("button", { name: "1 more" }).click();
+  await expect(strip).toContainText("Named it.");
+  await strip.getByRole("button", { name: /Handle curly quotes/ }).click();
+  await expect(page.locator("#job-job-2")).toBeInViewport();
+  await expect(strip.getByRole("button", { name: /Handle curly quotes/ })).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+});

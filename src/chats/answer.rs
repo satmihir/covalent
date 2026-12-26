@@ -253,6 +253,15 @@ impl Chats {
                 .map(|w| w.begun.run);
             (row, job, run, steer_active)
         };
+        // The owner's own words are the job's next step; an answer goes on with the one it is in.
+        let asked = if row.message {
+            let store = self.store.lock().unwrap();
+            let message = store.message_request(&row.request_id);
+            let message = message.map_err(|e| e.to_string())?;
+            message.map_or_else(|| job.title.clone(), |(_, text, _)| text)
+        } else {
+            job.title.clone()
+        };
         let reactor = match self.coding.reactor() {
             Ok(reactor) => reactor,
             Err(error) => {
@@ -329,7 +338,7 @@ impl Chats {
                                         BACKEND
                                     },
                                     repo: job.repo.clone(),
-                                    title: job.title.clone(),
+                                    title: asked.clone(),
                                     run: RunRef {
                                         session: SessionRef {
                                             session_id: job.session_id.clone(),
@@ -418,7 +427,7 @@ impl Chats {
                 BACKEND
             },
             repo: job.repo,
-            title: job.title,
+            title: asked,
             run: RunRef {
                 session: SessionRef {
                     session_id: job.session_id,
@@ -966,8 +975,8 @@ mod tests {
     }
 
     #[test]
-    fn steering_once_and_new_job_after_end() {
-        let Some(root) = isolated("chats::answer::tests::steering_once_and_new_job_after_end")
+    fn steering_once_and_same_job_after_end() {
+        let Some(root) = isolated("chats::answer::tests::steering_once_and_same_job_after_end")
         else {
             return;
         };
@@ -1038,7 +1047,7 @@ mod tests {
         let chats = open();
         chats.follow_jobs().unwrap();
         assert_eq!(chats.message_job(&chat, &job.id, body).unwrap().id, job.id);
-        // Stop the waiting job; steering the ended card starts a distinct job in the same session.
+        // Stop the waiting job; steering the ended card goes on with it.
         chats.stop_job(&chat, &job.id).unwrap();
         chats
             .store
@@ -1082,7 +1091,8 @@ mod tests {
                 json!({"request_id":"second", "text":"Do another thing"}),
             )
             .unwrap();
-        assert_ne!(next.id, job.id);
+        assert_eq!(next.id, job.id);
+        assert_eq!(next.step.as_deref(), Some("Do another thing"));
         assert_eq!(next.session_id, job.session_id);
         assert_eq!(
             chats
@@ -1096,11 +1106,8 @@ mod tests {
             next.id
         );
         assert_eq!(
-            chats
-                .message_job(&chat, &next.id, retry)
-                .unwrap_err()
-                .status,
-            409
+            chats.message_job(&chat, &next.id, retry).unwrap().id,
+            job.id
         );
         let rows = chats.store.lock().unwrap().history(&next.id).unwrap();
         assert_eq!(

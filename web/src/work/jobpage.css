@@ -13,6 +13,7 @@
 .jobpage-header h1 { min-width: 0; font-size: 28px; line-height: 1.16; letter-spacing: -0.025em; margin: 0 0 8px; }
 .jobpage-status { display: flex; flex-wrap: wrap; gap: 4px 14px; }
 .jobpage-needs { color: var(--needs); }
+.jobpage-step { margin: 4px 0; }
 .jobpage-doing { color: var(--muted); margin: 4px 0 8px; }
 .jobpage-header .time-progress { margin-top: 10px; }
 .jobpage-question { background: var(--wash); border-radius: 18px; padding: 18px 20px; margin-top: 20px; min-width: 0; }
