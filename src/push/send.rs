@@ -183,6 +183,18 @@ pub enum Outcome {
     Gone,
     Failed(String),
 }
+impl Outcome {
+    /// Of reads a browser's push service's answer.
+    pub(super) fn of(status: reqwest::StatusCode) -> Outcome {
+        if status.is_success() {
+            Outcome::Delivered
+        } else if status.as_u16() == 404 || status.as_u16() == 410 {
+            Outcome::Gone
+        } else {
+            Outcome::Failed(format!("Push service returned {status}."))
+        }
+    }
+}
 /// Runs and drops the blocking client on a plain thread for the delivery test.
 #[cfg(test)]
 fn deliver(
@@ -198,12 +210,22 @@ fn deliver(
         },
     )
 }
-pub(super) fn deliver_inner(
+#[cfg(test)]
+fn deliver_inner(
     subscription: &Subscription,
     pkcs8: &[u8],
     topic: &str,
     payload: &[u8],
 ) -> Result<Outcome, String> {
+    post(subscription, pkcs8, topic, payload).map(Outcome::of)
+}
+/// Post hands a notification to the subscription's service and returns the status it answered.
+pub(super) fn post(
+    subscription: &Subscription,
+    pkcs8: &[u8],
+    topic: &str,
+    payload: &[u8],
+) -> Result<reqwest::StatusCode, String> {
     if topic.is_empty()
         || topic.len() > 32
         || !topic
@@ -230,15 +252,16 @@ pub(super) fn deliver_inner(
         .header("Urgency", "high")
         .body(body)
         .send()
-        .map_err(|e| format!("Could not deliver push notification: {}", e.without_url()))?;
-    let status = response.status();
-    Ok(if status.is_success() {
-        Outcome::Delivered
-    } else if status.as_u16() == 404 || status.as_u16() == 410 {
-        Outcome::Gone
-    } else {
-        Outcome::Failed(format!("Push service returned {status}."))
-    })
+        .map_err(|e| {
+            // The address stays out of it, and what lies under the error says what happened.
+            let e = e.without_url();
+            let mut cause: &dyn std::error::Error = &e;
+            while let Some(under) = cause.source() {
+                cause = under;
+            }
+            format!("Could not reach the push service: {cause}")
+        })?;
+    Ok(response.status())
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 import { Fragment, memo, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { api, describe, type Action, type Attachment, type Image, type Job, type Message, type Preview, type Source } from "./api";
+import { api, describe, type Action, type Attachment, type Image, type Job, type Message, type Pointer, type Preview, type Source } from "./api";
 import { kind, size } from "./fileView";
 import {
   CheckIcon,
@@ -29,6 +29,8 @@ type Props = {
   messages: Message[];
   /** jobs are the chat's job cards, each shown under the reply that started it. */
   jobs: Job[];
+  /** pointers say which replies passed something on to a job whose card is in another chat. */
+  pointers?: Pointer[];
   previews: Record<string, Preview>;
   /** fileUrl is where one of the chat's files, or an older chat's picture, is served. */
   fileUrl: (path: string) => string;
@@ -572,7 +574,7 @@ function ReadAloud({ active, onClick }: { active: boolean; onClick: () => void }
   );
 }
 
-export function Thread({ chatId, messages, jobs, previews, fileUrl, onOpenFile, onRetry, onSpeak, speaking, onCodingReplyViewed, confirmationDisabled, confirmationAttempts, widgetDrafts, onConfirmation, onCheckConfirmation, mcpConsent, onMcpDecision, onMcpRetry, memory }: Props) {
+export function Thread({ chatId, messages, jobs, pointers, previews, fileUrl, onOpenFile, onRetry, onSpeak, speaking, onCodingReplyViewed, confirmationDisabled, confirmationAttempts, widgetDrafts, onConfirmation, onCheckConfirmation, mcpConsent, onMcpDecision, onMcpRetry, memory }: Props) {
   const { review, attempt, blocked } = mcpConsent;
   const runId = (review?.approval ?? attempt?.request.approval)?.run.run_id;
   const scroller = useRef<HTMLDivElement>(null);
@@ -594,7 +596,7 @@ export function Thread({ chatId, messages, jobs, previews, fileUrl, onOpenFile, 
   useLayoutEffect(() => {
     const el = scroller.current;
     if (el && stuck.current) el.scrollTop = el.scrollHeight;
-  }, [messages, jobs, previews, chatId, review, blocked]);
+  }, [messages, jobs, pointers, previews, chatId, review, blocked]);
 
   // The composer below grows and shrinks; keep the end in sight for a reader who is at it.
   useEffect(() => {
@@ -680,6 +682,11 @@ export function Thread({ chatId, messages, jobs, previews, fileUrl, onOpenFile, 
                 <p className="mcp-effect-warning" role="alert">The server may have acted. Check it before trying again.</p>
               )}
             </div>
+            {pointers?.filter((p) => p.message_id === m.id).map((p) => (
+              <p key={p.job_id} className="row job-pointer">
+                <a href={`/j/${encodeURIComponent(p.job_id)}`} dir="auto">Passed on to {p.title}</a>
+              </p>
+            ))}
             {cards(under.get(m.id))}
             </Fragment>
           ),

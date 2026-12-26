@@ -177,3 +177,45 @@ test("empty work keeps the chat link together on a phone", async ({ page }) => {
   expect(await link.evaluate(el => el.getClientRects().length)).toBe(1);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
+
+test("work typed on the overview is said to be new, so that it gets a session of its own", async ({ page }) => {
+  await page.route("**/api/jobs", route => route.fulfill({ json: { jobs: [] } }));
+  await page.route("**/api/push", route => route.fulfill({ json: { key: "", prefs: { question: true, ended: true, late: true } } }));
+  await page.route("**/api/chats", route => route.request().method() === "POST" ? route.fulfill({ json: { chat: existingChat } }) : route.fallback());
+  const sent: { new_work?: boolean }[] = [];
+  await page.route(`**/api/chats/${existingChat.id}/messages`, route => {
+    sent.push(route.request().postDataJSON());
+    return route.fulfill({ json: { messages: [] } });
+  });
+  await page.goto("/work");
+  await page.getByRole("textbox", { name: "What else needs doing?" }).fill("Fix the build");
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await expect(page).toHaveURL(`/c/${existingChat.id}`);
+  expect(sent.map(body => body.new_work)).toEqual([true]);
+});
+
+test("work another chat steered stays in sight when its own chat is archived", async ({ page }) => {
+  const steered: Job = { ...job("steered", 1), state: "working", question: null };
+  let listed: Job[] = [steered, { ...job("other", 2), state: "working", question: null }];
+  await page.route("**/api/jobs", route => route.fulfill({ json: { jobs: listed } }));
+  await page.route("**/api/push", route => route.fulfill({ json: { key: "", prefs: { question: true, ended: true, late: true } } }));
+  await page.addInitScript(() => {
+    class Stream {
+      onopen: (() => void) | null = null;
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      constructor() { (window as unknown as { emit: (s: string) => void }).emit = s => this.onmessage?.(new MessageEvent("message", { data: s })); setTimeout(() => this.onopen?.()); }
+      close() {}
+    }
+    window.EventSource = Stream as unknown as typeof EventSource;
+  });
+  const emit = (event: object) => page.evaluate(data => (window as unknown as { emit: (s: string) => void }).emit(data), JSON.stringify(event));
+  await page.goto("/work");
+  const cards = page.getByRole("article");
+  await expect(cards).toHaveCount(2);
+  listed = [steered];
+  await emit({ type: "archived", chat_id: existingChat.id });
+  await expect(cards).toHaveCount(1);
+  await expect(cards).toContainText("Job steered");
+  await emit({ type: "job", job: { ...steered, doing: "Writing the test" } });
+  await expect(cards).toContainText("Writing the test");
+});

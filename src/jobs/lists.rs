@@ -10,25 +10,29 @@ pub(crate) struct ListedJob {
 }
 
 impl Store {
-    /// Unended work first, then only the 50 most recently ended jobs in visible chats.
+    /// Unended work first, then only the 50 most recently ended jobs. Archiving a chat puts its
+    /// jobs out of sight, except those that a chat still in view passed something on to.
     pub(crate) fn all_jobs(&self) -> rusqlite::Result<Vec<ListedJob>> {
-        let mut query = self.conn.prepare(
+        const IN_VIEW: &str = "(chats.archived_at_ms IS NULL OR EXISTS (
+            SELECT 1 FROM job_pointers p JOIN messages m ON m.id = p.message_id
+            JOIN chats c ON c.id = m.chat_id WHERE p.job_id = jobs.id AND c.archived_at_ms IS NULL))";
+        let mut query = self.conn.prepare(&format!(
             "SELECT jobs.id, COALESCE(NULLIF(chats.title, ''), 'New chat')
              FROM jobs JOIN chats ON chats.id = jobs.chat_id
-             WHERE chats.archived_at_ms IS NULL AND jobs.ended_at_ms IS NULL
+             WHERE {IN_VIEW} AND jobs.ended_at_ms IS NULL
              ORDER BY jobs.started_at_ms DESC, jobs.rowid DESC",
-        )?;
+        ))?;
         let mut ids = query
             .query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut ended = self.conn.prepare(
+        let mut ended = self.conn.prepare(&format!(
             "SELECT jobs.id, COALESCE(NULLIF(chats.title, ''), 'New chat')
              FROM jobs JOIN chats ON chats.id = jobs.chat_id
-             WHERE chats.archived_at_ms IS NULL AND jobs.ended_at_ms IS NOT NULL
+             WHERE {IN_VIEW} AND jobs.ended_at_ms IS NOT NULL
              ORDER BY jobs.ended_at_ms DESC, jobs.rowid DESC LIMIT 50",
-        )?;
+        ))?;
         ids.extend(
             ended
                 .query_map([], |row| {
@@ -53,11 +57,9 @@ impl Store {
         let Some(job) = self.job(id)? else {
             return Ok(None);
         };
-        let title: String = self.conn.query_row(
-            "SELECT COALESCE(NULLIF(title, ''), 'New chat') FROM chats WHERE id = ?1",
-            [&job.chat_id],
-            |row| row.get(0),
-        )?;
+        let title = self
+            .chat_title(&job.chat_id)?
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         let history = self.history(id)?;
         Ok(Some((job, title, history)))
     }

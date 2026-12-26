@@ -1,7 +1,9 @@
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// FIND_LIMIT bounds the repos one search names, so the answer can be read aloud.
@@ -194,10 +196,22 @@ fn entries(dir: &Path) -> Vec<String> {
     names
 }
 
+/// Cloning is held while the clone at `path` is made, so that it is made once. Clones of other
+/// repos do not wait for it.
+fn cloning(path: &Path) -> Arc<Mutex<()>> {
+    static CLONING: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
+        LazyLock::new(Mutex::default);
+    let mut all = CLONING.lock().unwrap_or_else(PoisonError::into_inner);
+    all.entry(path.to_owned()).or_default().clone()
+}
+
 /// Clone makes Covalent's clone of a repo if there is none, and returns its default branch.
 pub fn clone(data: &Path, text: &str) -> Result<Value, String> {
     let (owner, name) = repo(text)?;
     let path = clone_path(data, owner, name);
+    // Several sessions can be the first in a repo. The others wait for its clone and use it.
+    let cloning = cloning(&path);
+    let _cloning = cloning.lock().unwrap_or_else(PoisonError::into_inner);
     let existed = path.join(".git").exists();
     if !existed {
         let parent = path.parent().unwrap();
@@ -431,32 +445,51 @@ pub(crate) fn pull_request_at(url: &str) -> Option<Value> {
 pub(crate) fn merge_pull_request(url: &str, head: &str) -> Result<(), String> {
     let repository = url.split("/pull/").next().unwrap_or(url);
     let dir = std::env::temp_dir();
-    let method = [
-        "repo",
-        "view",
-        repository,
-        "--json",
-        "viewerDefaultMergeMethod",
-    ];
-    let method = run("gh", &method, &dir, Duration::from_secs(20))?;
-    let method = serde_json::from_str::<Value>(&method).unwrap_or_default();
-    let how = match method["viewerDefaultMergeMethod"].as_str() {
-        Some("SQUASH") => "--squash",
-        Some("REBASE") => "--rebase",
-        _ => "--merge",
-    };
+    let fields =
+        "viewerDefaultMergeMethod,mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed";
+    let ways = ["repo", "view", repository, "--json", fields];
+    let ways = run("gh", &ways, &dir, Duration::from_secs(20)).map_err(gh_words)?;
+    let how = merge_way(&serde_json::from_str(&ways).unwrap_or_default());
     let args = ["pr", "merge", url, how, "--match-head-commit", head];
-    run("gh", &args, &dir, Duration::from_secs(60)).map(|_| ())
+    run("gh", &args, &dir, Duration::from_secs(60))
+        .map(|_| ())
+        .map_err(gh_words)
+}
+
+/// Merge_way is how `gh` is told to merge in a repository: its default way, or another if it
+/// does not allow that one.
+fn merge_way(repository: &Value) -> &'static str {
+    let ways = [
+        ("SQUASH", "squashMergeAllowed", "--squash"),
+        ("MERGE", "mergeCommitAllowed", "--merge"),
+        ("REBASE", "rebaseMergeAllowed", "--rebase"),
+    ];
+    let default = repository["viewerDefaultMergeMethod"]
+        .as_str()
+        .unwrap_or("MERGE");
+    let allowed = |way: &&(&str, &str, &str)| repository[way.1] != false;
+    let chosen = ways.iter().filter(allowed).find(|way| way.0 == default);
+    let chosen = chosen.or_else(|| ways.iter().find(|way| repository[way.1] == true));
+    chosen.map_or("--merge", |way| way.2)
+}
+
+/// Gh_words leaves what GitHub said of an error of `run`, without the command that ran.
+fn gh_words(error: String) -> String {
+    let said = error.split_once(" failed: ").map(|(_, said)| said.trim());
+    said.filter(|said| !said.is_empty())
+        .map_or(error.clone(), str::to_owned)
 }
 
 fn read_pull_request(which: &str, dir: &Path) -> Option<Value> {
-    let fields = "url,state,number,title,headRefOid,baseRefName,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup";
+    let fields = "url,state,number,title,headRefOid,baseRefName,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,createdAt,updatedAt";
     let args = ["pr", "view", which, "--json", fields];
     let text = run("gh", &args, dir, Duration::from_secs(20)).ok()?;
     Some(describe_pull_request(&serde_json::from_str(&text).ok()?))
 }
 
-/// Describe_pull_request says in one word how a pull request stands, and counts its checks.
+/// Describe_pull_request says in one word how a pull request stands, and counts its checks. Two
+/// things are for Covalent only: when GitHub last saw a change to it, and whether GitHub is still
+/// working out if it can be merged.
 fn describe_pull_request(pr: &Value) -> Value {
     // GitHub lists every run of a check; only the latest of each counts.
     let mut checks: std::collections::BTreeMap<(&str, &str), &Value> = Default::default();
@@ -504,6 +537,9 @@ fn describe_pull_request(pr: &Value) -> Value {
         "url": pr["url"], "number": pr["number"], "title": pr["title"], "state": pr["state"],
         "head": pr["headRefOid"], "base": pr["baseRefName"],
         "status": status, "passed": passed, "running": running, "failing": failing,
+        "changed_at": text("updatedAt").max(text("createdAt")),
+        "unsure": text("state") == "OPEN"
+            && (text("mergeable") == "UNKNOWN" || text("mergeStateStatus") == "UNKNOWN"),
     })
 }
 
@@ -813,6 +849,93 @@ mod changes_tests {
         let mut merged = pr("UNKNOWN", json!([]));
         merged["state"] = json!("MERGED");
         assert_eq!(describe_pull_request(&merged)["status"], "merged");
+    }
+
+    #[test]
+    fn sessions_that_are_first_in_a_repo_at_once_share_one_clone() {
+        use std::os::unix::fs::PermissionsExt;
+        let name =
+            "repos::changes_tests::sessions_that_are_first_in_a_repo_at_once_share_one_clone";
+        let Some(root) = crate::coding::tests::isolated(name) else {
+            return;
+        };
+        let (seed, bin) = (root.join("seed"), root.join("bin"));
+        fs::create_dir_all(&seed).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        git_at(&seed, &["init", "-q", "-b", "main"]);
+        git_at(&seed, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        // Like the real one, it refuses a folder that has something in it, and takes a while.
+        let gh = format!(
+            "#!/bin/sh\n[ ! -e \"$4\" ] || {{ echo \"destination path already exists\" >&2; exit 1; }}\n\
+             mkdir \"$4\"; echo once >> '{}'; sleep 0.3; exec git clone -q '{}' \"$4\"\n",
+            root.join("clones").display(),
+            seed.display()
+        );
+        fs::write(bin.join("gh"), gh).unwrap();
+        fs::set_permissions(bin.join("gh"), fs::Permissions::from_mode(0o755)).unwrap();
+        // This process is the test's own.
+        let path = std::env::var("PATH").unwrap_or_default();
+        std::env::set_var("PATH", format!("{}:{path}", bin.display()));
+
+        let data = root.join("fresh");
+        let made: Vec<_> = std::thread::scope(|scope| {
+            let all: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| clone(&data, "me/new")))
+                .collect();
+            all.into_iter().map(|one| one.join().unwrap()).collect()
+        });
+        for one in &made {
+            assert_eq!(one.as_ref().unwrap()["default_branch"], "main");
+        }
+        let first = |one: &&Result<Value, String>| one.as_ref().unwrap()["already_cloned"] == false;
+        assert_eq!(made.iter().filter(first).count(), 1);
+        assert_eq!(fs::read_to_string(root.join("clones")).unwrap(), "once\n");
+    }
+
+    #[test]
+    fn a_pull_request_is_merged_in_a_way_its_repository_allows() {
+        let repository = |default: &str, merge: bool, squash: bool, rebase: bool| {
+            json!({"viewerDefaultMergeMethod": default, "mergeCommitAllowed": merge,
+                "squashMergeAllowed": squash, "rebaseMergeAllowed": rebase})
+        };
+        assert_eq!(
+            merge_way(&repository("SQUASH", true, true, true)),
+            "--squash"
+        );
+        assert_eq!(
+            merge_way(&repository("REBASE", true, true, true)),
+            "--rebase"
+        );
+        assert_eq!(
+            merge_way(&repository("MERGE", false, true, true)),
+            "--squash"
+        );
+        assert_eq!(
+            merge_way(&repository("SQUASH", false, false, true)),
+            "--rebase"
+        );
+        assert_eq!(merge_way(&json!({})), "--merge");
+        assert_eq!(
+            gh_words("gh pr failed: Pull request is not mergeable".into()),
+            "Pull request is not mergeable"
+        );
+        assert_eq!(gh_words("gh took too long".into()), "gh took too long");
+    }
+
+    #[test]
+    fn github_not_knowing_yet_whether_it_can_merge_is_told_apart() {
+        let pr = |mergeable: &str, state: &str| {
+            describe_pull_request(&json!({"url": "u", "number": 7, "state": state,
+                "mergeable": mergeable, "mergeStateStatus": "CLEAN", "statusCheckRollup": [],
+                "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-02T00:00:00Z"}))
+        };
+        assert_eq!(pr("UNKNOWN", "OPEN")["unsure"], true);
+        assert_eq!(pr("MERGEABLE", "OPEN")["unsure"], false);
+        assert_eq!(pr("UNKNOWN", "MERGED")["unsure"], false);
+        assert_eq!(
+            pr("MERGEABLE", "OPEN")["changed_at"],
+            "2026-01-02T00:00:00Z"
+        );
     }
 
     use std::fs;

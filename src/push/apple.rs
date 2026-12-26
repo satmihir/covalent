@@ -1,6 +1,6 @@
 //! Notifications to the iPhone app, sent straight to Apple's push service. It speaks only HTTP/2,
 //! so it has a connection of its own here and the clients that stream model replies stay as they are.
-use super::send::Outcome;
+use super::{send::Outcome, Answer};
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine as _,
@@ -68,7 +68,24 @@ impl Apple {
             .ok_or("The file COVALENT_APNS_KEY names must be called AuthKey_<key ID>.p8.")?;
         let pem = std::fs::read_to_string(path)
             .map_err(|e| format!("Could not read the file COVALENT_APNS_KEY names: {e}"))?;
-        Apple::new(&pem, key_id, team.trim(), HOSTS.map(String::from)).map(Some)
+        let hosts = match set("COVALENT_APNS_HOST") {
+            Some(host) => {
+                let host = host.trim().trim_end_matches('/').to_string();
+                let url = reqwest::Url::parse(&host).ok();
+                url.filter(|url| matches!(url.scheme(), "http" | "https") && url.path() == "/")
+                    .ok_or(
+                        "COVALENT_APNS_HOST must be an address such as http://127.0.0.1:8080.",
+                    )?;
+                [host.clone(), host]
+            }
+            None => HOSTS.map(String::from),
+        };
+        Apple::new(&pem, key_id, team.trim(), hosts).map(Some)
+    }
+    /// Elsewhere is the address that takes the place of Apple's own, if one does.
+    pub fn elsewhere(&self) -> Option<&str> {
+        let [first, second] = &self.hosts;
+        (first == second).then_some(first)
     }
     pub fn new(pem: &str, key_id: &str, team: &str, hosts: [String; 2]) -> Result<Apple, String> {
         let invalid = "The file COVALENT_APNS_KEY names is not an Apple push key.";
@@ -114,17 +131,34 @@ impl Apple {
 
     /// Deliver sends one notification and waits for Apple's answer. It blocks, so it is called
     /// on a thread of its own.
-    pub fn deliver(&self, phone: &Phone, topic: &str, payload: &[u8]) -> Result<Outcome, String> {
+    pub(super) fn deliver(&self, phone: &Phone, topic: &str, payload: &[u8]) -> Answer {
+        let (mut host, mut gone) = (&self.hosts[0], String::new());
+        let sent = self.ask(phone, topic, payload, &mut host, &mut gone);
+        Answer::new(host, sent, &gone)
+    }
+    /// Ask tells in `asked` which host answered last and in `gone` its word for a token that is
+    /// no phone's any more.
+    fn ask<'a>(
+        &'a self,
+        phone: &Phone,
+        topic: &str,
+        payload: &[u8],
+        asked: &mut &'a String,
+        gone: &mut String,
+    ) -> Result<Outcome, String> {
         let body = alert(payload, topic)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| format!("Could not start push delivery: {e}"))?;
-        for host in &self.hosts {
+        let hosts = if self.elsewhere().is_some() { 1 } else { 2 };
+        for host in &self.hosts[..hosts] {
+            *asked = host;
             let sent = self.post(host, phone, topic, body.clone());
             let (status, reason) = runtime
                 .block_on(async { tokio::time::timeout(Duration::from_secs(15), sent).await })
                 .map_err(|_| "Apple's push service did not answer.")??;
+            *gone = format!("{status} {reason}");
             match (status, reason.as_str()) {
                 (200, _) => return Ok(Outcome::Delivered),
                 // The token may be the other host's.
@@ -160,13 +194,15 @@ impl Apple {
             .body(())
             .map_err(|e| e.to_string())?;
         let unreached = |e: std::io::Error| format!("Could not reach Apple's push service: {e}");
-        let connect = |address: String| tokio::net::TcpStream::connect(address);
-        if let Some(address) = host.strip_prefix("http://") {
-            let socket = connect(address.into()).await.map_err(unreached)?;
+        let url = reqwest::Url::parse(host).map_err(|_| "Invalid push host.")?;
+        let name = url.host_str().ok_or("Invalid push host.")?.to_string();
+        let port = url.port_or_known_default().unwrap_or(443);
+        let socket = tokio::net::TcpStream::connect(format!("{name}:{port}"))
+            .await
+            .map_err(unreached)?;
+        if url.scheme() == "http" {
             return exchange(socket, request, body).await;
         }
-        let name = host.strip_prefix("https://").unwrap_or(host).to_string();
-        let socket = connect(format!("{name}:443")).await.map_err(unreached)?;
         let roots = tokio_rustls::rustls::RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         };

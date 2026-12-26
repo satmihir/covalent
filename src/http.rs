@@ -517,6 +517,9 @@ struct SendBody {
     /// Absent is the legacy text path; explicit null binds to no question.
     #[serde(default)]
     confirmation_id: crate::confirmation::Target,
+    /// new_work marks words typed in Work's box, which asks for work of its own.
+    #[serde(default)]
+    new_work: bool,
 }
 
 impl IntoResponse for Failure {
@@ -768,13 +771,14 @@ async fn chat(State(chats): State<Arc<Chats>>, Path(id): Path<String>) -> impl I
             chat["incognito"] = json!(true);
             let previews = chats.previews(&id);
             return Ok(
-                json!({"chat": chat, "messages": messages, "previews": previews, "jobs": []}),
+                json!({"chat": chat, "messages": messages, "previews": previews, "jobs": [], "pointers": []}),
             );
         }
         let (chat, messages) = chats.get(&id)?;
         let previews = chats.previews(&id);
         let jobs = chats.jobs(&id)?;
-        Ok(json!({"chat": chat, "messages": messages, "previews": previews, "jobs": jobs}))
+        let pointers = chats.pointers(&id)?;
+        Ok(json!({"chat": chat, "messages": messages, "previews": previews, "jobs": jobs, "pointers": pointers}))
     })
     .await
 }
@@ -1006,6 +1010,10 @@ async fn send(
                 &body.attachments,
                 &body.confirmation_id,
             )?;
+            return Ok(json!({"messages": messages}));
+        }
+        if body.new_work {
+            let messages = chats.send_new_work(&id, &body.request_id, &body.text)?;
             return Ok(json!({"messages": messages}));
         }
         let messages = chats.send_bound(

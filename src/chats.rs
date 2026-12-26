@@ -19,7 +19,7 @@ use crate::coding::{Begun, ChatToolSchema, Ended};
 use crate::confirmation::{self, Source as AnswerSource, Target, Value as AnswerValue};
 use crate::files::Attachment;
 use crate::google::{Google, Signed};
-use crate::jobs::Job;
+use crate::jobs::{Job, Pointer};
 use crate::memory::Memory;
 use crate::personalization::{told, Personalization, CLEARED, MESSAGE};
 use crate::store::{Chat, Image, Message, NoticeContext, Store};
@@ -264,6 +264,8 @@ pub enum Event {
     McpConsent { chat_id: String, pending: bool },
     /// Job carries one of a chat's job cards each time it changes.
     Job { job: Job },
+    /// Pointer says that a chat's reply passed something on to a job with its card in another chat.
+    Pointer { chat_id: String, pointer: Pointer },
     /// Deleted removes a chat for good from every open page.
     Deleted { chat_id: String },
     /// Memory tells clients that the pinned facts changed.
@@ -453,6 +455,8 @@ pub struct Chats {
     sends: Mutex<HashMap<SendKey, Arc<Mutex<()>>>>,
     /// Title requests in flight, one per chat.
     titles: Mutex<HashSet<String>>,
+    /// new_work holds the chats whose first reply is still about what Work's box asked for.
+    new_work: Mutex<HashSet<String>>,
     /// Foreground intent, including a failed admission, supersedes older questions.
     intents: Mutex<HashMap<String, u64>>,
     #[cfg(test)]
@@ -496,6 +500,7 @@ impl Chats {
             live: Mutex::new(HashMap::new()),
             sends: Mutex::new(HashMap::new()),
             titles: Mutex::new(HashSet::new()),
+            new_work: Mutex::new(HashSet::new()),
             intents: Mutex::new(HashMap::new()),
             #[cfg(test)]
             after_notice_snapshot: Mutex::new(None),
@@ -1040,6 +1045,26 @@ impl Chats {
         self.send_inner(chat_id, request_id, text, spoken, attachments, target, None)
     }
 
+    /// Send_new_work admits what the user typed in Work's box, which asks for work of its own:
+    /// the reply to it cannot give it to a session that other work has already.
+    pub fn send_new_work(
+        self: &Arc<Self>,
+        chat_id: &str,
+        request_id: &str,
+        text: &str,
+    ) -> Result<Vec<Message>, Failure> {
+        // A repeated request finds its reply written or being written, and changes nothing.
+        let fresh = self.store.lock().unwrap().message(request_id)?.is_none();
+        if fresh {
+            self.new_work.lock().unwrap().insert(chat_id.into());
+        }
+        let sent = self.send(chat_id, request_id, text, false, &[]);
+        if fresh && sent.is_err() {
+            self.new_work.lock().unwrap().remove(chat_id);
+        }
+        sent
+    }
+
     /// A button is an ordinary conversation answer, never a privileged approval.
     pub fn respond(
         self: &Arc<Self>,
@@ -1545,7 +1570,7 @@ impl Chats {
             .is_some_and(|live| live.job_answer);
         let open_questions = {
             let store = self.store.lock().unwrap();
-            open_questions::context(&store.jobs(chat_id)?, can_answer)
+            open_questions::context(&store.reached_jobs(chat_id)?, can_answer)
         };
         let question_words =
             open_questions.map(|questions| format!("{questions}\n[User message]\n{bound_text}"));
@@ -2305,38 +2330,55 @@ impl Chats {
                 }
             }
             if call.name == "session_send" {
-                let steered = me
-                    .upgrade()
-                    .and_then(|chats| chats.steer(&chat_id, &coding, call));
+                let steered = me.upgrade().and_then(|chats| {
+                    let refused = chats.keep_new_work_apart(&chat_id, &coding, call);
+                    refused.or_else(|| chats.steer(&chat_id, &coding, call))
+                });
                 if let Some(outcome) = steered {
                     return outcome;
                 }
             }
-            let (outcome, begun) = crate::tools::answer(&coding, call);
+            let (mut outcome, begun) = crate::tools::answer(&coding, call);
             if let (Some(begun), Some(chats)) = (begun, me.upgrade()) {
-                chats.watch(&chat_id, begun);
+                if let Some(job) = chats.watch(&chat_id, begun) {
+                    chats.point(&chat_id, &job, &mut outcome.data);
+                }
             }
             outcome
         });
     }
 
-    /// Watch says when this exact coding turn ends in the chat whose tool call issued it.
+    /// Watch says when this exact coding turn ends, in the chat that has its session's card,
+    /// whichever chat's tool call issued it. It returns the job, or None if it watches already.
     /// A Run the user stopped needs no notice. A restart watches the runs of unended jobs again.
-    fn watch(self: &Arc<Self>, chat_id: &str, begun: Begun) {
+    fn watch(self: &Arc<Self>, chat_id: &str, begun: Begun) -> Option<Job> {
         // The run has begun already, so its card and notice do not wait on reactor's events.
         if let Err(error) = self.follow_jobs() {
             eprintln!("covalent: follow coding work: {error}");
         }
-        if !self.start_watch(chat_id, &begun.run) {
-            return;
-        }
-        let job = self
-            .store
-            .lock()
-            .unwrap()
-            .begin_job(chat_id, &begun, now_ms());
+        let (home, job) = {
+            // Two chats can come to a session at the same time, and it still gets one card.
+            let mut watching = self.watching.lock().unwrap();
+            let home = self.store.lock().unwrap().job_home(&begun.run);
+            let home = home.unwrap_or_else(|error| {
+                eprintln!("covalent: find a session's card: {error}");
+                None
+            });
+            let home = home.unwrap_or_else(|| chat_id.to_owned());
+            if !self.add_watch(&mut watching, &home, &begun.run) {
+                return None;
+            }
+            let mut store = self.store.lock().unwrap();
+            if home != chat_id {
+                if let Err(error) = store.record_coding_session(chat_id) {
+                    eprintln!("covalent: record coding session history in {chat_id}: {error}");
+                }
+            }
+            (home, store.begin_job(chat_id, &begun, now_ms()))
+        };
+        let begun_job = job.as_ref().ok().cloned();
         self.show_jobs(job.map(|job| vec![job]));
-        let (chats, chat_id) = (self.clone(), chat_id.to_owned());
+        let (chats, chat_id) = (self.clone(), home);
         std::thread::spawn(move || {
             let ended = chats.coding.ended(&begun);
             let _delivery = chats.delivery.lock().unwrap();
@@ -2349,22 +2391,39 @@ impl Chats {
                 chats.check_job(&job.id, &job.session_id);
             }
         });
+        begun_job
     }
 
-    /// Check_job puts what git says about an ended job's branch on its card.
+    /// Check_job puts what git and GitHub say about an ended job's branch on its card. News of
+    /// its pull request waits for git's facts, so they come last.
     fn check_job(&self, id: &str, session_id: &str) {
         let git = self.coding.git(session_id);
-        let job = self.store.lock().unwrap().set_job_git(id, &git);
-        self.show_jobs(job.map(Vec::from_iter));
         let pull = &git["pull_request"];
         if let Some(url) = pull["url"].as_str() {
-            let read = crate::repos::pull_request_at(url);
+            let mut read = crate::repos::pull_request_at(url);
+            for _ in 0..2 {
+                if read.is_none() {
+                    std::thread::sleep(Duration::from_secs(2));
+                    read = crate::repos::pull_request_at(url);
+                }
+            }
             self.show_pull(id, read.as_ref().unwrap_or(pull), None);
         }
+        let job = self.store.lock().unwrap().set_job_git(id, &git);
+        self.show_jobs(job.map(Vec::from_iter));
     }
 
+    #[cfg(test)]
     fn start_watch(&self, chat_id: &str, run: &RunRef) -> bool {
-        let mut watching = self.watching.lock().unwrap();
+        self.add_watch(&mut self.watching.lock().unwrap(), chat_id, run)
+    }
+
+    fn add_watch(
+        &self,
+        watching: &mut HashMap<String, Vec<RunRef>>,
+        chat_id: &str,
+        run: &RunRef,
+    ) -> bool {
         let runs = watching.entry(chat_id.into()).or_default();
         if runs.contains(run) {
             return false;
@@ -2428,7 +2487,16 @@ impl Chats {
         match jobs {
             Ok(jobs) => {
                 for job in jobs {
-                    self.push.saw(&job);
+                    // Until the branch of ended work was looked at, what is known of its pull
+                    // request can be from before the last push, and is no news.
+                    if job.pull.is_some() && job.git.is_none() {
+                        self.push.saw(&Job {
+                            pull: None,
+                            ..job.clone()
+                        });
+                    } else {
+                        self.push.saw(&job);
+                    }
                     let _ = self.events.send(Event::Job { job });
                 }
             }
@@ -2481,8 +2549,79 @@ impl Chats {
         Ok(())
     }
 
-    /// Steer gives a message to the turn this chat's job is in, or returns None when there is
-    /// no such turn and the message needs one of its own.
+    /// Point says under a chat's reply, and to its model in `data`, that a job it gave more to
+    /// do has its card in another chat.
+    fn point(&self, chat_id: &str, job: &Job, data: &mut Value) {
+        if job.chat_id == chat_id {
+            return;
+        }
+        // A quick model can call a tool before the reply it is writing is stored.
+        let end = std::time::Instant::now() + Duration::from_secs(1);
+        let pointed = loop {
+            let pointed = self.store.lock().unwrap().point_to_job(chat_id, job);
+            if !matches!(pointed, Ok(None)) || std::time::Instant::now() > end {
+                break pointed;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        match pointed {
+            Ok(Some(pointer)) => {
+                let _ = self.events.send(Event::Pointer {
+                    chat_id: chat_id.into(),
+                    pointer,
+                });
+            }
+            Ok(None) => {}
+            Err(error) => eprintln!("covalent: point to a job from {chat_id}: {error}"),
+        }
+        let title = self.store.lock().unwrap().chat_title(&job.chat_id);
+        let title = title.ok().flatten().unwrap_or_else(|| "New chat".into());
+        data["card"] = json!(format!(
+            "In another chat, \"{title}\", where this session began. Its progress and ending show \
+             there and on Work, not here; Covalent put a link to it under this reply."
+        ));
+    }
+
+    /// Pointers lists the jobs of other chats that a chat's replies passed something on to.
+    pub fn pointers(&self, chat_id: &str) -> Result<Vec<Pointer>, Failure> {
+        Ok(self.store.lock().unwrap().pointers(chat_id)?)
+    }
+
+    /// Keep_new_work_apart refuses to give what Work's box asked for to a session that other
+    /// work has already, and tells the model to start one. It is None if there is no reason to.
+    fn keep_new_work_apart(
+        &self,
+        chat_id: &str,
+        coding: &crate::coding::Coding,
+        call: &HostToolCall,
+    ) -> Option<HostToolOutcome> {
+        if !self.new_work.lock().unwrap().contains(chat_id) {
+            return None;
+        }
+        let which = call.arguments["session"].as_str().unwrap_or("").trim();
+        let own = self.store.lock().unwrap().jobs(chat_id).ok()?;
+        if own
+            .iter()
+            .any(|job| goes_by(which, &job.session_id, &job.repo, &job.name))
+        {
+            return None;
+        }
+        // One that cannot be found is refused as anywhere else.
+        coding.stop_target_id(which).ok()?;
+        Some(HostToolOutcome {
+            ok: false,
+            message: format!(
+                "Nothing was sent. The user typed this in the box on Work for new work, so it does \
+                 not go to {which}, a session that has other work. Start a new session for it with \
+                 session_start, under a new name. If the user asks for it in a later message, you \
+                 can give it to {which} then."
+            ),
+            data: Value::Null,
+        })
+    }
+
+    /// Steer gives a message to the turn a session is in, whichever chat has its card, or returns
+    /// None when there is no such turn and the message needs one of its own.
     fn steer(
         &self,
         chat_id: &str,
@@ -2496,17 +2635,24 @@ impl Chats {
         }
         coding.require_session_mutations().ok()?;
         let working = self.store.lock().unwrap().working_job_runs().ok()?;
-        let mut mine: Vec<Begun> = working
-            .into_iter()
-            .filter(|w| w.chat_id == chat_id)
-            .map(|w| w.begun)
-            .collect();
         let which = text("session");
         let id = |begun: &Begun| begun.run.session.session_id.clone();
+        let named = working
+            .iter()
+            .filter(|w| goes_by(which, &id(&w.begun), &w.begun.repo, &w.begun.name));
+        let mut mine: Vec<Begun> = named
+            .clone()
+            .filter(|w| w.chat_id == chat_id)
+            .map(|w| w.begun.clone())
+            .collect();
+        if mine.is_empty() && named.count() > 0 {
+            // Another chat's session is found as when it is idle, so a name means the same one.
+            let session = coding.stop_target_id(which).ok()?;
+            let all = working.into_iter().map(|w| w.begun);
+            mine = all.filter(|begun| id(begun) == session).collect();
+        }
         if mine.iter().any(|begun| id(begun) == which) {
             mine.retain(|begun| id(begun) == which);
-        } else {
-            mine.retain(|b| b.name == which || format!("{}/{}", b.repo, b.name) == which);
         }
         // Turns are listed in the order they were given, so the first is the one in progress.
         let begun = mine.first()?.clone();
@@ -2525,14 +2671,14 @@ impl Chats {
                         .lock()
                         .unwrap()
                         .job_asked(chat_id, &begun.run.run_id, ask, now_ms());
+                let mut data = json!({"name": begun.name, "backend": begun.backend, "session_id": id, "state": "working",
+                    "viewable": coding.attachable(&id).is_some(),
+                    "delivery": "It reads this in its current turn, once the tool calls it is making finish."});
+                if let Ok(Some(job)) = &job {
+                    self.point(chat_id, job, &mut data);
+                }
                 self.show_jobs(job.map(Vec::from_iter));
-                Some(outcome(
-                    true,
-                    String::new(),
-                    json!({"name": begun.name, "backend": begun.backend, "session_id": id, "state": "working",
-                        "viewable": coding.attachable(&id).is_some(),
-                        "delivery": "It reads this in its current turn, once the tool calls it is making finish."}),
-                ))
+                Some(outcome(true, String::new(), data))
             }
             Err(message) => Some(outcome(false, message, Value::Null)),
         }
@@ -2717,7 +2863,9 @@ impl Chats {
         let mut images = Vec::new();
         let mut refused = false;
         let mut mcp_effect = None;
-        let (text, status, reason) = match api.wait_run(run).map(|info| info.result) {
+        let ended = api.wait_run(run).map(|info| info.result);
+        self.new_work.lock().unwrap().remove(chat_id);
+        let (text, status, reason) = match ended {
             Ok(Some(result)) => {
                 let text = String::from_utf8_lossy(&result.reply).into_owned();
                 sources = result.sources;
@@ -3129,6 +3277,11 @@ impl Chats {
             title,
         });
     }
+}
+
+/// Goes_by says whether a tool call that names a session means the one with this ID and name.
+fn goes_by(which: &str, session_id: &str, repo: &str, name: &str) -> bool {
+    which == session_id || which == name || which == format!("{repo}/{name}")
 }
 
 /// Note reserves space for the spoken and attachments notes, then fits serialized
@@ -3905,12 +4058,23 @@ mod tests {
 
         let call = HostToolCall {
             name: "session_send".into(),
-            arguments: json!({"session": "ship-it", "message": "Keep it small"}),
+            // The fake holds its turn for this one, and ends it at the next.
+            arguments: json!({"session": "ship-it", "message": "HOLD_ME and keep it small"}),
             cancelled: Default::default(),
         };
-        assert!(chats.steer(&other, &coding, &call).is_none());
         let told = chats.steer(&chat, &coding, &call).unwrap();
         assert!(told.ok, "{}", told.message);
+        assert!(told.data["card"].is_null());
+        // Another chat's guidance reaches the same turn, and shows as a step of the same card.
+        let from_other = HostToolCall {
+            arguments: json!({"session": "ship-it", "message": "Say why", "title": "Say why"}),
+            ..call.clone()
+        };
+        let told = chats.steer(&other, &coding, &from_other).unwrap();
+        assert!(told.ok, "{}", told.message);
+        assert!(told.data["card"].as_str().unwrap().contains("another chat"));
+        assert_eq!(job().step.as_deref(), Some("Say why"));
+        assert!(chats.jobs(&other).unwrap().is_empty());
         eventually("the job to end", || job().state == "finished");
         assert_eq!(chats.jobs(&chat).unwrap().len(), 1);
         assert_eq!(job().note.as_deref(), Some("Done."));
