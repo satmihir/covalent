@@ -1,7 +1,9 @@
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// FIND_LIMIT bounds the repos one search names, so the answer can be read aloud.
@@ -194,10 +196,22 @@ fn entries(dir: &Path) -> Vec<String> {
     names
 }
 
+/// Cloning is held while the clone at `path` is made, so that it is made once. Clones of other
+/// repos do not wait for it.
+fn cloning(path: &Path) -> Arc<Mutex<()>> {
+    static CLONING: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
+        LazyLock::new(Mutex::default);
+    let mut all = CLONING.lock().unwrap_or_else(PoisonError::into_inner);
+    all.entry(path.to_owned()).or_default().clone()
+}
+
 /// Clone makes Covalent's clone of a repo if there is none, and returns its default branch.
 pub fn clone(data: &Path, text: &str) -> Result<Value, String> {
     let (owner, name) = repo(text)?;
     let path = clone_path(data, owner, name);
+    // Several sessions can be the first in a repo. The others wait for its clone and use it.
+    let cloning = cloning(&path);
+    let _cloning = cloning.lock().unwrap_or_else(PoisonError::into_inner);
     let existed = path.join(".git").exists();
     if !existed {
         let parent = path.parent().unwrap();
@@ -835,6 +849,47 @@ mod changes_tests {
         let mut merged = pr("UNKNOWN", json!([]));
         merged["state"] = json!("MERGED");
         assert_eq!(describe_pull_request(&merged)["status"], "merged");
+    }
+
+    #[test]
+    fn sessions_that_are_first_in_a_repo_at_once_share_one_clone() {
+        use std::os::unix::fs::PermissionsExt;
+        let name =
+            "repos::changes_tests::sessions_that_are_first_in_a_repo_at_once_share_one_clone";
+        let Some(root) = crate::coding::tests::isolated(name) else {
+            return;
+        };
+        let (seed, bin) = (root.join("seed"), root.join("bin"));
+        fs::create_dir_all(&seed).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        git_at(&seed, &["init", "-q", "-b", "main"]);
+        git_at(&seed, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        // Like the real one, it refuses a folder that has something in it, and takes a while.
+        let gh = format!(
+            "#!/bin/sh\n[ ! -e \"$4\" ] || {{ echo \"destination path already exists\" >&2; exit 1; }}\n\
+             mkdir \"$4\"; echo once >> '{}'; sleep 0.3; exec git clone -q '{}' \"$4\"\n",
+            root.join("clones").display(),
+            seed.display()
+        );
+        fs::write(bin.join("gh"), gh).unwrap();
+        fs::set_permissions(bin.join("gh"), fs::Permissions::from_mode(0o755)).unwrap();
+        // This process is the test's own.
+        let path = std::env::var("PATH").unwrap_or_default();
+        std::env::set_var("PATH", format!("{}:{path}", bin.display()));
+
+        let data = root.join("fresh");
+        let made: Vec<_> = std::thread::scope(|scope| {
+            let all: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| clone(&data, "me/new")))
+                .collect();
+            all.into_iter().map(|one| one.join().unwrap()).collect()
+        });
+        for one in &made {
+            assert_eq!(one.as_ref().unwrap()["default_branch"], "main");
+        }
+        let first = |one: &&Result<Value, String>| one.as_ref().unwrap()["already_cloned"] == false;
+        assert_eq!(made.iter().filter(first).count(), 1);
+        assert_eq!(fs::read_to_string(root.join("clones")).unwrap(), "once\n");
     }
 
     #[test]
