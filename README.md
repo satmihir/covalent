@@ -512,7 +512,10 @@ so keep Covalent to your own devices all the same: never publish it with
 On **Work**, under **When should I reach you?**, choose **Turn on notifications**
 on each device and allow them when the browser asks. The switches there choose
 whether to send a notification when a job needs you, finishes, or runs well
-over its estimate. A job you stop does not send a finished notification. The
+over its estimate, and when its pull request is ready to merge or in trouble.
+**Send a test** sends one to the device you are on; if Covalent says it was sent
+and nothing appears, the device's own settings are hiding it. A job you stop
+does not send a finished notification. The
 page must be reached over HTTPS, or on the machine running Covalent. On an
 iPhone, open Covalent in Safari and add it to the Home Screen first; the native
 iPhone app's own view does not support push.
@@ -697,9 +700,17 @@ states, as the session reports them.
 **See the work** opens the job's page, with its question, charts and lists,
 history, and **Show code** for changes in its worktree. The field **Steer it,
 or ask why** sends the session a message; if the job has ended, the message
-starts its next step. **Work** gathers jobs from unarchived chats,
-puts questions needing you first, and shows running and recent finished work.
-Each job links back to its page.
+starts its next step. **Work** shows
+the same cards from all unarchived chats: first what needs you, then what is
+running, then what is still open, with finished work beside them. You can answer,
+steer, stop, merge and dismiss there. A job needs you when it asks something, or
+when its session is at rest and its pull request is ready to merge, has a failed
+check or conflicts, or got a review that asks for changes.
+
+**Merge** appears on a card once GitHub says its pull request is ready, and asks
+once more before it merges. Covalent checks again first and refuses if there are
+new commits or it is no longer ready. It merges the way the repository does by
+default (merge, squash or rebase).
 
 Sessions can report through `job_update` and `job_finish`, ask with `job_ask`,
 and share charts and lists with `job_chart` and `job_items`.

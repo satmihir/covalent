@@ -12,6 +12,7 @@ pub(super) fn routes() -> Router<App> {
     Router::new()
         .route("/api/chats/{id}/jobs/{job}/stop", post(stop_job))
         .route("/api/chats/{id}/jobs/{job}/dismiss", post(dismiss_job))
+        .route("/api/chats/{id}/jobs/{job}/merge", post(merge_job))
         .route("/api/jobs", get(all_jobs))
         .route("/api/jobs/{id}", get(job_detail))
         .route("/api/jobs/{id}/changes", get(changes))
@@ -86,6 +87,25 @@ async fn stop_job(
     Path((chat_id, job)): Path<(String, String)>,
 ) -> impl IntoResponse {
     blocking(move || chats.stop_job(&chat_id, &job).map(|()| json!({}))).await
+}
+
+async fn merge_job(
+    State(chats): State<Arc<Chats>>,
+    Path((chat_id, job)): Path<(String, String)>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<Value>, Failure> {
+    let invalid = "Say which commit to merge.";
+    let Json(body) = body.map_err(|error| job_json_error(error, invalid))?;
+    let head = body["head"].as_str().filter(|head| !head.is_empty());
+    let head = head
+        .ok_or_else(|| Failure::new(400, "invalid_argument", invalid))?
+        .to_owned();
+    blocking(move || {
+        chats
+            .merge_job(&chat_id, &job, &head)
+            .map(|job| json!({"job": job}))
+    })
+    .await
 }
 
 async fn dismiss_job(

@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { describe, request } from "./api";
 import { nativeApp } from "./nativeApp";
-import { restoreSubscription, subscribe, unsupportedMessage, type Preferences, type PushSettings } from "./push";
+import { restoreSubscription, sendTest, subscribe, unsupportedMessage, type Preferences, type PushSettings } from "./push";
 import "./reach.css";
 
 const rows: { key: keyof Preferences; label: string; detail: string }[] = [
   { key: "question", label: "When a job is stuck on you", detail: "With the choice right there, so you can answer without opening it." },
+  { key: "pull", label: "When a pull request needs you", detail: "It is ready to merge, or a check failed." },
   { key: "ended", label: "When a job is finished", detail: "One line on what you got." },
   { key: "late", label: "When it runs well over", detail: "The new time." },
 ];
@@ -18,6 +19,7 @@ export function Reach() {
   const [saving, setSaving] = useState(false);
   const [enabling, setEnabling] = useState(false);
   const [subscribed, setSubscribed] = useState(false);
+  const [test, setTest] = useState<"idle" | "sending" | "sent">("idle");
   const supported = !nativeApp && window.isSecureContext && "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
   const [permission, setPermission] = useState<NotificationPermission>(() => supported ? Notification.permission : "default");
   // Start pending on the first render, not in an effect after the button has painted.
@@ -55,7 +57,7 @@ export function Reach() {
     if (!settings || saving) return;
     setSaving(true); setError(null);
     try {
-      const result = await request<PushSettings>("PUT", "/api/push/prefs", { [key]: !settings.prefs[key] });
+      const result = await request<PushSettings>("PUT", "/api/push/prefs", { [key]: !(settings.prefs[key] ?? true) });
       setSettings(result);
     } catch (reason) { setError(`Could not change notification settings: ${describe(reason)}`); }
     finally { setSaving(false); }
@@ -80,6 +82,12 @@ export function Reach() {
     finally { setEnabling(false); }
   }
 
+  async function tryIt() {
+    setTest("sending"); setError(null);
+    try { await sendTest(); setTest("sent"); }
+    catch (reason) { setTest("idle"); setError(`Could not send a test: ${describe(reason)}`); }
+  }
+
   return <section className="reach" aria-labelledby="reach-heading">
     <h2 id="reach-heading">When should I reach you?</h2>
     <p className="reach-intro">Everything else waits until you look.</p>
@@ -87,7 +95,7 @@ export function Reach() {
       {rows.map(row => <div className="reach-row" key={row.key}>
         <div className="reach-copy"><div className="reach-label">{row.label}</div><div className="reach-detail" id={`reach-${row.key}-detail`}>{row.detail}</div></div>
         {settings ? <button type="button" className="reach-switch" role="switch" aria-label={row.label}
-          aria-describedby={`reach-${row.key}-detail`} aria-checked={settings.prefs[row.key]}
+          aria-describedby={`reach-${row.key}-detail`} aria-checked={settings.prefs[row.key] ?? true}
           disabled={saving || enabling} onClick={() => void change(row.key)}><span /></button> : <span className="reach-placeholder" aria-hidden="true" />}
       </div>)}
     </div>
@@ -95,7 +103,11 @@ export function Reach() {
     {error && <p className="reach-error" role="alert">{error}</p>}
     <div className="reach-device">
       {!supported ? <p className="reach-status">{unsupportedMessage(!!nativeApp, navigator.userAgent, window.isSecureContext)}</p> :
-        permission === "denied" ? <p className="reach-status">{blocked}</p> : checking ? null : subscribed ? <p className="reach-status">Notifications are on for this device.{settings && !Object.values(settings.prefs).some(Boolean) && " Nothing is sent while all three switches are off."}</p> :
+        permission === "denied" ? <p className="reach-status">{blocked}</p> : checking ? null : subscribed ? <>
+          <p className="reach-status">Notifications are on for this device.{settings && !Object.values(settings.prefs).some(Boolean) && " Nothing is sent while all the switches are off."}</p>
+          <button type="button" className="reach-test" disabled={test === "sending"} onClick={() => void tryIt()}>{test === "sending" ? "Sending…" : "Send a test"}</button>
+          {test === "sent" && <p className="reach-status" role="status">Sent. If nothing appears within a few seconds, this device is hiding it: allow notifications for your browser in the system settings, and check that Do Not Disturb is off.</p>}
+        </> :
         settings && <button type="button" className="reach-enable" disabled={enabling || saving} onClick={() => void turnOn()}>Turn on notifications</button>}
     </div>
   </section>;

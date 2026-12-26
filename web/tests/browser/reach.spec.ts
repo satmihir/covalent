@@ -78,13 +78,13 @@ test("an existing subscription is checked without a button flash or dimming swit
   await expect(page.getByText("Notifications are on for this device.")).toHaveCount(0);
   await page.evaluate(() => (window as any).finishSubscriptionCheck());
   await expect(page.getByText("Notifications are on for this device.")).toBeVisible();
-  for (const name of ["When a job is finished", "When a job is stuck on you", "When it runs well over"]) {
+  for (const name of ["When a job is finished", "When a job is stuck on you", "When it runs well over", "When a pull request needs you"]) {
     await page.getByRole("switch", { name }).click();
     await expect(page.getByRole("switch", { name })).not.toBeChecked();
   }
-  await expect(page.getByText(/Nothing is sent while all three switches are off/)).toBeVisible();
+  await expect(page.getByText(/Nothing is sent while all the switches are off/)).toBeVisible();
   await page.getByRole("switch", { name: "When it runs well over" }).click();
-  await expect(page.getByText(/Nothing is sent while all three switches are off/)).toHaveCount(0);
+  await expect(page.getByText(/Nothing is sent while all the switches are off/)).toHaveCount(0);
 });
 
 test("a stalled subscription check eventually allows another attempt", async ({ page, server: _ }) => {
@@ -98,4 +98,25 @@ test("a stalled subscription check eventually allows another attempt", async ({ 
   await expect(page.getByRole("switch", { name: "When a job is finished" })).toBeEnabled();
   await expect(page.getByRole("button", { name: "Turn on notifications" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Turn on notifications" })).toBeEnabled({ timeout: 6000 });
+});
+
+test("a test goes to this device, and says when it could not", async ({ page, server }) => {
+  server.on["POST /api/push/subscriptions"] = route => route.fulfill({ json: {} });
+  await page.addInitScript((key: string) => {
+    const w = window as any;
+    w.Notification = class { static permission = "granted"; };
+    w.PushManager = class {};
+    const bytes = Uint8Array.from(atob(key.replace(/-/g, "+").replace(/_/g, "/") + "="), c => c.charCodeAt(0));
+    const sub = { options: { applicationServerKey: bytes.buffer }, toJSON: () => ({ endpoint: "https://push.example/existing" }) };
+    const reg = { pushManager: { getSubscription: async () => sub } };
+    Object.defineProperty(navigator, "serviceWorker", { value: { getRegistration: async () => reg } });
+  }, server.push.key);
+  await page.goto("/work");
+  server.on["POST /api/push/test"] = route => route.fulfill({ status: 409, json: { error: "not_sent", message: "This device is not signed up." } });
+  await page.getByRole("button", { name: "Send a test" }).click();
+  await expect(page.getByRole("alert").filter({ hasText: "not signed up" })).toBeVisible();
+  server.on["POST /api/push/test"] = route => route.fulfill({ json: {} });
+  await page.getByRole("button", { name: "Send a test" }).click();
+  await expect(page.getByText(/^Sent\. If nothing appears/)).toBeVisible();
+  expect(server.calls.filter(c => c.path === "/api/push/test").map(c => c.body)).toEqual([{ endpoint: "https://push.example/existing" }, { endpoint: "https://push.example/existing" }]);
 });

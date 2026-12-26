@@ -81,9 +81,9 @@ function questionLead(message: Message): string {
   return message.text.endsWith(suffix) ? message.text.slice(0, -suffix.length) : message.text;
 }
 
-type ReplyRef = Pick<Message, "id" | "chat_id">;
+export type ReplyRef = Pick<Message, "id" | "chat_id">;
 
-function CodingReply({ notice, onViewed, onClose }: { notice: ReplyRef; onViewed: (id: string) => void; onClose: () => void }) {
+export function CodingReply({ notice, onViewed, onClose }: { notice: ReplyRef; onViewed: (id: string) => void; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const body = useRef<HTMLDivElement>(null);
   const titleId = useId();

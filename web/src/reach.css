@@ -72,6 +72,9 @@
   font-weight: 600;
   min-height: 44px;
 }
+.reach-test { min-height: 44px; margin-top: 10px; padding: 8px 16px; border: 1px solid var(--border); border-radius: 8px; background: transparent; color: var(--text); font: inherit; font-weight: 600; }
+.reach-test:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.reach-test:disabled { opacity: .6; cursor: wait; }
 .reach-status, .reach-error { margin: 16px 0 0; font-size: 14px; line-height: 1.5; color: var(--muted); overflow-wrap: anywhere; }
 .reach-error { color: var(--danger); }
 .reach-error button { border: 0; padding: 4px; background: transparent; color: inherit; text-decoration: underline; }

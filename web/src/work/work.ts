@@ -1,27 +1,27 @@
 import type { Job } from "../api";
-import { timeDisplay } from "./time.ts";
+import { waitsForYou } from "../job.ts";
 
 const numbers = ["Nothing", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"];
 export function heading(count: number): string {
   return count === 0 ? "Nothing needs you" : `${numbers[count] ?? count} ${count === 1 ? "thing needs" : "things need"} you`;
 }
 
-/** A single current estimate, never a second assertion about the progress count. */
-export function intro(job: Job, now: number): string | null {
-  if (job.state !== "working" || !job.left) return null;
-  const { words, late } = timeDisplay(job, now);
-  if (late) return `${job.title} is taking longer than expected.`;
-  if (!words) return null;
-  if (words === "Under a minute left") return `${job.title} has under a minute to go.`;
-  return `${job.title} has ${words === "About 1 min left" ? "about 1 minute to go" : words.toLowerCase().replace(" min left", " minutes to go")}.`;
-}
-
+/** groups sorts jobs by what the user can do about them. Each is in one group only. */
 export function groups(jobs: readonly Job[]) {
+  const asked = (job: Job) => job.question?.state === "open" ? job.question.asked_at_ms : null;
+  const newest = (a: Job, b: Job) => (b.ended_at_ms ?? 0) - (a.ended_at_ms ?? 0) || a.id.localeCompare(b.id);
+  const rest = jobs.filter(job => !waitsForYou(job));
+  const active = (job: Job) => job.state === "working" || job.state === "waiting";
   return {
-    questions: jobs.filter(job => job.question?.state === "open")
-      .sort((a, b) => (a.question?.asked_at_ms ?? 0) - (b.question?.asked_at_ms ?? 0) || a.id.localeCompare(b.id)),
-    running: jobs.filter(job => job.state === "working"),
-    done: jobs.filter(job => job.state !== "working" && job.state !== "waiting")
-      .sort((a, b) => (b.ended_at_ms ?? 0) - (a.ended_at_ms ?? 0) || a.id.localeCompare(b.id)),
+    // Questions hold work up, so they come first and keep their place by when they were asked.
+    waiting: jobs.filter(waitsForYou).sort((a, b) => {
+      const x = asked(a), y = asked(b);
+      if (x !== null && y !== null) return x - y || a.id.localeCompare(b.id);
+      return x !== null ? -1 : y !== null ? 1 : newest(a, b);
+    }),
+    running: rest.filter(active),
+    open: rest.filter(job => !active(job) && job.closed_at_ms == null).sort(newest),
+    done: rest.filter(job => !active(job) && job.closed_at_ms != null)
+      .sort((a, b) => (b.closed_at_ms ?? 0) - (a.closed_at_ms ?? 0) || a.id.localeCompare(b.id)),
   };
 }

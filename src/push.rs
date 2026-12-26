@@ -162,6 +162,18 @@ fn decide(store: &Arc<Store>, workers: &Workers, job: &Job) -> Result<(), String
         let ending = format!("{}:{}", job.id, job.ended_at_ms.unwrap_or(0));
         notify(store, workers, job, "ended", &ending, body, vec![], old)?;
     }
+    // A session at work may be seeing to its pull request already.
+    if let Some(pull) = job
+        .pull
+        .as_ref()
+        .filter(|_| !active && job.closed_at_ms.is_none())
+    {
+        if let Some(body) = pull_news(pull) {
+            let text = |key: &str| pull[key].as_str().unwrap_or("");
+            let id = format!("{}@{}:{}", text("url"), text("head"), text("status"));
+            notify(store, workers, job, "pull", &id, &body, vec![], false)?;
+        }
+    }
     if active {
         if let Some(left) = job.left.as_ref().filter(|left| left.slipped) {
             notify(
@@ -177,6 +189,21 @@ fn decide(store: &Arc<Store>, workers: &Workers, job: &Job) -> Result<(), String
         }
     }
     Ok(())
+}
+/// Pull_news is what to tell the owner about a pull request that waits for them.
+fn pull_news(pull: &Value) -> Option<String> {
+    let failing: Vec<_> = pull["failing"].as_array().into_iter().flatten().collect();
+    let what = match pull["status"].as_str()? {
+        "ready" => "is ready to merge.".to_string(),
+        "failing" => match failing[..] {
+            [one] => format!("failed a check: {}.", one.as_str().unwrap_or("unnamed")),
+            _ => format!("failed {} checks.", failing.len()),
+        },
+        "conflicts" => "has merge conflicts.".into(),
+        "changes" => "got a review that asks for changes.".into(),
+        _ => return None,
+    };
+    Some(format!("Pull request {} {what}", pull["number"]))
 }
 fn notify(
     store: &Arc<Store>,
@@ -196,6 +223,7 @@ fn notify(
         "question" => prefs.question,
         "ended" => prefs.ended,
         "late" => prefs.late,
+        "pull" => prefs.pull,
         _ => false,
     } {
         return Ok(());
@@ -337,16 +365,16 @@ async fn prefs(
     body: Result<Json<Value>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let map = object(body)?;
-    if map
-        .iter()
-        .any(|(k, v)| !matches!(k.as_str(), "question" | "ended" | "late") || !v.is_boolean())
-    {
+    if map.iter().any(|(k, v)| {
+        !matches!(k.as_str(), "question" | "ended" | "late" | "pull") || !v.is_boolean()
+    }) {
         return Err(bad("Notification preferences must be booleans."));
     }
     let update = PrefsUpdate {
         question: map.get("question").and_then(Value::as_bool),
         ended: map.get("ended").and_then(Value::as_bool),
         late: map.get("late").and_then(Value::as_bool),
+        pull: map.get("pull").and_then(Value::as_bool),
     };
     blocking(move || {
         let prefs = push.store.update_prefs(update)?;
@@ -370,6 +398,44 @@ async fn subscribe(
         Ok(json!({}))
     })
     .await
+}
+/// Test_device sends one notification to the device that asks, and says what came of it.
+async fn test_device(
+    State(push): State<Arc<Push>>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let map = object(body)?;
+    let endpoint = map
+        .get("endpoint")
+        .and_then(Value::as_str)
+        .ok_or_else(|| bad("Expected a subscription endpoint."))?
+        .to_string();
+    let refused = blocking(move || {
+        let Some(sub) = push.store.list()?.into_iter().find(|s| s.endpoint == endpoint) else {
+            return Ok(json!("This device is not signed up. Turn notifications on again."));
+        };
+        let payload = json!({"kind":"test","title":"Covalent can reach you","body":"This is how a notification looks on this device.","url":"/work"});
+        let key = push.store.key()?;
+        Ok(match send::deliver_inner(&sub, &key, "test", payload.to_string().as_bytes()) {
+            Ok(send::Outcome::Delivered) => Value::Null,
+            Ok(send::Outcome::Gone) => {
+                push.store.remove_matching(&sub)?;
+                json!("This device's sign-up had expired. Turn notifications on again.")
+            }
+            Ok(send::Outcome::Failed(e)) | Err(e) => {
+                eprintln!("Push delivery failed: {e}");
+                json!("The browser's notification service did not take it. Try again in a minute.")
+            }
+        })
+    })
+    .await?;
+    match refused.0.as_str() {
+        None => Ok(Json(json!({}))),
+        Some(message) => Err((
+            StatusCode::CONFLICT,
+            Json(json!({"error":"not_sent","message":message})),
+        )),
+    }
 }
 async fn unsubscribe(
     State(push): State<Arc<Push>>,
@@ -396,6 +462,7 @@ where
     Router::new()
         .route("/api/push", get(get_push))
         .route("/api/push/prefs", put(prefs))
+        .route("/api/push/test", post(test_device))
         .route(
             "/api/push/subscriptions",
             post(subscribe).delete(unsubscribe),
