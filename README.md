@@ -360,16 +360,22 @@ more small request per message, and nothing is pinned by it yet. The command
 
 ### Notes
 
-Notes are on trial. Set `COVALENT_NOTES_MODEL`, and that model reads each chat
-once nothing was said in it for 30 minutes, starting with all the chats you
-have, the oldest first. This sends their text to the model's provider, which may
-be another than the one you had the chat with. It writes short notes about you,
-by topic, and corrects earlier ones.
+Set `COVALENT_NOTES_MODEL`, and that model reads each chat once nothing was said
+in it for 30 minutes, starting with all the chats you have, the oldest first.
+This sends their text to the model's provider, which may be another than the one
+you had the chat with. It writes short notes about you, by topic, and corrects
+earlier ones.
+
+A new chat is told the topics. With `search_memory` it can get the notes on
+one, which answers a broad question, such as what your hobbies are, better than
+searching messages does. An ordinary search returns up to 8 notes ahead of the
+messages. Chats opened earlier get those too, but are not told the topics.
 
 Memory lists the notes under the pinned facts, each with the messages it came
-from. No chat is told of them yet. Take out a note that is wrong with Wrong,
-which keeps its messages, or have the messages forgotten, which takes their
-notes along. Forgetting messages elsewhere and deleting a chat do that too.
+from. Take out a note that is wrong with Wrong, which keeps its messages, or have
+the messages forgotten, which takes their notes along. Forgetting messages
+elsewhere and deleting a chat do that too. A chat keeps the notes it looked up
+and the topics it was told.
 
 If the model cannot be reached, Covalent tries again after an hour. A chat that
 it answers three times with something else than notes is passed over, and the log

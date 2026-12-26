@@ -1,5 +1,5 @@
 use crate::common::Covalent;
-use crate::searched_memory::files_with;
+use crate::searched_memory::{files_with, search, search_from};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
@@ -66,10 +66,14 @@ fn a_quiet_chat_is_noted_and_forgetting_reaches_the_notes() {
         .contains("Has a quokka called Biscuit."));
     assert_eq!(requests[2]["tools"].as_array().map_or(0, Vec::len), 0);
 
-    // No chat is told of notes yet.
-    let third = app.chat();
-    app.say(&third, "Hello.");
-    let request = app.model.requests().last().unwrap().to_string();
+    // A new chat is told the topics, but no note until it looks.
+    let told = |app: &Covalent| {
+        let chat = app.chat();
+        app.say(&chat, "Hello.");
+        app.model.requests().last().unwrap().to_string()
+    };
+    let request = told(&app);
+    assert!(request.contains("Music (1), Pets (1)."), "{request}");
     assert!(!request.contains("quokka"), "{request}");
 
     // What was read is not read again, and a wrong note stays away.
@@ -84,9 +88,42 @@ fn a_quiet_chat_is_noted_and_forgetting_reaches_the_notes() {
         200
     );
     assert!(notes(&app).is_empty());
+    assert!(!told(&app).contains("notes about the user"));
     assert_eq!(app.model.notes_requests().len(), 3);
     app.stop();
     assert_eq!(files_with(app.home(), "quokka"), Vec::<String>::new());
+}
+
+#[test]
+fn a_chat_looks_up_notes_by_topic_or_with_its_search() {
+    let mut app = Covalent::with_env(vec![], &[MODEL]);
+    let (first, second) = (app.chat(), app.chat());
+    app.say(&first, "We adopted a quokka called Biscuit.");
+    app.say(&second, "I am learning the oboe.");
+    app.model.push_notes(
+        r#"{"notes":[{"note":"Has a quokka called Biscuit.","topic":"Pets","from":[1]}]}"#,
+    );
+    app.model
+        .push_notes(r#"{"notes":[{"note":"Is learning the oboe.","topic":"Music","from":[1]}]}"#);
+    age(&mut app);
+    until(&app, || notes(&app).len() == 2);
+
+    let (note, message) = ("Has a quokka called Biscuit.", "We adopted a quokka");
+    // Models fill an argument they have no use for with an empty string.
+    let results = search(&app, json!({"topic": "pets", "query": ""}));
+    assert!(results.contains(note), "{results}");
+    assert!(!results.contains(message), "{results}");
+    assert!(!results.contains("oboe"), "{results}");
+    let results = search(&app, json!({"topic": "Pets", "since": "2999-01-01"}));
+    assert!(!results.contains(note), "{results}");
+    let results = search(&app, json!({"query": "quokka"}));
+    assert!(results.contains(note), "{results}");
+    assert!(results.contains(message), "{results}");
+    // A chat has no use for notes of itself.
+    let results = search_from(&app, &first, json!({"topic": "Pets"}));
+    assert!(!results.contains(note), "{results}");
+    let results = search(&app, json!({}));
+    assert!(results.contains("Give a query or a topic."), "{results}");
 }
 
 #[test]

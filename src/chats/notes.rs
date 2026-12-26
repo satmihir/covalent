@@ -1,11 +1,12 @@
-//! Notes are taken of chats that went quiet, in the background. For now no chat uses them: the
-//! Memory screen shows them, to judge whether they are good enough.
+//! Notes are taken of chats that went quiet, in the background. Chats look them up with
+//! `search_memory`, and the Memory screen shows them.
 
 use super::{now_ms, Chats, Failure, Said};
 use crate::memory::{around, speaker};
-use distill::READ;
+use distill::{Note, READ};
 use reagent::session_api::SessionOptions;
 use serde::Serialize;
+use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -106,6 +107,18 @@ impl Chats {
                     text: note.text,
                     said,
                 })
+            })
+            .collect()
+    }
+
+    /// Dated writes notes as a chat is given them.
+    pub(super) fn dated(&self, notes: Vec<Note>) -> Result<Vec<Value>, Failure> {
+        let store = self.store.lock().unwrap();
+        notes
+            .into_iter()
+            .map(|note| {
+                let date = store.day(note.at_ms())?;
+                Ok(json!({"date": date, "topic": note.topic, "note": note.text}))
             })
             .collect()
     }
