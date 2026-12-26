@@ -158,7 +158,9 @@ fn decide(store: &Arc<Store>, workers: &Workers, job: &Job) -> Result<(), String
             .ended_at_ms
             .map(|end| now_ms().saturating_sub(end) > 3_600_000)
             .unwrap_or(false);
-        notify(store, workers, job, "ended", &job.id, body, vec![], old)?;
+        // A job ends once for each stretch of work, and each ending is news.
+        let ending = format!("{}:{}", job.id, job.ended_at_ms.unwrap_or(0));
+        notify(store, workers, job, "ended", &ending, body, vec![], old)?;
     }
     if active {
         if let Some(left) = job.left.as_ref().filter(|left| left.slipped) {
@@ -167,7 +169,7 @@ fn decide(store: &Arc<Store>, workers: &Workers, job: &Job) -> Result<(), String
                 workers,
                 job,
                 "late",
-                &job.id,
+                &format!("{}:{}", job.id, job.since_ms),
                 &time_left(left, now_ms()),
                 vec![],
                 false,

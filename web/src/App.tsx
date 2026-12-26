@@ -40,6 +40,7 @@ import { DeleteChat } from "./DeleteChat";
 import { Memory } from "./Memory";
 import { Personalization } from "./Personalization";
 import { Sidebar } from "./Sidebar";
+import { OpenJobs } from "./OpenJobs";
 import { Thread } from "./Thread";
 
 type Notice = { text: string; tone: "error" | "info" };
@@ -1308,6 +1309,7 @@ export function App({ active = true }: { active?: boolean }) {
           />
         )}
         <div className="composer-dock">
+          {!empty && <OpenJobs key={chatId} jobs={jobs} messages={messages} />}
           {incognito && !empty && (
             <div className="incognito-banner" role="note">
               <IncognitoIcon size={14} />

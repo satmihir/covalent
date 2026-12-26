@@ -150,7 +150,7 @@ export type Point = { label: string; value: number; outcome: "kept" | "dropped" 
 export type Chart = { title: string; kind: "attempts" | "compare"; unit: string | null; goal: number | null; points: Point[] };
 export type Item = { text: string; state: "todo" | "doing" | "done" | "stuck"; detail: string | null };
 export type Items = { title: string; rows: Item[] };
-export type HistoryLine = { at_ms: number; kind: "started" | "update" | "asked" | "answered" | "message" | "ended"; text: string };
+export type HistoryLine = { at_ms: number; kind: "started" | "step" | "update" | "asked" | "answered" | "message" | "ended"; text: string };
 export type Changes = { files: { path: string; added: number; removed: number; patch: string | null }[]; more: boolean };
 
 /** Job is one piece of work the chat gave a coding session, shown as a card. */
@@ -189,10 +189,30 @@ export type Job = {
     pushed?: boolean | null;
     pull_request?: { url: string; number: number; state: string; title: string } | null;
   } | null;
+  /** step is what was asked last, when that is not the title; earlier is what came before it. */
+  step?: string | null;
+  earlier?: { ask: string; outcome: string | null; at_ms: number }[];
+  /** pull is the work's pull request as GitHub last described it. */
+  pull?: Pull | null;
+  /** closed_at_ms is when nothing was left to follow: merged, closed or dismissed. */
+  closed_at_ms?: number | null;
+  /** since_ms is when the current step began; notice_ids are the endings the chat was told of. */
+  since_ms?: number;
+  notice_ids?: string[];
   notice_id: string | null;
   has_reply: boolean;
   started_at_ms: number;
   ended_at_ms: number | null;
+};
+
+export type Pull = {
+  url: string;
+  number: number;
+  state: string;
+  status?: "merged" | "closed" | "conflicts" | "failing" | "running" | "draft" | "changes" | "review" | "ready" | "behind" | "open";
+  passed?: number;
+  running?: number;
+  failing?: string[];
 };
 
 /** Preview is a pending reply's text so far, numbered by its latest preview event. */
@@ -407,6 +427,8 @@ export const api = {
   cancel: (id: string) => request<object>("POST", `/api/chats/${id}/cancel`),
   /** stopJob ends a job's work at once; its session can be given more later. */
   stopJob: (chatId: string, jobId: string) => request<object>("POST", `/api/chats/${chatId}/jobs/${jobId}/stop`),
+  /** dismissJob puts an ended job's card away until its session is given more. */
+  dismissJob: (chatId: string, jobId: string) => request<{ job: Job }>("POST", `/api/chats/${encodeURIComponent(chatId)}/jobs/${encodeURIComponent(jobId)}/dismiss`),
   /** voice reports whether the server has what dictation and reading aloud need. */
   voice: () => request<{ available: boolean }>("GET", "/api/voice").then((d) => d.available),
   transcribe: async (recording: Blob) => {

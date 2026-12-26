@@ -262,7 +262,10 @@ impl Store {
                     "UPDATE job_messages SET target_job = ?2 WHERE request_id = ?1",
                     rusqlite::params![id, target],
                 )?;
-                super::add_history(&tx, target, "message", &super::line(&text), now)?;
+                // The turn these words began was recorded as a step; they are the same ask.
+                let text = super::line(&text);
+                tx.execute("DELETE FROM job_history WHERE job_id = ?1 AND kind = 'step' AND text = ?2 AND rowid > coalesce((SELECT max(rowid) FROM job_history WHERE job_id = ?1 AND kind = 'ended'), 0)", [target, &text])?;
+                super::add_history(&tx, target, "message", &text, now)?;
             }
         }
         let changed = tx.execute("UPDATE jobs SET state = 'finished', ended_at_ms = ?2 WHERE id = ?1 AND state = 'waiting' AND coalesce(json_extract(question, '$.state'), '') != 'open' AND NOT EXISTS (SELECT 1 FROM job_outbox o WHERE job_id = ?1 AND state = 'pending' AND NOT EXISTS (SELECT 1 FROM job_messages m WHERE m.request_id = o.request_id)) AND NOT EXISTS (SELECT 1 FROM job_runs WHERE job_id = ?1 AND state = 'working')", rusqlite::params![job_id, now])?;

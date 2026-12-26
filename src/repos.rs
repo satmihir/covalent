@@ -402,6 +402,87 @@ pub fn facts(worktree: &Path) -> Value {
     })
 }
 
+/// Pull_request_of is the pull request of the branch a worktree is on. It takes no locks, as a
+/// session may be using git there. Only a pushed branch can have one.
+pub(crate) fn pull_request_of(worktree: &Path) -> Option<Value> {
+    let limit = Duration::from_secs(10);
+    let branch = git(worktree, &["rev-parse", "--abbrev-ref", "HEAD"], limit).ok()?;
+    let remote = format!("refs/remotes/origin/{branch}");
+    if branch == "HEAD"
+        || git(
+            worktree,
+            &["rev-parse", "--verify", "--quiet", &remote],
+            limit,
+        )
+        .is_err()
+    {
+        return None;
+    }
+    read_pull_request(&branch, worktree)
+}
+
+/// Pull_request_at reads a pull request by its address, whether or not its worktree still exists.
+pub(crate) fn pull_request_at(url: &str) -> Option<Value> {
+    read_pull_request(url, &std::env::temp_dir())
+}
+
+fn read_pull_request(which: &str, dir: &Path) -> Option<Value> {
+    let fields = "url,state,number,title,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup";
+    let args = ["pr", "view", which, "--json", fields];
+    let text = run("gh", &args, dir, Duration::from_secs(20)).ok()?;
+    Some(describe_pull_request(&serde_json::from_str(&text).ok()?))
+}
+
+/// Describe_pull_request says in one word how a pull request stands, and counts its checks.
+fn describe_pull_request(pr: &Value) -> Value {
+    // GitHub lists every run of a check; only the latest of each counts.
+    let mut checks: std::collections::BTreeMap<(&str, &str), &Value> = Default::default();
+    for check in pr["statusCheckRollup"].as_array().into_iter().flatten() {
+        let text = |key: &str| check[key].as_str().unwrap_or("");
+        let name = if text("name").is_empty() {
+            text("context")
+        } else {
+            text("name")
+        };
+        let latest = checks.entry((text("workflowName"), name)).or_insert(check);
+        if text("startedAt") >= latest["startedAt"].as_str().unwrap_or("") {
+            *latest = check;
+        }
+    }
+    let (mut passed, mut running, mut failing) = (0, 0, Vec::new());
+    for ((_, name), check) in checks {
+        let text = |key: &str| check[key].as_str().unwrap_or("");
+        let outcome = match (text("state"), text("status")) {
+            ("", "COMPLETED") => text("conclusion"),
+            ("", _) => "PENDING",
+            (state, _) => state,
+        };
+        match outcome {
+            "SUCCESS" | "NEUTRAL" | "SKIPPED" => passed += 1,
+            "PENDING" | "EXPECTED" => running += 1,
+            _ => failing.push(name),
+        }
+    }
+    let text = |key: &str| pr[key].as_str().unwrap_or("");
+    let status = match text("state") {
+        "MERGED" => "merged",
+        "CLOSED" => "closed",
+        _ if text("mergeable") == "CONFLICTING" => "conflicts",
+        _ if !failing.is_empty() => "failing",
+        _ if running > 0 => "running",
+        _ if pr["isDraft"] == true => "draft",
+        _ if text("reviewDecision") == "CHANGES_REQUESTED" => "changes",
+        _ if text("reviewDecision") == "REVIEW_REQUIRED" => "review",
+        _ if matches!(text("mergeStateStatus"), "CLEAN" | "HAS_HOOKS") => "ready",
+        _ if text("mergeStateStatus") == "BEHIND" => "behind",
+        _ => "open",
+    };
+    json!({
+        "url": pr["url"], "number": pr["number"], "title": pr["title"], "state": pr["state"],
+        "status": status, "passed": passed, "running": running, "failing": failing,
+    })
+}
+
 /// A file changed in a job's worktree.
 #[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
@@ -676,6 +757,40 @@ fn untracked_change(worktree: &Path, change: &mut FileChange) -> Result<(), Stri
 #[cfg(test)]
 mod changes_tests {
     use super::*;
+
+    #[test]
+    fn a_pull_request_is_described_by_what_holds_it_up() {
+        let check = |name: &str, conclusion: &str, at: &str| {
+            json!({"name": name, "workflowName": "CI", "startedAt": at, "conclusion": conclusion,
+                "status": if conclusion.is_empty() { "IN_PROGRESS" } else { "COMPLETED" }})
+        };
+        let pr = |merge: &str, checks: Value| {
+            json!({"url": "u", "number": 7, "title": "t", "state": "OPEN", "isDraft": false,
+                "mergeable": "MERGEABLE", "mergeStateStatus": merge, "reviewDecision": "", "statusCheckRollup": checks})
+        };
+        let old = check("macOS", "FAILURE", "2026-01-01T00:00:00Z");
+        let again = check("macOS", "", "2026-01-01T01:00:00Z");
+        let linux = check("Linux", "SUCCESS", "2026-01-01T00:00:00Z");
+        let bench = json!({"context": "bench", "state": "SUCCESS"});
+        let said = describe_pull_request(&pr("BLOCKED", json!([again, old, linux, bench])));
+        assert_eq!(
+            (&said["status"], &said["passed"], &said["running"]),
+            (&json!("running"), &json!(2), &json!(1))
+        );
+        let said = describe_pull_request(&pr("BLOCKED", json!([old, linux])));
+        assert_eq!(
+            (&said["status"], &said["failing"]),
+            (&json!("failing"), &json!(["macOS"]))
+        );
+        assert_eq!(
+            describe_pull_request(&pr("CLEAN", json!([linux])))["status"],
+            "ready"
+        );
+        let mut merged = pr("UNKNOWN", json!([]));
+        merged["state"] = json!("MERGED");
+        assert_eq!(describe_pull_request(&merged)["status"], "merged");
+    }
+
     use std::fs;
 
     fn git_at(dir: &Path, args: &[&str]) {

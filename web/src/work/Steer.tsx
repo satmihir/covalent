@@ -6,11 +6,11 @@ import { steerAttempt } from "./jobParts";
 import type { SteerAttempt } from "./jobParts";
 import "./Steer.css";
 
-export function Steer({ job, onSent }: { job: Job; onSent: (job: Job) => void }) {
+export function Steer({ job, onSent }: { job: Job; onSent: () => void }) {
   return <SteerBody key={`${job.chat_id}/${job.id}`} job={job} onSent={onSent} />;
 }
 
-function SteerBody({ job, onSent }: { job: Job; onSent: (job: Job) => void }) {
+function SteerBody({ job, onSent }: { job: Job; onSent: () => void }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -41,10 +41,10 @@ function SteerBody({ job, onSent }: { job: Job; onSent: (job: Job) => void }) {
     attempt.current = current;
     setBusy(true); setError(null); setSent(false);
     try {
-      const result = await api.messageJob(job.chat_id, job.id, current.requestId, current.text);
+      await api.messageJob(job.chat_id, job.id, current.requestId, current.text);
       attempt.current = null;
       setText(""); setSent(true);
-      onSent(result);
+      onSent();
     } catch (err) {
       setError(describe(err));
     } finally {

@@ -11,6 +11,7 @@ use std::sync::Arc;
 pub(super) fn routes() -> Router<App> {
     Router::new()
         .route("/api/chats/{id}/jobs/{job}/stop", post(stop_job))
+        .route("/api/chats/{id}/jobs/{job}/dismiss", post(dismiss_job))
         .route("/api/jobs", get(all_jobs))
         .route("/api/jobs/{id}", get(job_detail))
         .route("/api/jobs/{id}/changes", get(changes))
@@ -85,6 +86,18 @@ async fn stop_job(
     Path((chat_id, job)): Path<(String, String)>,
 ) -> impl IntoResponse {
     blocking(move || chats.stop_job(&chat_id, &job).map(|()| json!({}))).await
+}
+
+async fn dismiss_job(
+    State(chats): State<Arc<Chats>>,
+    Path((chat_id, job)): Path<(String, String)>,
+) -> impl IntoResponse {
+    blocking(move || {
+        chats
+            .dismiss_job(&chat_id, &job)
+            .map(|job| json!({"job": job}))
+    })
+    .await
 }
 
 #[cfg(test)]

@@ -596,6 +596,15 @@ export function Thread({ chatId, messages, jobs, previews, fileUrl, onOpenFile, 
     if (el && stuck.current) el.scrollTop = el.scrollHeight;
   }, [messages, jobs, previews, chatId, review, blocked]);
 
+  // The composer below grows and shrinks; keep the end in sight for a reader who is at it.
+  useEffect(() => {
+    const el = scroller.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => { if (stuck.current) el.scrollTop = el.scrollHeight; });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
   return (
     <div
       className="thread"

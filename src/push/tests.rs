@@ -36,6 +36,12 @@ fn job() -> Job {
         git: None,
         notice_id: None,
         has_reply: false,
+        step: None,
+        earlier: vec![],
+        notice_ids: vec![],
+        pull: None,
+        closed_at_ms: None,
+        since_ms: now_ms(),
         started_at_ms: now_ms(),
         ended_at_ms: None,
         question: Some(Question {
@@ -65,7 +71,7 @@ fn marked(dir: &std::path::Path, kind: &str, id: &str) -> bool {
     rusqlite::Connection::open(dir.join("push.db"))
         .unwrap()
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sent WHERE kind=?1 AND id=?2)",
+            "SELECT EXISTS(SELECT 1 FROM sent WHERE kind=?1 AND (id=?2 OR id LIKE ?2 || ':%'))",
             [kind, id],
             |r| r.get(0),
         )
@@ -314,6 +320,11 @@ fn ending_payload_is_encrypted_and_honest_on_failure() {
     assert_eq!(payload["options"], json!([]));
     push.saw(&j);
     assert!(fake.seen.recv_timeout(Duration::from_millis(250)).is_err());
+    // The next step of the same job ends too, and that is news of its own.
+    j.state = "finished".into();
+    j.ended_at_ms = Some(now_ms() + 1);
+    push.saw(&j);
+    fake.recv();
 }
 #[test]
 fn muted_and_unsubscribed_events_do_not_arrive_later() {

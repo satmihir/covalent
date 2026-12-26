@@ -1,8 +1,8 @@
-import type { Job, Message } from "./api";
+import type { Job, Message, Pull } from "./api";
 
-/** elapsed says how long a job has run, or ran, to the minute. */
+/** elapsed says how long a job's current step has run, or ran, to the minute. */
 export function elapsed(job: Job, nowMs: number): string {
-  const minutes = Math.floor(Math.max(0, (job.ended_at_ms ?? nowMs) - job.started_at_ms) / 60_000);
+  const minutes = Math.floor(Math.max(0, (job.ended_at_ms ?? nowMs) - (job.since_ms ?? job.started_at_ms)) / 60_000);
   if (minutes < 1) return "under a minute";
   if (minutes < 60) return `${minutes} min`;
   const rest = minutes % 60;
@@ -66,6 +66,41 @@ export function checked(job: Job): string[] {
   return facts;
 }
 
+/** pullOf is a job's pull request: as last read on GitHub, else as seen when a turn ended. */
+export function pullOf(job: Job): Pull | null {
+  return job.pull ?? job.git?.pull_request ?? null;
+}
+
+/** pullText says how a pull request stands, and pullTone how that should look. */
+export function pullText(pull: Pull): string {
+  const failing = pull.failing ?? [];
+  const passed = pull.passed ?? 0;
+  switch (pull.status) {
+    case "conflicts": return "Has merge conflicts";
+    case "failing": return failing.length === 1 ? `Check failed: ${failing[0]}` : `${failing.length} checks failed`;
+    case "running": return `Checks running, ${passed} of ${passed + (pull.running ?? 0)} done`;
+    case "draft": return "Draft";
+    case "changes": return "Changes requested";
+    case "review": return "Waiting for review";
+    case "ready": return passed ? "Checks passed, ready to merge" : "Ready to merge";
+    case "behind": return "Behind its base branch";
+    default: return pull.state === "MERGED" ? "Merged" : pull.state === "CLOSED" ? "Closed without merging" : "Open";
+  }
+}
+
+export function pullTone(pull: Pull): "bad" | "good" | "busy" | "quiet" {
+  if (pull.status === "conflicts" || pull.status === "failing" || pull.status === "changes") return "bad";
+  if (pull.status === "ready" || pull.state === "MERGED") return "good";
+  return pull.status === "running" ? "busy" : "quiet";
+}
+
+/** openJobs are those not over yet, the ones that need the user first, then those at work. */
+export function openJobs(jobs: Job[]): Job[] {
+  const rank = (job: Job) => job.question?.state === "open" ? 0 : job.state === "working" ? 1 : 2;
+  return jobs.filter((job) => job.closed_at_ms == null)
+    .sort((a, b) => rank(a) - rank(b) || (b.since_ms ?? b.started_at_ms) - (a.since_ms ?? a.started_at_ms));
+}
+
 /** latest keeps the newer of two copies of a chat's jobs: a snapshot, and events that arrived
  *  while it was on its way. */
 export function latest(snapshot: Job[], events: Iterable<Job>): Job[] {
@@ -78,7 +113,7 @@ export function upsertJob(jobs: Job[], job: Job): Job[] {
   return jobs.some((j) => j.id === job.id) ? jobs.map((j) => (j.id === job.id ? job : j)) : [...jobs, job];
 }
 
-/** placeJobs puts each job under the reply that started it; one whose reply is not in the
+/** placeJobs puts each job under the reply that last gave it work; one whose reply is not in the
  *  thread goes at the end. A job's notice says nothing its card does not, so it is only shown,
  *  shortened, when the chat has moved on and the card may be out of sight. */
 export function placeJobs(messages: Message[], jobs: Job[]) {
@@ -90,6 +125,8 @@ export function placeJobs(messages: Message[], jobs: Job[]) {
     const start = job.message_id === null ? undefined : at.get(job.message_id);
     if (job.message_id === null || start === undefined) loose.push(job);
     else under.set(job.message_id, [...(under.get(job.message_id) ?? []), job]);
+    // Only the last ending is news; the card has the earlier ones as its steps.
+    for (const id of job.notice_ids ?? []) notices.set(id, { job, hidden: true });
     if (job.notice_id === null) continue;
     const end = at.get(job.notice_id);
     const moved = start !== undefined && end !== undefined && messages.slice(start + 1, end).some((m) => m.role !== "notice");
