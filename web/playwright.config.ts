@@ -91,7 +91,7 @@ export default defineConfig({
     },
     {
       name: "handed-off",
-      testMatch: ["charts", "job-page", "navigation", "reach", "work-page", "handed-off-*", "dictate-outside-chat"].map(name => `**/browser/${name}.spec.ts`),
+      testMatch: ["charts", "job-page", "navigation", "reach", "work-page", "handed-off-*", "iphone-notify", "dictate-outside-chat"].map(name => `**/browser/${name}.spec.ts`),
       use: { viewport: { width: 1280, height: 860 } },
     },
     // Opt-in Linux WebKit coverage complements Chromium bridge simulation.

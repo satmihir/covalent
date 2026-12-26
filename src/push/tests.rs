@@ -545,6 +545,160 @@ async fn a_test_reaches_only_the_device_that_asks_and_says_what_went_wrong() {
     }
     assert_eq!(push.store.list().unwrap().len(), 3);
 }
+/// Fake_apple stands in for Apple's service: `known` is the token it takes, and any other it
+/// answers with `refusal`. It passes on each request's headers and body.
+fn fake_apple(
+    known: &str,
+    refusal: (u16, &'static str),
+) -> (String, mpsc::Receiver<(http::HeaderMap, Value)>) {
+    let known = format!("/3/device/{known}");
+    let (tx, rx) = mpsc::channel();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let host = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            while let Ok((socket, _)) = listener.accept().await {
+                let mut connection = h2::server::handshake(socket).await.unwrap();
+                while let Some(Ok((request, mut respond))) = connection.accept().await {
+                    let (known, tx) = (known.clone(), tx.clone());
+                    // The connection has to be polled on for the body to arrive.
+                    tokio::spawn(async move {
+                        let (parts, mut body) = request.into_parts();
+                        let mut bytes = Vec::new();
+                        while let Some(chunk) = body.data().await {
+                            bytes.extend_from_slice(&chunk.unwrap());
+                        }
+                        let (status, reason) = if parts.uri.path() == known {
+                            (200, "")
+                        } else {
+                            refusal
+                        };
+                        let _ = tx.send((parts.headers, serde_json::from_slice(&bytes).unwrap()));
+                        let response = http::Response::builder().status(status).body(()).unwrap();
+                        let mut stream = respond.send_response(response, false).unwrap();
+                        stream
+                            .send_data(json!({"reason": reason}).to_string().into(), true)
+                            .unwrap();
+                    });
+                }
+            }
+        });
+    });
+    (host, rx)
+}
+/// Apple_pem is a key in the form Apple gives out, which also names its curve inside.
+fn apple_pem() -> String {
+    let der = send::generate_key().unwrap();
+    // The algorithm, then the EC key inside: a version and the private key, then the public key.
+    let (algorithm, private, public) = (&der[3..27], &der[31..68], &der[68..]);
+    let curve = [
+        0xa0, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+    ];
+    let der = [
+        &[0x30, 0x81, 0x93][..],
+        algorithm,
+        &[0x04, 0x79, 0x30, 0x77],
+        private,
+        &curve,
+        public,
+    ]
+    .concat();
+    assert_eq!(der.len(), 150);
+    let text = base64::engine::general_purpose::STANDARD.encode(der);
+    let lines: Vec<_> = text
+        .as_bytes()
+        .chunks(64)
+        .map(|l| std::str::from_utf8(l).unwrap())
+        .collect();
+    format!(
+        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----",
+        lines.join("\n")
+    )
+}
+#[tokio::test]
+async fn the_iphone_app_is_reached_through_apple() {
+    let (known, lost) = ("a1".repeat(32), "b2".repeat(32));
+    // The first host does not know the app's token, as when it came from TestFlight.
+    let (sandbox, first) = fake_apple("none", (400, "BadDeviceToken"));
+    let (production, second) = fake_apple(&known, (410, "Unregistered"));
+    let apple = Apple::new(
+        &apple_pem(),
+        "KEY1234567",
+        "TEAM123456",
+        [sandbox, production],
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let push = Push::with_apple(dir.path().into(), Ok(Arc::new(apple)));
+    let app = routes::<Arc<Push>>().with_state(push.clone());
+    assert_eq!(
+        request(app.clone(), "GET", "/api/push", json!({})).await.1["phone"],
+        true
+    );
+    for body in [
+        json!({"token":"xyz","app":"a.b"}),
+        json!({"token":known}),
+        json!({"token":known,"app":"a/b"}),
+    ] {
+        assert_eq!(
+            request(app.clone(), "POST", "/api/push/phones", body)
+                .await
+                .0,
+            400
+        );
+    }
+    for token in [&known.to_uppercase(), &lost] {
+        let body = json!({"token":token,"app":"local.covalent.app"});
+        assert_eq!(
+            request(app.clone(), "POST", "/api/push/phones", body)
+                .await
+                .0,
+            StatusCode::OK
+        );
+    }
+    let (status, _) = request(
+        app.clone(),
+        "POST",
+        "/api/push/test",
+        json!({"phone":known}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    first.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (headers, body) = second.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(headers["apns-topic"], "local.covalent.app");
+    assert_eq!(headers["apns-push-type"], "alert");
+    let bearer = headers["authorization"]
+        .to_str()
+        .unwrap()
+        .strip_prefix("bearer ")
+        .unwrap();
+    let part = |n: usize| -> Value {
+        let text = bearer.split('.').nth(n).unwrap();
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(text).unwrap()).unwrap()
+    };
+    assert_eq!(
+        (&part(0)["kid"], &part(1)["iss"]),
+        (&json!("KEY1234567"), &json!("TEAM123456"))
+    );
+    assert_eq!(body["aps"]["alert"]["title"], "Covalent can reach you");
+    assert_eq!(body["url"], "/work");
+
+    // A job reaches both phones, and the one that has gone is forgotten.
+    push.saw(&job());
+    let (headers, body) = second.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(headers["apns-collapse-id"], "job123");
+    assert_eq!(body["aps"]["alert"]["body"], "Choose?");
+    assert_eq!(body["url"], "/j/job123");
+    wait_until(|| push.store.phones().unwrap().len() == 1);
+    assert_eq!(push.store.phones().unwrap()[0].token, known);
+}
 #[tokio::test]
 async fn routes_validate_and_persist() {
     let dir = tempfile::tempdir().unwrap();
@@ -557,6 +711,7 @@ async fn routes_validate_and_persist() {
         info["prefs"],
         json!({"question":true,"ended":true,"late":true,"pull":true})
     );
+    assert_eq!(info["phone"], false);
     for value in [
         json!([]),
         json!(null),

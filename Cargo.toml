@@ -21,6 +21,11 @@ futures-util = { version = "0.3", default-features = false, features = ["sink"] 
 base64 = "0.22"
 sha2 = "0.10"
 ring = "0.17"
+# Apple's push service only: h2 is not turned on in reqwest, whose clients stream model replies.
+h2 = "0.4"
+http = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
 png = "0.18"
 rustix = { version = "1", features = ["fs", "process"] }
 

@@ -36,7 +36,7 @@ going, give it more to do, or stop it, without touching a keyboard.
   provider you chose. If you opt in to [MCP tools](#lan-mcp-tools), tool
   metadata and results, including image previews, can also reach the model provider.
   If you turn on notifications, encrypted messages go through your browser's
-  push service.
+  push service. Those for the iPhone app go through Apple, which can read them.
 
 ## Is it for you?
 
@@ -161,6 +161,7 @@ cd web && npm run dev
 | `COVALENT_HOSTS` | none | Extra host names to answer to, separated by commas, such as a Tailscale name. |
 | `COVALENT_MCP_SERVERS` | unset | Comma-separated re:agent MCP server aliases for discovery in regular chat threads. |
 | `COVALENT_GOOGLE_CLIENT_ID`, `COVALENT_GOOGLE_CLIENT_SECRET` | unset | The Google client that [Google account](#google-account) sign-in uses. Set both or neither. |
+| `COVALENT_APNS_KEY`, `COVALENT_APNS_TEAM` | unset | The Apple push key file and team ID that [iPhone notifications](#notifications-on-the-iphone) need. |
 
 An empty `COVALENT_DATA_DIR` uses the default, just like an unset one. Earlier
 versions treated an empty value as the working directory; if you kept chats
@@ -516,9 +517,9 @@ over its estimate, and when its pull request is ready to merge or in trouble.
 **Send a test** sends one to the device you are on; if Covalent says it was sent
 and nothing appears, the device's own settings are hiding it. A job you stop
 does not send a finished notification. The
-page must be reached over HTTPS, or on the machine running Covalent. On an
-iPhone, open Covalent in Safari and add it to the Home Screen first; the native
-iPhone app's own view does not support push.
+page must be reached over HTTPS, or on the machine running Covalent. The
+iPhone app has [notifications of its own](#notifications-on-the-iphone); without
+it, open Covalent in Safari and add it to the Home Screen first.
 
 A notification names the job and gives its question, result, or new time. A
 question notification offers its first two choices as buttons; tapping it opens
@@ -557,11 +558,34 @@ The browser tab's icon, `web/public/favicon.svg`, is the same mark without its
 tails and is kept by hand.
 
 With a free Apple ID the app stops opening after 7 days; run it from Xcode
-again. The parts that need no phone are a Swift package with tests:
+again. A free Apple ID cannot sign an app with notifications either: remove Push
+Notifications under Signing & Capabilities first.
+The parts that need no phone are a Swift package with tests:
 
 ```bash
 cd ios/CovalentVoice && swift test
 ```
+
+### Notifications on the iPhone
+
+The app's notifications are sent by Covalent straight to Apple, which takes them
+only with a key from a paid Apple Developer account. Set it up once:
+
+1. In your [Apple Developer account](https://developer.apple.com/account), under
+   Certificates, Identifiers & Profiles, choose **Keys** and add one with **Apple
+   Push Notifications service (APNs)**, for both sandbox and production and for
+   the whole team. Download it. Apple lets you do that once.
+2. Copy the file to the machine Covalent runs on, readable only by you, and keep
+   its name, `AuthKey_<key ID>.p8`: Covalent reads the key ID from it.
+3. Start Covalent with `COVALENT_APNS_KEY` set to the file's full path and
+   `COVALENT_APNS_TEAM` to your team ID, which the account page shows under
+   Membership details.
+4. Run the app on the iPhone from Xcode with your paid team chosen. In the app,
+   open **Work**, choose **Turn on notifications**, then **Send a test**.
+
+The switches on **Work** are shared by all devices. Tapping a notification opens
+its job. Unlike a browser's, these are not encrypted beyond the connection to
+Apple, so Apple can read the job's title and the line under it.
 
 ## Files
 

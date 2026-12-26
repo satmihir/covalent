@@ -59,13 +59,13 @@ test("a refusal by the browser is explained", async ({ page, server: _ }) => {
   await expect(page.getByText(/blocked|not allowed|browser's settings/i).first()).toBeVisible();
 });
 
-test("where there is no push, the page says how to get it", async ({ page, server: _ }) => {
+test("an iPhone app too old for notifications says how to get them", async ({ page, server: _ }) => {
   await page.addInitScript(() => {
     Object.defineProperty(window, "webkit", { value: { messageHandlers: { covalent: { postMessage() {} } } } });
     delete (window as any).PushManager;
   });
   await page.goto("/work");
-  await expect(page.getByText(/Safari/).first()).toContainText(/Home Screen/);
+  await expect(page.getByText(/Install the current one from Xcode/)).toBeVisible();
   await expect(page.getByRole("button", { name: "Turn on notifications" })).toHaveCount(0);
 });
 

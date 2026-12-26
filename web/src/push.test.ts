@@ -11,7 +11,7 @@ test("the VAPID key is decoded and compared byte for byte", () => {
 });
 
 test("unsupported explanations distinguish native, insecure and other browsers", () => {
-  assert.match(unsupportedMessage(true, "", false), /Safari.*Home Screen/);
+  assert.match(unsupportedMessage(true, "", false), /current one from Xcode/);
   assert.match(unsupportedMessage(false, "iPhone", true), /Safari.*Home Screen/);
   assert.match(unsupportedMessage(false, "Desktop", false), /HTTPS/);
   assert.match(unsupportedMessage(false, "Desktop", true), /Safari.*Home Screen/);

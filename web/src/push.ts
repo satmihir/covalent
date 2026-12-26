@@ -1,7 +1,10 @@
 import { request } from "./api.ts";
+import type { PhoneState } from "./nativeApp";
 
 export type Preferences = { question: boolean; ended: boolean; late: boolean; pull?: boolean };
-export type PushSettings = { key: string; prefs: Preferences };
+export type PushSettings = { key: string; prefs: Preferences;
+  /** phone says whether Covalent has the Apple key that reaches the iPhone app. */
+  phone?: boolean };
 
 /** VAPID's uncompressed point is sent as base64url, not as UTF-8 bytes. */
 export function keyBytes(key: string): Uint8Array<ArrayBuffer> {
@@ -46,8 +49,18 @@ export async function sendTest(): Promise<void> {
   await request("POST", "/api/push/test", { endpoint: subscription.toJSON().endpoint });
 }
 
+/** savePhone tells Covalent how to reach this phone, whose token iOS may have changed. */
+export async function savePhone(phone: PhoneState): Promise<void> {
+  if (phone.state === "on") await request("POST", "/api/push/phones", { token: phone.token, app: phone.app });
+}
+
+export async function testPhone(phone: PhoneState): Promise<void> {
+  if (phone.state === "on") await request("POST", "/api/push/test", { phone: phone.token });
+}
+
 export function unsupportedMessage(native: boolean, userAgent: string, secure: boolean): string {
-  if (native || /iPhone|iPad|iPod/i.test(userAgent) || (/Macintosh/i.test(userAgent) && typeof navigator !== "undefined" && navigator.maxTouchPoints > 1)) {
+  if (native) return "This version of the iPhone app cannot do notifications. Install the current one from Xcode.";
+  if (/iPhone|iPad|iPod/i.test(userAgent) || (/Macintosh/i.test(userAgent) && typeof navigator !== "undefined" && navigator.maxTouchPoints > 1)) {
     return "Open Covalent in Safari and add it to the Home Screen, then turn notifications on there.";
   }
   if (!secure) return "Notifications need Covalent to be opened over HTTPS.";

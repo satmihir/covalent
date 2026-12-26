@@ -1,8 +1,10 @@
 //! Notifications are decided on a private thread, never under a chat or async-runtime lock.
+mod apple;
 mod send;
 mod store;
 
 use crate::jobs::{Job, Left};
+use apple::{Apple, Phone};
 use axum::{
     extract::{rejection::JsonRejection, FromRef, State},
     http::StatusCode,
@@ -18,9 +20,41 @@ use std::{
 };
 use store::{PrefsUpdate, Store};
 
+/// Device is where a notification goes, with the key it is sent with.
+#[derive(Clone)]
+enum Device {
+    Browser(send::Subscription, Vec<u8>),
+    Phone(Phone, Arc<Apple>),
+}
+impl Device {
+    fn address(&self) -> &str {
+        match self {
+            Device::Browser(sub, _) => &sub.endpoint,
+            Device::Phone(phone, _) => &phone.token,
+        }
+    }
+    /// Identity changes when a device signs up again under the same address.
+    fn identity(&self) -> (String, String) {
+        match self {
+            Device::Browser(sub, _) => (sub.keys.p256dh.clone(), sub.keys.auth.clone()),
+            Device::Phone(phone, _) => (phone.token.clone(), String::new()),
+        }
+    }
+    fn deliver(&self, topic: &str, payload: &[u8]) -> Result<send::Outcome, String> {
+        match self {
+            Device::Browser(sub, key) => send::deliver_inner(sub, key, topic, payload),
+            Device::Phone(phone, apple) => apple.deliver(phone, topic, payload),
+        }
+    }
+    fn forget(&self, store: &Store) -> Result<(), String> {
+        match self {
+            Device::Browser(sub, _) => store.remove_matching(sub),
+            Device::Phone(phone, _) => store.remove_phone(&phone.token),
+        }
+    }
+}
 struct Message {
-    sub: send::Subscription,
-    key: Vec<u8>,
+    device: Device,
     topic: String,
     payload: Vec<u8>,
 }
@@ -28,19 +62,33 @@ type Workers = Arc<Mutex<HashMap<String, mpsc::Sender<Message>>>>;
 
 pub struct Push {
     store: Arc<Store>,
+    /// apple is the key for the iPhone app, or why there is none.
+    apple: Result<Arc<Apple>, String>,
     jobs: Option<mpsc::Sender<Job>>,
 }
 impl Push {
     pub fn new(data: PathBuf) -> Arc<Push> {
+        let apple = match Apple::from_env() {
+            Ok(Some(apple)) => Ok(Arc::new(apple)),
+            Ok(None) => Err("Covalent has no Apple push key yet.".to_string()),
+            Err(e) => {
+                eprintln!("Could not set up iPhone notifications: {e}");
+                Err(e)
+            }
+        };
+        Push::with_apple(data, apple)
+    }
+    fn with_apple(data: PathBuf, apple: Result<Arc<Apple>, String>) -> Arc<Push> {
         let store = Arc::new(Store::new(data));
         let (tx, rx) = mpsc::channel();
         let work_store = store.clone();
+        let work_apple = apple.clone().ok();
         let started = std::thread::Builder::new()
             .name("push-decisions".into())
             .spawn(move || {
                 let workers: Workers = Arc::new(Mutex::new(HashMap::new()));
                 for job in rx {
-                    if let Err(e) = decide(&work_store, &workers, &job) {
+                    if let Err(e) = decide(&work_store, work_apple.as_ref(), &workers, &job) {
                         eprintln!("Could not prepare push notification: {e}");
                     }
                 }
@@ -52,7 +100,7 @@ impl Push {
                 None
             }
         };
-        Arc::new(Push { store, jobs })
+        Arc::new(Push { store, apple, jobs })
     }
     pub fn saw(&self, job: &Job) {
         if let Some(sender) = &self.jobs {
@@ -126,12 +174,18 @@ fn cut(text: &str, max_bytes: usize, max_json: usize) -> String {
     }
     format!("{}…", &text[..end])
 }
-fn decide(store: &Arc<Store>, workers: &Workers, job: &Job) -> Result<(), String> {
+fn decide(
+    store: &Arc<Store>,
+    apple: Option<&Arc<Apple>>,
+    workers: &Workers,
+    job: &Job,
+) -> Result<(), String> {
     let active = matches!(job.state.as_str(), "working" | "waiting");
     if active {
         if let Some(q) = job.question.as_ref().filter(|q| q.state == "open") {
             notify(
                 store,
+                apple,
                 workers,
                 job,
                 "question",
@@ -160,7 +214,17 @@ fn decide(store: &Arc<Store>, workers: &Workers, job: &Job) -> Result<(), String
             .unwrap_or(false);
         // A job ends once for each stretch of work, and each ending is news.
         let ending = format!("{}:{}", job.id, job.ended_at_ms.unwrap_or(0));
-        notify(store, workers, job, "ended", &ending, body, vec![], old)?;
+        notify(
+            store,
+            apple,
+            workers,
+            job,
+            "ended",
+            &ending,
+            body,
+            vec![],
+            old,
+        )?;
     }
     // A session at work may be seeing to its pull request already.
     if let Some(pull) = job
@@ -171,13 +235,24 @@ fn decide(store: &Arc<Store>, workers: &Workers, job: &Job) -> Result<(), String
         if let Some(body) = pull_news(pull) {
             let text = |key: &str| pull[key].as_str().unwrap_or("");
             let id = format!("{}@{}:{}", text("url"), text("head"), text("status"));
-            notify(store, workers, job, "pull", &id, &body, vec![], false)?;
+            notify(
+                store,
+                apple,
+                workers,
+                job,
+                "pull",
+                &id,
+                &body,
+                vec![],
+                false,
+            )?;
         }
     }
     if active {
         if let Some(left) = job.left.as_ref().filter(|left| left.slipped) {
             notify(
                 store,
+                apple,
                 workers,
                 job,
                 "late",
@@ -207,6 +282,7 @@ fn pull_news(pull: &Value) -> Option<String> {
 }
 fn notify(
     store: &Arc<Store>,
+    apple: Option<&Arc<Apple>>,
     workers: &Workers,
     job: &Job,
     kind: &str,
@@ -228,23 +304,31 @@ fn notify(
     } {
         return Ok(());
     }
+    let mut devices = Vec::new();
     let subscriptions = store.list()?;
-    if subscriptions.is_empty() {
+    if !subscriptions.is_empty() {
+        let key = store.key()?;
+        let browser = |sub| Device::Browser(sub, key.clone());
+        devices.extend(subscriptions.into_iter().map(browser));
+    }
+    if let Some(apple) = apple {
+        let phone = |phone| Device::Phone(phone, apple.clone());
+        devices.extend(store.phones()?.into_iter().map(phone));
+    }
+    if devices.is_empty() {
         return Ok(());
     }
-    let key = store.key()?;
     let payload = serde_json::to_vec(&json!({"kind":kind,"job":job.id,"title":cut(&job.title, 200, 300),"body":cut(body, 1500, 2200),"url":format!("/j/{}", job.id),"options": options.iter().take(4).map(|s| cut(s, 200, 300)).collect::<Vec<_>>() })).map_err(|e| e.to_string())?;
     // The encrypted record adds 103 bytes. Never exceed the usual 4096 byte service limit.
     if payload.len() > 3993 {
         return Err("Push notification is too large.".into());
     }
-    for sub in subscriptions {
+    for device in devices {
         enqueue(
             workers,
             store,
             Message {
-                sub,
-                key: key.clone(),
+                device,
                 topic: job.id.clone(),
                 payload: payload.clone(),
             },
@@ -253,13 +337,12 @@ fn notify(
     Ok(())
 }
 fn enqueue(workers: &Workers, store: &Arc<Store>, msg: Message) {
-    let endpoint = msg.sub.endpoint.clone();
+    let endpoint = msg.device.address().to_string();
     let mut map = workers.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(sender) = map.get(&endpoint) {
         if sender
             .send(Message {
-                sub: msg.sub.clone(),
-                key: msg.key.clone(),
+                device: msg.device.clone(),
                 topic: msg.topic.clone(),
                 payload: msg.payload.clone(),
             })
@@ -292,23 +375,15 @@ fn enqueue(workers: &Workers, store: &Arc<Store>, msg: Message) {
                         }
                     }
                 };
-                let subscription_keys = (
-                    message.sub.keys.p256dh.clone(),
-                    message.sub.keys.auth.clone(),
-                );
-                if expired.contains(&subscription_keys) {
+                let identity = message.device.identity();
+                if expired.contains(&identity) {
                     continue;
                 }
-                match send::deliver_inner(
-                    &message.sub,
-                    &message.key,
-                    &message.topic,
-                    &message.payload,
-                ) {
+                match message.device.deliver(&message.topic, &message.payload) {
                     Ok(send::Outcome::Delivered) => {}
                     Ok(send::Outcome::Gone) => {
-                        expired.insert(subscription_keys);
-                        if let Err(e) = store.remove_matching(&message.sub) {
+                        expired.insert(identity);
+                        if let Err(e) = message.device.forget(&store) {
                             eprintln!("Could not remove expired push subscription: {e}");
                         }
                     }
@@ -354,11 +429,13 @@ fn object(
         _ => Err(bad("Expected a valid JSON object.")),
     }
 }
-fn info(store: &Store) -> Result<Value, String> {
-    Ok(json!({"key":send::public_key(&store.key()?)?, "prefs":store.prefs()?}))
+fn info(push: &Push) -> Result<Value, String> {
+    Ok(
+        json!({"key":send::public_key(&push.store.key()?)?, "prefs":push.store.prefs()?, "phone":push.apple.is_ok()}),
+    )
 }
 async fn get_push(State(push): State<Arc<Push>>) -> Result<Json<Value>, ApiError> {
-    blocking(move || info(&push.store)).await
+    blocking(move || info(&push)).await
 }
 async fn prefs(
     State(push): State<Arc<Push>>,
@@ -377,8 +454,8 @@ async fn prefs(
         pull: map.get("pull").and_then(Value::as_bool),
     };
     blocking(move || {
-        let prefs = push.store.update_prefs(update)?;
-        Ok(json!({"key":send::public_key(&push.store.key()?)?, "prefs":prefs}))
+        push.store.update_prefs(update)?;
+        info(&push)
     })
     .await
 }
@@ -399,32 +476,72 @@ async fn subscribe(
     })
     .await
 }
+/// Add_phone signs up the iPhone app, which has asked iOS for a device token.
+async fn add_phone(
+    State(push): State<Arc<Push>>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let map = object(body)?;
+    let text = |key: &str| {
+        map.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let phone = Phone {
+        token: text("token").to_ascii_lowercase(),
+        app: text("app"),
+    };
+    phone.validate().map_err(|e| bad(&e))?;
+    blocking(move || {
+        push.store.add_phone(&phone)?;
+        Ok(json!({}))
+    })
+    .await
+}
 /// Test_device sends one notification to the device that asks, and says what came of it.
 async fn test_device(
     State(push): State<Arc<Push>>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let map = object(body)?;
-    let endpoint = map
-        .get("endpoint")
-        .and_then(Value::as_str)
-        .ok_or_else(|| bad("Expected a subscription endpoint."))?
-        .to_string();
+    let text = |key: &str| map.get(key).and_then(Value::as_str).map(str::to_string);
+    let (endpoint, token) = (text("endpoint"), text("phone"));
+    if endpoint.is_none() && token.is_none() {
+        return Err(bad("Expected a subscription endpoint or a phone's token."));
+    }
     let refused = blocking(move || {
-        let Some(sub) = push.store.list()?.into_iter().find(|s| s.endpoint == endpoint) else {
+        let device = match token {
+            Some(token) => {
+                let apple = match &push.apple {
+                    Ok(apple) => apple.clone(),
+                    Err(why) => return Ok(json!(why)),
+                };
+                let mut phones = push.store.phones()?.into_iter();
+                phones
+                    .find(|p| p.token.eq_ignore_ascii_case(&token))
+                    .map(|phone| Device::Phone(phone, apple))
+            }
+            None => {
+                let key = push.store.key()?;
+                let mut subs = push.store.list()?.into_iter();
+                subs.find(|s| Some(&s.endpoint) == endpoint.as_ref())
+                    .map(|sub| Device::Browser(sub, key))
+            }
+        };
+        let Some(device) = device else {
             return Ok(json!("This device is not signed up. Turn notifications on again."));
         };
         let payload = json!({"kind":"test","title":"Covalent can reach you","body":"This is how a notification looks on this device.","url":"/work"});
-        let key = push.store.key()?;
-        Ok(match send::deliver_inner(&sub, &key, "test", payload.to_string().as_bytes()) {
+        Ok(match device.deliver("test", payload.to_string().as_bytes()) {
             Ok(send::Outcome::Delivered) => Value::Null,
             Ok(send::Outcome::Gone) => {
-                push.store.remove_matching(&sub)?;
+                device.forget(&push.store)?;
                 json!("This device's sign-up had expired. Turn notifications on again.")
             }
             Ok(send::Outcome::Failed(e)) | Err(e) => {
                 eprintln!("Push delivery failed: {e}");
-                json!("The browser's notification service did not take it. Try again in a minute.")
+                json!("The notification service did not take it. Covalent's log says why.")
             }
         })
     })
@@ -462,6 +579,7 @@ where
     Router::new()
         .route("/api/push", get(get_push))
         .route("/api/push/prefs", put(prefs))
+        .route("/api/push/phones", post(add_phone))
         .route("/api/push/test", post(test_device))
         .route(
             "/api/push/subscriptions",
