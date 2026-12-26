@@ -10,6 +10,7 @@ mod pull;
 mod steps;
 mod timing;
 pub(crate) use lists::ListedJob;
+pub(crate) use pull::Followed;
 pub use steps::Step;
 mod shown;
 
@@ -52,7 +53,8 @@ pub(crate) const SCHEMA: &str = "
         charts TEXT NOT NULL DEFAULT '[]',
         items TEXT NOT NULL DEFAULT '[]',
         pull TEXT,
-        closed_at_ms INTEGER
+        closed_at_ms INTEGER,
+        pull_since_ms INTEGER
     );
     CREATE INDEX IF NOT EXISTS jobs_by_chat ON jobs(chat_id);
     CREATE UNIQUE INDEX IF NOT EXISTS jobs_working ON jobs(chat_id, seat) WHERE state IN ('working','waiting');
@@ -156,6 +158,9 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     }
     if !lasting("closed_at_ms")? {
         conn.execute_batch("ALTER TABLE jobs ADD COLUMN closed_at_ms INTEGER")?;
+    }
+    if !lasting("pull_since_ms")? {
+        conn.execute_batch("ALTER TABLE jobs ADD COLUMN pull_since_ms INTEGER")?;
     }
     for (name, declaration) in [
         ("steer_run", "TEXT"),

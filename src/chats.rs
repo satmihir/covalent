@@ -2351,16 +2351,23 @@ impl Chats {
         });
     }
 
-    /// Check_job puts what git says about an ended job's branch on its card.
+    /// Check_job puts what git and GitHub say about an ended job's branch on its card. News of
+    /// its pull request waits for git's facts, so they come last.
     fn check_job(&self, id: &str, session_id: &str) {
         let git = self.coding.git(session_id);
-        let job = self.store.lock().unwrap().set_job_git(id, &git);
-        self.show_jobs(job.map(Vec::from_iter));
         let pull = &git["pull_request"];
         if let Some(url) = pull["url"].as_str() {
-            let read = crate::repos::pull_request_at(url);
+            let mut read = crate::repos::pull_request_at(url);
+            for _ in 0..2 {
+                if read.is_none() {
+                    std::thread::sleep(Duration::from_secs(2));
+                    read = crate::repos::pull_request_at(url);
+                }
+            }
             self.show_pull(id, read.as_ref().unwrap_or(pull), None);
         }
+        let job = self.store.lock().unwrap().set_job_git(id, &git);
+        self.show_jobs(job.map(Vec::from_iter));
     }
 
     fn start_watch(&self, chat_id: &str, run: &RunRef) -> bool {
@@ -2428,7 +2435,16 @@ impl Chats {
         match jobs {
             Ok(jobs) => {
                 for job in jobs {
-                    self.push.saw(&job);
+                    // Until the branch of ended work was looked at, what is known of its pull
+                    // request can be from before the last push, and is no news.
+                    if job.pull.is_some() && job.git.is_none() {
+                        self.push.saw(&Job {
+                            pull: None,
+                            ..job.clone()
+                        });
+                    } else {
+                        self.push.saw(&job);
+                    }
                     let _ = self.events.send(Event::Job { job });
                 }
             }

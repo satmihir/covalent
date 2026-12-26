@@ -84,7 +84,10 @@ export function pullText(pull: Pull): string {
     case "review": return "Waiting for review";
     case "ready": return passed ? "Checks passed, ready to merge" : "Ready to merge";
     case "behind": return "Behind its base branch";
-    default: return pull.state === "MERGED" ? "Merged" : pull.state === "CLOSED" ? "Closed without merging" : "Open";
+    default:
+      if (pull.state === "MERGED") return "Merged";
+      if (pull.state === "CLOSED") return "Closed without merging";
+      return pull.passed === 0 && !pull.running && !failing.length ? "Open, no checks yet" : "Open";
   }
 }
 

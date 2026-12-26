@@ -22,9 +22,13 @@ pub(crate) const REPLY: usize = 2000;
 pub(crate) const READ: usize = 12_000;
 
 /// NOTE goes with every message a chat sends to a coding Session, which nobody is watching.
-pub(crate) const NOTE: &str = "This message comes from Covalent, a chat the user may be speaking to from their phone; they are not watching this terminal. Work in this worktree on its own branch and commit your work there. Push and open a pull request only when asked, and never merge. Use job_update as you start and when changing steps; set similar true only when the counted steps take about equally long. Use job_ask only for a choice belonging to the owner where a wrong guess would waste real work; continue independent work or end the turn. Use job_chart for measured figures over attempts or a comparison, and job_items for a list of things being worked through. Use job_finish just before your final reply. Start your final reply with two short plain lines for the chat notice: summarize the work, checks and gaps, then 'Next:' with a concrete next step or question. Put details afterward.";
+pub(crate) const NOTE: &str = "This message comes from Covalent, a chat the user may be speaking to from their phone; they are not watching this terminal. Work in this worktree on its own branch and commit your work there. Push and open a pull request only when asked, and never merge. Covalent watches the pull request itself: open it, then end your turn without waiting for its checks. Do the same when you push to it again. Use job_update as you start and when changing steps; set similar true only when the counted steps take about equally long. Use job_ask only for a choice belonging to the owner where a wrong guess would waste real work; continue independent work or end the turn. Use job_chart for measured figures over attempts or a comparison, and job_items for a list of things being worked through. Use job_finish just before your final reply. Start your final reply with two short plain lines for the chat notice: summarize the work, checks and gaps, then 'Next:' with a concrete next step or question. Put details afterward.";
 
-/// The previous card note remains in saved histories.
+/// UNWATCHED_NOTE went with messages before Covalent followed pull requests. It and the notes
+/// below remain in saved histories.
+const UNWATCHED_NOTE: &str = "This message comes from Covalent, a chat the user may be speaking to from their phone; they are not watching this terminal. Work in this worktree on its own branch and commit your work there. Push and open a pull request only when asked, and never merge. Use job_update as you start and when changing steps; set similar true only when the counted steps take about equally long. Use job_ask only for a choice belonging to the owner where a wrong guess would waste real work; continue independent work or end the turn. Use job_chart for measured figures over attempts or a comparison, and job_items for a list of things being worked through. Use job_finish just before your final reply. Start your final reply with two short plain lines for the chat notice: summarize the work, checks and gaps, then 'Next:' with a concrete next step or question. Put details afterward.";
+
+/// CARD_NOTE went with messages before there were questions and charts.
 const CARD_NOTE: &str =
     "This message comes from Covalent, a chat the user may be speaking to from \
     their phone; they are not watching this terminal. Work in this worktree on its own branch \
@@ -47,6 +51,12 @@ const OLD_NOTE: &str = "This message comes from Covalent, a chat the user may be
 /// VIEW_NOTE goes with a message the user typed in Covalent's live view of this Session, where
 /// they are watching it.
 pub(crate) const VIEW_NOTE: &str =
+    "This message comes from the user, typed in Covalent's live view of this session, \
+    where they are watching your work. Work in this worktree on its own branch and commit your \
+    work there. Push and open a pull request only when the message asks for one, and never \
+    merge. Covalent watches the pull request itself: open it, then end your turn without \
+    waiting for its checks. Do the same when you push to it again.";
+const UNWATCHED_VIEW_NOTE: &str =
     "This message comes from the user, typed in Covalent's live view of this session, \
     where they are watching your work. Work in this worktree on its own branch and commit your \
     work there. Push and open a pull request only when the message asks for one, and never \
@@ -630,12 +640,6 @@ impl Coding {
     }
 
     /// Git reads the worktree of a session once its work ended.
-    /// Pull_request is that of the branch a session's worktree is on now, if GitHub has one.
-    pub(crate) fn pull_request(&self, session_id: &str) -> Option<Value> {
-        let session = self.find(session_id).ok()?;
-        repos::pull_request_of(Path::new(&session.saved.workspace))
-    }
-
     pub(crate) fn git(&self, session_id: &str) -> Value {
         self.find(session_id)
             .map_or(Value::Null, |s| repos::facts(Path::new(&s.saved.workspace)))
@@ -1099,9 +1103,11 @@ fn describe(entry: &EntryView) -> String {
             };
             let said = text(t)
                 .replace(NOTE, "")
+                .replace(UNWATCHED_NOTE, "")
                 .replace(CARD_NOTE, "")
                 .replace(OLD_NOTE, "")
-                .replace(VIEW_NOTE, "");
+                .replace(VIEW_NOTE, "")
+                .replace(UNWATCHED_VIEW_NOTE, "");
             format!("{who}: {}", clip(said.trim_end(), 1500))
         }
         EntryContent::Assistant { .. } => {

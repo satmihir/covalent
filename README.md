@@ -743,8 +743,11 @@ check or conflicts, or got a review that asks for changes.
 
 **Merge** appears on a card once GitHub says its pull request is ready, and asks
 once more before it merges. Covalent checks again first and refuses if there are
-new commits or it is no longer ready. It merges the way the repository does by
-default (merge, squash or rebase).
+new commits or it is no longer ready; while GitHub is still working out whether
+it can be merged, Covalent waits up to 15 seconds for the answer. It merges the
+way the repository does by default (merge, squash or rebase), or another way if
+the repository does not allow that one. The card is over as soon as GitHub took
+the merge. If GitHub refuses, the card stays open and says why.
 
 Sessions can report through `job_update` and `job_finish`, ask with `job_ask`,
 and share charts and lists with `job_chart` and `job_items`.
