@@ -700,6 +700,137 @@ async fn the_iphone_app_is_reached_through_apple() {
     assert_eq!(push.store.phones().unwrap()[0].token, known);
 }
 #[tokio::test]
+async fn the_log_says_what_became_of_each_notification() {
+    let dir = tempfile::tempdir().unwrap();
+    let push = Push::new(dir.path().into());
+    let (taken, gone) = (Fake::new(201, false), Fake::new(410, false));
+    // Nothing listens at the third one's address any more.
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut unreached = Fake::new(201, false).sub.clone();
+    unreached.endpoint = format!("http://{}/private-token", closed.local_addr().unwrap());
+    drop(closed);
+    for sub in [&taken.sub, &gone.sub, &unreached] {
+        push.store.add(sub).unwrap();
+    }
+    push.saw(&job());
+    wait_until(|| push.store.entries().unwrap().len() == 3);
+    let mut j = job();
+    j.id = "muted".into();
+    let off = PrefsUpdate {
+        question: Some(false),
+        ended: None,
+        late: None,
+        pull: None,
+    };
+    push.store.update_prefs(off).unwrap();
+    push.saw(&j);
+    wait_for_decisions(&push, dir.path(), "log-barrier");
+
+    // Another start still has them.
+    drop(push);
+    let push = Push::new(dir.path().into());
+    let app = routes::<Arc<Push>>().with_state(push.clone());
+    let (status, body) = request(app, "GET", "/api/push/log", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let entries = body["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    for entry in entries {
+        assert_eq!(
+            (&entry["kind"], &entry["job"], &entry["body"], &entry["url"]),
+            (
+                &json!("question"),
+                &json!("job123"),
+                &json!("Choose?"),
+                &json!("/j/job123")
+            )
+        );
+        assert_eq!(
+            (&entry["device"], &entry["service"]),
+            (&json!("browser"), &json!("127.0.0.1"))
+        );
+        assert_eq!(entry["accepted"], entry["reason"].is_null());
+    }
+    let reasons: Vec<_> = entries
+        .iter()
+        .filter_map(|e| e["reason"].as_str())
+        .collect();
+    assert_eq!(reasons.len(), 2);
+    assert!(reasons.iter().any(|reason| reason.contains("410")));
+    assert!(reasons.iter().any(|reason| reason.contains("reach")));
+    assert!(!body.to_string().contains("private-token"));
+}
+#[test]
+fn the_log_keeps_the_latest_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path());
+    let entry = |n: i64| store::Entry {
+        at_ms: n,
+        said: json!({"kind":"test","title":"t","body":"b","url":"/work"}),
+        device: "iphone".into(),
+        service: "api.push.apple.com".into(),
+        reason: Some("400 BadDeviceToken".into()),
+    };
+    store.log(&entry(1)).unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("push.db")).unwrap();
+    db.execute("UPDATE log SET id = -1999", []).unwrap();
+    drop(db);
+    for n in 2..5 {
+        store.log(&entry(n)).unwrap();
+    }
+    let entries = store.entries().unwrap();
+    let at: Vec<_> = entries
+        .iter()
+        .map(|e| e["at_ms"].as_i64().unwrap())
+        .collect();
+    assert_eq!(at, [4, 3, 2]);
+    assert!(entries[0]["job"].is_null());
+    assert_eq!(entries[0]["accepted"], false);
+}
+#[test]
+fn failed_checks_are_named() {
+    let news =
+        |failing: Value| pull_news(&json!({"number": 7, "status": "failing", "failing": failing}));
+    assert!(news(json!(["macOS"])).unwrap().contains("macOS"));
+    let several = news(json!(["a", "b", "c", "d", "e", "f"])).unwrap();
+    assert!(
+        several.contains("6 checks: a, b, c, d, e and 1 more"),
+        "{several}"
+    );
+}
+#[tokio::test]
+async fn one_address_can_take_the_place_of_both_of_apples() {
+    let phone = "b2".repeat(32);
+    let (host, seen) = fake_apple("none", (400, "BadDeviceToken"));
+    let apple = Apple::new(
+        &apple_pem(),
+        "KEY1234567",
+        "TEAM123456",
+        [host.clone(), host.clone()],
+    )
+    .unwrap();
+    assert_eq!(apple.elsewhere(), Some(host.as_str()));
+    let dir = tempfile::tempdir().unwrap();
+    let push = Push::with_apple(dir.path().into(), Ok(Arc::new(apple)));
+    let app = routes::<Arc<Push>>().with_state(push.clone());
+    let body = json!({"token":phone,"app":"local.covalent.app"});
+    request(app.clone(), "POST", "/api/push/phones", body).await;
+    request(app, "POST", "/api/push/test", json!({"phone":phone})).await;
+    seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        seen.recv_timeout(Duration::from_millis(200)).is_err(),
+        "asked once"
+    );
+    let entries = push.store.entries().unwrap();
+    assert_eq!(entries.len(), 1);
+    let entry = &entries[0];
+    assert_eq!(
+        (&entry["kind"], &entry["job"], &entry["device"]),
+        (&json!("test"), &Value::Null, &json!("iphone"))
+    );
+    assert!(entry["reason"].as_str().unwrap().contains("BadDeviceToken"));
+    assert!(!entry.to_string().contains(&phone));
+}
+#[tokio::test]
 async fn routes_validate_and_persist() {
     let dir = tempfile::tempdir().unwrap();
     let push = Push::new(dir.path().into());

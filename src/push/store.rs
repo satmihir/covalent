@@ -5,6 +5,7 @@ use super::{
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::{
     fs::OpenOptions,
     path::{Path, PathBuf},
@@ -25,6 +26,21 @@ pub struct PrefsUpdate {
     pub ended: Option<bool>,
     pub late: Option<bool>,
     pub pull: Option<bool>,
+}
+
+/// KEPT is how many entries the log holds; the oldest make room for new ones.
+const KEPT: i64 = 2000;
+
+/// Entry is what became of one notification to one device.
+pub struct Entry {
+    pub at_ms: i64,
+    /// said is the notification itself.
+    pub said: Value,
+    /// device is `browser` or `iphone`.
+    pub device: String,
+    pub service: String,
+    /// reason says why the service did not take it, None if it did.
+    pub reason: Option<String>,
 }
 
 pub struct Store {
@@ -55,7 +71,8 @@ impl Store {
             INSERT OR IGNORE INTO prefs (id,question,ended,late) VALUES (1,1,1,1);
             CREATE TABLE IF NOT EXISTS subscriptions (endpoint TEXT PRIMARY KEY, p256dh TEXT NOT NULL, auth TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS phones (token TEXT PRIMARY KEY, app TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS sent (kind TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(kind,id));").map_err(|e| format!("Could not initialize push database: {e}"))?;
+            CREATE TABLE IF NOT EXISTS sent (kind TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(kind,id));
+            CREATE TABLE IF NOT EXISTS log (id INTEGER PRIMARY KEY AUTOINCREMENT, at_ms INTEGER NOT NULL, kind TEXT NOT NULL, job TEXT, title TEXT NOT NULL, body TEXT NOT NULL, url TEXT NOT NULL, device TEXT NOT NULL, service TEXT NOT NULL, reason TEXT);").map_err(|e| format!("Could not initialize push database: {e}"))?;
         // Databases from before pull requests were followed. Another thread may add it first.
         if db.prepare("SELECT pull FROM prefs").is_err() {
             let added =
@@ -193,6 +210,53 @@ impl Store {
                     token: r.get(0)?,
                     app: r.get(1)?,
                 })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+    /// Log keeps what became of a notification.
+    pub fn log(&self, entry: &Entry) -> Result<(), String> {
+        let text = |key: &str| entry.said[key].as_str().unwrap_or("");
+        let mut db = self.open()?;
+        let tx = db.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO log (at_ms,kind,job,title,body,url,device,service,reason) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                entry.at_ms,
+                text("kind"),
+                entry.said["job"].as_str(),
+                text("title"),
+                text("body"),
+                text("url"),
+                entry.device,
+                entry.service,
+                entry.reason
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM log WHERE id <= (SELECT max(id) FROM log) - ?1",
+            [KEPT],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+    /// Entries lists the log, newest first.
+    pub fn entries(&self) -> Result<Vec<Value>, String> {
+        let db = self.open()?;
+        let mut stmt = db
+            .prepare("SELECT at_ms,kind,job,title,body,url,device,service,reason FROM log ORDER BY id DESC")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                let text = |at: usize| r.get::<_, Option<String>>(at);
+                let reason = text(8)?;
+                Ok(json!({
+                    "at_ms": r.get::<_, i64>(0)?, "kind": text(1)?, "job": text(2)?,
+                    "title": text(3)?, "body": text(4)?, "url": text(5)?, "device": text(6)?,
+                    "service": text(7)?, "accepted": reason.is_none(), "reason": reason,
+                }))
             })
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>()

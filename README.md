@@ -162,6 +162,8 @@ cd web && npm run dev
 | `COVALENT_MCP_SERVERS` | unset | Comma-separated re:agent MCP server aliases for discovery in regular chat threads. |
 | `COVALENT_GOOGLE_CLIENT_ID`, `COVALENT_GOOGLE_CLIENT_SECRET` | unset | The Google client that [Google account](#google-account) sign-in uses. Set both or neither. |
 | `COVALENT_APNS_KEY`, `COVALENT_APNS_TEAM` | unset | The Apple push key file and team ID that [iPhone notifications](#notifications-on-the-iphone) need. |
+| `COVALENT_APNS_HOST` | Apple's own addresses | An address that takes iPhone notifications in Apple's place, such as `http://127.0.0.1:8080`, to try them without Apple. Covalent names it when it starts. |
+| `COVALENT_CHECKS_WAIT` | `120` | Seconds to wait for a pull request's first check before counting it as one [without checks](#coding-sessions). |
 
 An empty `COVALENT_DATA_DIR` uses the default, just like an unset one. Earlier
 versions treated an empty value as the working directory; if you kept chats
@@ -527,6 +529,14 @@ the job. Messages are encrypted and sent through the push service of the
 browser's maker. Covalent keeps subscriptions, preferences and its push key in
 `push.db` in the data folder. Removing that file means turning notifications on
 again on each device.
+
+When one did not reach you, open `/api/push/log` on Covalent's address in a
+browser that is signed in. It lists the latest 2,000 notifications, newest
+first, one entry for each device: when it was sent, its job and words, whether
+it went to a browser or an iPhone, and which service was asked. `accepted` says
+whether that service took it, and if not, `reason` says why in the service's
+words. One that was accepted and never appeared was hidden by the device. One
+that is not in the list was never sent, as when its switch is off.
 
 ### The iPhone app (in progress)
 

@@ -40,16 +40,79 @@ impl Device {
             Device::Phone(phone, _) => (phone.token.clone(), String::new()),
         }
     }
-    fn deliver(&self, topic: &str, payload: &[u8]) -> Result<send::Outcome, String> {
+    fn deliver(&self, topic: &str, payload: &[u8]) -> Answer {
         match self {
-            Device::Browser(sub, key) => send::deliver_inner(sub, key, topic, payload),
+            Device::Browser(sub, key) => {
+                let sent = send::post(sub, key, topic, payload);
+                let gone = sent.as_ref().map(ToString::to_string).unwrap_or_default();
+                Answer::new(&sub.endpoint, sent.map(send::Outcome::of), &gone)
+            }
             Device::Phone(phone, apple) => apple.deliver(phone, topic, payload),
         }
+    }
+    fn kind(&self) -> &'static str {
+        match self {
+            Device::Browser(..) => "browser",
+            Device::Phone(..) => "iphone",
+        }
+    }
+    /// Send delivers a notification, writes what came of it in the log, and forgets a device
+    /// that is not signed up any more.
+    fn send(&self, store: &Store, topic: &str, payload: &[u8]) -> send::Outcome {
+        let answer = self.deliver(topic, payload);
+        if let Some(reason) = &answer.reason {
+            eprintln!("Push delivery failed: {reason}");
+        }
+        let logged = store.log(&store::Entry {
+            at_ms: now_ms(),
+            said: serde_json::from_slice(payload).unwrap_or_default(),
+            device: self.kind().into(),
+            service: answer.service,
+            reason: answer.reason,
+        });
+        if let Err(e) = logged {
+            eprintln!("Could not log a notification: {e}");
+        }
+        if matches!(answer.outcome, send::Outcome::Gone) {
+            if let Err(e) = self.forget(store) {
+                eprintln!("Could not remove expired push subscription: {e}");
+            }
+        }
+        answer.outcome
     }
     fn forget(&self, store: &Store) -> Result<(), String> {
         match self {
             Device::Browser(sub, _) => store.remove_matching(sub),
             Device::Phone(phone, _) => store.remove_phone(&phone.token),
+        }
+    }
+}
+/// Answer is what came of one delivery.
+struct Answer {
+    outcome: send::Outcome,
+    /// service is the host that was asked, which gives nothing of the device's address away.
+    service: String,
+    /// reason says why the service did not take it.
+    reason: Option<String>,
+}
+impl Answer {
+    /// New reads the answer of the service at `url`. `gone` is its word for a device that is
+    /// not signed up any more.
+    fn new(url: &str, sent: Result<send::Outcome, String>, gone: &str) -> Answer {
+        let outcome = sent.unwrap_or_else(send::Outcome::Failed);
+        let host = reqwest::Url::parse(url).ok();
+        Answer {
+            service: host
+                .and_then(|url| url.host_str().map(str::to_owned))
+                .unwrap_or_default(),
+            reason: match &outcome {
+                send::Outcome::Delivered => None,
+                send::Outcome::Gone => {
+                    Some(format!("This device is not signed up any more: {gone}."))
+                }
+                send::Outcome::Failed(why) => Some(why.clone()),
+            },
+            outcome,
         }
     }
 }
@@ -69,7 +132,12 @@ pub struct Push {
 impl Push {
     pub fn new(data: PathBuf) -> Arc<Push> {
         let apple = match Apple::from_env() {
-            Ok(Some(apple)) => Ok(Arc::new(apple)),
+            Ok(Some(apple)) => {
+                if let Some(host) = apple.elsewhere() {
+                    println!("covalent: iPhone notifications go to {host}");
+                }
+                Ok(Arc::new(apple))
+            }
             Ok(None) => Err("Covalent has no Apple push key yet.".to_string()),
             Err(e) => {
                 eprintln!("Could not set up iPhone notifications: {e}");
@@ -265,14 +333,29 @@ fn decide(
     }
     Ok(())
 }
+/// NAMED bounds how many failing checks a notification names.
+const NAMED: usize = 5;
 /// Pull_news is what to tell the owner about a pull request that waits for them.
 fn pull_news(pull: &Value) -> Option<String> {
     let failing: Vec<_> = pull["failing"].as_array().into_iter().flatten().collect();
+    let named = |check: &Value| check.as_str().unwrap_or("unnamed").to_owned();
     let what = match pull["status"].as_str()? {
         "ready" => "is ready to merge.".to_string(),
         "failing" => match failing[..] {
-            [one] => format!("failed a check: {}.", one.as_str().unwrap_or("unnamed")),
-            _ => format!("failed {} checks.", failing.len()),
+            [one] => format!("failed a check: {}.", named(one)),
+            [] => "failed a check.".into(),
+            _ => {
+                let names: Vec<_> = failing.iter().take(NAMED).map(|name| named(name)).collect();
+                let more = match failing.len().saturating_sub(NAMED) {
+                    0 => String::new(),
+                    more => format!(" and {more} more"),
+                };
+                format!(
+                    "failed {} checks: {}{more}.",
+                    failing.len(),
+                    names.join(", ")
+                )
+            }
         },
         "conflicts" => "has merge conflicts.".into(),
         "changes" => "got a review that asks for changes.".into(),
@@ -379,15 +462,11 @@ fn enqueue(workers: &Workers, store: &Arc<Store>, msg: Message) {
                 if expired.contains(&identity) {
                     continue;
                 }
-                match message.device.deliver(&message.topic, &message.payload) {
-                    Ok(send::Outcome::Delivered) => {}
-                    Ok(send::Outcome::Gone) => {
-                        expired.insert(identity);
-                        if let Err(e) = message.device.forget(&store) {
-                            eprintln!("Could not remove expired push subscription: {e}");
-                        }
-                    }
-                    Ok(send::Outcome::Failed(e)) | Err(e) => eprintln!("Push delivery failed: {e}"),
+                let sent = message
+                    .device
+                    .send(&store, &message.topic, &message.payload);
+                if matches!(sent, send::Outcome::Gone) {
+                    expired.insert(identity);
                 }
             }
         });
@@ -533,14 +612,12 @@ async fn test_device(
             return Ok(json!("This device is not signed up. Turn notifications on again."));
         };
         let payload = json!({"kind":"test","title":"Covalent can reach you","body":"This is how a notification looks on this device.","url":"/work"});
-        Ok(match device.deliver("test", payload.to_string().as_bytes()) {
-            Ok(send::Outcome::Delivered) => Value::Null,
-            Ok(send::Outcome::Gone) => {
-                device.forget(&push.store)?;
+        Ok(match device.send(&push.store, "test", payload.to_string().as_bytes()) {
+            send::Outcome::Delivered => Value::Null,
+            send::Outcome::Gone => {
                 json!("This device's sign-up had expired. Turn notifications on again.")
             }
-            Ok(send::Outcome::Failed(e)) | Err(e) => {
-                eprintln!("Push delivery failed: {e}");
+            send::Outcome::Failed(_) => {
                 json!("The notification service did not take it. Covalent's log says why.")
             }
         })
@@ -553,6 +630,10 @@ async fn test_device(
             Json(json!({"error":"not_sent","message":message})),
         )),
     }
+}
+/// Log lists what became of the notifications sent, newest first.
+async fn log(State(push): State<Arc<Push>>) -> Result<Json<Value>, ApiError> {
+    blocking(move || Ok(json!({"entries": push.store.entries()?}))).await
 }
 async fn unsubscribe(
     State(push): State<Arc<Push>>,
@@ -581,6 +662,7 @@ where
         .route("/api/push/prefs", put(prefs))
         .route("/api/push/phones", post(add_phone))
         .route("/api/push/test", post(test_device))
+        .route("/api/push/log", get(log))
         .route(
             "/api/push/subscriptions",
             post(subscribe).delete(unsubscribe),
