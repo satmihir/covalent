@@ -94,6 +94,20 @@ export function pullTone(pull: Pull): "bad" | "good" | "busy" | "quiet" {
   return pull.status === "running" ? "busy" : "quiet";
 }
 
+const resting = (job: Job) => job.state !== "working" && job.state !== "waiting" && job.closed_at_ms == null;
+
+/** mergeable says whether a job's pull request can be merged now, with its session at rest. */
+export function mergeable(job: Job): boolean {
+  return resting(job) && pullOf(job)?.status === "ready";
+}
+
+/** waitsForYou says whether a job goes no further without the user: it asks something, or its
+ *  pull request is ready or in trouble while its session rests. */
+export function waitsForYou(job: Job): boolean {
+  if (job.question?.state === "open") return true;
+  return resting(job) && ["ready", "failing", "conflicts", "changes"].includes(pullOf(job)?.status ?? "");
+}
+
 /** openJobs are those not over yet, the ones that need the user first, then those at work. */
 export function openJobs(jobs: Job[]): Job[] {
   const rank = (job: Job) => job.question?.state === "open" ? 0 : job.state === "working" ? 1 : 2;

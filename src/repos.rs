@@ -426,8 +426,31 @@ pub(crate) fn pull_request_at(url: &str) -> Option<Value> {
     read_pull_request(url, &std::env::temp_dir())
 }
 
+/// Merge_pull_request merges a pull request the way its repository does by default, if its
+/// branch still ends at `head`, the commit that was looked at.
+pub(crate) fn merge_pull_request(url: &str, head: &str) -> Result<(), String> {
+    let repository = url.split("/pull/").next().unwrap_or(url);
+    let dir = std::env::temp_dir();
+    let method = [
+        "repo",
+        "view",
+        repository,
+        "--json",
+        "viewerDefaultMergeMethod",
+    ];
+    let method = run("gh", &method, &dir, Duration::from_secs(20))?;
+    let method = serde_json::from_str::<Value>(&method).unwrap_or_default();
+    let how = match method["viewerDefaultMergeMethod"].as_str() {
+        Some("SQUASH") => "--squash",
+        Some("REBASE") => "--rebase",
+        _ => "--merge",
+    };
+    let args = ["pr", "merge", url, how, "--match-head-commit", head];
+    run("gh", &args, &dir, Duration::from_secs(60)).map(|_| ())
+}
+
 fn read_pull_request(which: &str, dir: &Path) -> Option<Value> {
-    let fields = "url,state,number,title,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup";
+    let fields = "url,state,number,title,headRefOid,baseRefName,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup";
     let args = ["pr", "view", which, "--json", fields];
     let text = run("gh", &args, dir, Duration::from_secs(20)).ok()?;
     Some(describe_pull_request(&serde_json::from_str(&text).ok()?))
@@ -479,6 +502,7 @@ fn describe_pull_request(pr: &Value) -> Value {
     };
     json!({
         "url": pr["url"], "number": pr["number"], "title": pr["title"], "state": pr["state"],
+        "head": pr["headRefOid"], "base": pr["baseRefName"],
         "status": status, "passed": passed, "running": running, "failing": failing,
     })
 }

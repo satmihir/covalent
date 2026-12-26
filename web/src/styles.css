@@ -542,6 +542,18 @@ button {
 .job-pull.busy .job-pull-state::before, .open-job.busy::before { background: var(--accent); }
 .open-job.needs::before { background: var(--needs); }
 
+.job-merge { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin-top: 10px; font-size: 14px; }
+.job-merge button { min-height: 36px; padding: 6px 16px; border: 1px solid var(--border); border-radius: 10px; background: transparent; color: var(--text); font: inherit; }
+.job-merge .job-merge-go { border-color: transparent; background: var(--button); color: var(--button-text); font-weight: 600; }
+.job-merge button:disabled { opacity: .6; cursor: default; }
+.job-merge button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.job-merge p { flex-basis: 100%; margin: 0; }
+.job-chat { font-size: 13px; }
+.job-chat a { color: var(--muted); text-decoration: none; }
+.job-chat a:hover { text-decoration: underline; }
+.job-chat a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.job-steer { margin-top: 12px; }
+
 .job-earlier { margin-top: 10px; font-size: 13px; color: var(--muted); }
 .job-earlier summary { width: fit-content; cursor: pointer; padding: 4px 0; }
 .job-earlier summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }

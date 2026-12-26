@@ -1,6 +1,6 @@
 import { request } from "./api.ts";
 
-export type Preferences = { question: boolean; ended: boolean; late: boolean };
+export type Preferences = { question: boolean; ended: boolean; late: boolean; pull?: boolean };
 export type PushSettings = { key: string; prefs: Preferences };
 
 /** VAPID's uncompressed point is sent as base64url, not as UTF-8 bytes. */
@@ -36,6 +36,14 @@ export async function restoreSubscription(registration: ServiceWorkerRegistratio
     await saveSubscription(subscription);
   }
   return true;
+}
+
+/** sendTest asks for one notification on this device only. */
+export async function sendTest(): Promise<void> {
+  const registration = await navigator.serviceWorker.getRegistration("/");
+  const subscription = await registration?.pushManager.getSubscription();
+  if (!subscription) throw new Error("This device is not signed up. Reload the page and turn notifications on again.");
+  await request("POST", "/api/push/test", { endpoint: subscription.toJSON().endpoint });
 }
 
 export function unsupportedMessage(native: boolean, userAgent: string, secure: boolean): string {

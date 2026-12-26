@@ -1,21 +1,25 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, describe } from "../api";
+import { useLayoutEffect, useRef, useState } from "react";
+import { api, describe, type Job } from "../api";
 import { trimConversationText } from "../confirmation";
 import { ArrowUpIcon, Logo } from "../icons";
 import { Reach } from "../Reach";
-import { nowText, outcome } from "../job";
-import { ChartView } from "./ChartView";
+import { codingReads } from "../codingStatus";
+import { outcome, pullOf, pullText } from "../job";
+import { JobCard } from "../JobCard";
+import { CodingReply, type ReplyRef } from "../Thread";
 import { Dictate, joined } from "./Dictate";
 import { useJobs } from "./jobs";
 import { Nav } from "./Nav";
 import { navigate } from "./navigate";
-import { Question } from "./Question";
-import { Progress, TimeLeft } from "./TimeLeft";
-import { groups, heading, intro } from "./work";
+import { groups, heading } from "./work";
 import "./work.css";
 
 // The route unmounts while viewing a job; keep the reader's place when they return.
 let workScrollTop = 0;
+const reads = codingReads(() => localStorage);
+const viewed = (id: string) => reads.record(id);
+/** RECENT is how much finished work is listed before "Show all". */
+const RECENT = 6;
 
 export function WorkPage() {
   const { jobs, loaded, error } = useJobs();
@@ -26,16 +30,11 @@ export function WorkPage() {
     element.scrollTop = workScrollTop;
     return () => { workScrollTop = element.scrollTop; };
   }, [loaded]);
-  const { questions, running, done } = groups(jobs);
-  const knownTime = running.length === 1 && running[0].left ? running[0] : null;
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    if (!knownTime) return;
-    setNow(Date.now());
-    const timer = window.setInterval(() => setNow(Date.now()), 2_000);
-    return () => window.clearInterval(timer);
-  }, [knownTime?.id, knownTime?.left]);
-  const sentence = knownTime ? intro(knownTime, now) : null;
+  const { waiting, running, open, done } = groups(jobs);
+  const [allDone, setAllDone] = useState(false);
+  const [reply, setReply] = useState<ReplyRef | null>(null);
+  const cards = (list: Job[]) => list.map(job => <JobCard key={job.id} job={job} away
+    onOpenReply={job => job.notice_id && setReply({ id: job.notice_id, chat_id: job.chat_id })} />);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
@@ -90,38 +89,33 @@ export function WorkPage() {
       {error && <p role="alert">Could not refresh work: {error} <button type="button" onClick={() => window.location.reload()}>Retry</button></p>}
       <div className="work-layout">
         <div className="work-main">
-          <h1>{heading(questions.length)}</h1>
-          {sentence && <p className="work-intro" dir="auto">{sentence}</p>}
+          <h1>{heading(waiting.length)}</h1>
           {jobs.length === 0 && <p className="work-intro">Jobs you start in chat will appear here. <a href="/">Go to chat</a></p>}
-          <div className="work-questions">{questions.map(job => <article className="work-question-card" key={job.id}>
-            <div className="work-question-content">
-              <div className="work-card-header"><span className="work-card-title" dir="auto" title={job.title}>{job.title}</span><a href={`/j/${encodeURIComponent(job.id)}`}>See the work</a></div>
-              <Question job={job} />
-            </div>
-            {job.charts?.[0] && <div className="work-card-chart"><div dir="auto">{job.charts[0].title}</div><ChartView chart={job.charts[0]} size="small" /></div>}
-          </article>)}</div>
+          {waiting.length > 0 && <div className="work-cards">{cards(waiting)}</div>}
+          {running.length > 0 && <section aria-labelledby="work-running"><h2 id="work-running">Running now</h2><div className="work-cards">{cards(running)}</div></section>}
+          {open.length > 0 && <section aria-labelledby="work-open"><h2 id="work-open">Still open</h2><div className="work-cards">{cards(open)}</div></section>}
         </div>
         <aside className="work-aside">
-          <section aria-labelledby="work-running"><h2 id="work-running">Running now</h2>
-            {running.length === 0 && <p className="work-empty">No jobs running.</p>}
-            {running.map(job => <div className="work-row" key={job.id}>
-              <a className="work-job-link" href={`/j/${encodeURIComponent(job.id)}`} dir="auto">{job.title}</a>
-              <div className="work-detail" dir="auto">{nowText(job)}</div><TimeLeft job={job} /><Progress job={job} />
-            </div>)}
-          </section>
           <section aria-labelledby="work-done"><h2 id="work-done">Done</h2>
-            {done.length === 0 && <p className="work-empty">No finished jobs yet.</p>}
-            {done.map(job => <div className="work-row" key={job.id}>
-              <a className="work-job-link" href={`/j/${encodeURIComponent(job.id)}`} dir="auto">{job.title}</a>
-              {job.state !== "finished" && <div className="work-ended">{job.state === "stopped" ? "Stopped" : job.state === "failed" ? "Failed" : "Lost"}</div>}
-              <div className="work-detail" dir="auto">{outcome(job)}</div>
-            </div>)}
+            {done.length === 0 && <p className="work-empty">Work is done when its pull request is merged, or when you dismiss it.</p>}
+            {(allDone ? done : done.slice(0, RECENT)).map(job => {
+              const pull = pullOf(job);
+              return <div className="work-row" key={job.id}>
+                <a className="work-job-link" href={`/j/${encodeURIComponent(job.id)}`} dir="auto">{job.title}</a>
+                {job.state !== "finished" && <div className="work-ended">{job.state === "stopped" ? "Stopped" : job.state === "failed" ? "Failed" : "Lost"}</div>}
+                {pull && <div className="work-ended">Pull request {pull.number}: {pullText(pull)}</div>}
+                <div className="work-detail" dir="auto">{outcome(job)}</div>
+              </div>;
+            })}
+            {done.length > RECENT && <button type="button" className="work-more" aria-expanded={allDone} onClick={() => setAllDone(!allDone)}>{allDone ? "Show fewer" : `Show all ${done.length}`}</button>}
           </section>
+          <div className="work-reach"><Reach /></div>
         </aside>
       </div>
     </>}
-    <div className="work-below"><div className="work-reach"><Reach /></div></div>
+    {!loaded && error && <div className="work-reach"><Reach /></div>}
     </div>
+    {reply && <CodingReply notice={reply} onViewed={viewed} onClose={() => setReply(null)} />}
     <div className="work-compose-dock"><form className="work-compose" onSubmit={event => { event.preventDefault(); void send(); }}>
       {sendError && <p className="work-compose-error" role="alert">{sendError}</p>}
       <div className="work-compose-field">

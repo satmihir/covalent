@@ -3,6 +3,7 @@ import type { CSSProperties } from "react";
 import { api, ApiError, describe } from "../api";
 import type { HistoryLine, Job } from "../api";
 import { PullLine } from "../JobCard";
+import { Merge } from "../Merge";
 import { checked, nowText, outcome, stateText } from "../job";
 import { ChartView } from "./ChartView";
 import { Code } from "./Code";
@@ -139,6 +140,7 @@ function JobPageBody({ id }: { id: string }) {
           {active && <p className="jobpage-doing" dir="auto">{nowText(job)}</p>}
           <Progress job={job} />
           <PullLine job={job} />
+          <Merge job={job} />
         </header>
         {job.question && job.question.state !== "withdrawn" && <div className="jobpage-question"><Question job={job} /></div>}
         {!active && <section className="jobpage-outcome">{job.state === "finished" && <h2>Result</h2>}<p dir="auto">{outcome(job)}</p>

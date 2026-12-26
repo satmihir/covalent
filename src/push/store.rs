@@ -13,12 +13,15 @@ pub struct Prefs {
     pub question: bool,
     pub ended: bool,
     pub late: bool,
+    /// pull is about a job's pull request: it needs something, or is ready to merge.
+    pub pull: bool,
 }
 #[derive(Default, Deserialize)]
 pub struct PrefsUpdate {
     pub question: Option<bool>,
     pub ended: Option<bool>,
     pub late: Option<bool>,
+    pub pull: Option<bool>,
 }
 
 pub struct Store {
@@ -45,10 +48,18 @@ impl Store {
         db.busy_timeout(Duration::from_secs(10))
             .map_err(|e| e.to_string())?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS identity (id INTEGER PRIMARY KEY CHECK(id=1), key BLOB NOT NULL);
-            CREATE TABLE IF NOT EXISTS prefs (id INTEGER PRIMARY KEY CHECK(id=1), question INTEGER NOT NULL, ended INTEGER NOT NULL, late INTEGER NOT NULL);
-            INSERT OR IGNORE INTO prefs VALUES (1,1,1,1);
+            CREATE TABLE IF NOT EXISTS prefs (id INTEGER PRIMARY KEY CHECK(id=1), question INTEGER NOT NULL, ended INTEGER NOT NULL, late INTEGER NOT NULL, pull INTEGER NOT NULL DEFAULT 1);
+            INSERT OR IGNORE INTO prefs (id,question,ended,late) VALUES (1,1,1,1);
             CREATE TABLE IF NOT EXISTS subscriptions (endpoint TEXT PRIMARY KEY, p256dh TEXT NOT NULL, auth TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS sent (kind TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(kind,id));").map_err(|e| format!("Could not initialize push database: {e}"))?;
+        // Databases from before pull requests were followed. Another thread may add it first.
+        if db.prepare("SELECT pull FROM prefs").is_err() {
+            let added =
+                db.execute_batch("ALTER TABLE prefs ADD COLUMN pull INTEGER NOT NULL DEFAULT 1");
+            if db.prepare("SELECT pull FROM prefs").is_err() {
+                added.map_err(|e| format!("Could not upgrade push database: {e}"))?;
+            }
+        }
         Ok(db)
     }
     pub fn key(&self) -> Result<Vec<u8>, String> {
@@ -75,13 +86,14 @@ impl Store {
     pub fn prefs(&self) -> Result<Prefs, String> {
         self.open()?
             .query_row(
-                "SELECT question,ended,late FROM prefs WHERE id=1",
+                "SELECT question,ended,late,pull FROM prefs WHERE id=1",
                 [],
                 |r| {
                     Ok(Prefs {
                         question: r.get(0)?,
                         ended: r.get(1)?,
                         late: r.get(2)?,
+                        pull: r.get(3)?,
                     })
                 },
             )
@@ -92,16 +104,17 @@ impl Store {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
-        tx.execute("UPDATE prefs SET question=COALESCE(?1,question), ended=COALESCE(?2,ended), late=COALESCE(?3,late) WHERE id=1", params![update.question, update.ended, update.late]).map_err(|e| e.to_string())?;
+        tx.execute("UPDATE prefs SET question=COALESCE(?1,question), ended=COALESCE(?2,ended), late=COALESCE(?3,late), pull=COALESCE(?4,pull) WHERE id=1", params![update.question, update.ended, update.late, update.pull]).map_err(|e| e.to_string())?;
         let prefs = tx
             .query_row(
-                "SELECT question,ended,late FROM prefs WHERE id=1",
+                "SELECT question,ended,late,pull FROM prefs WHERE id=1",
                 [],
                 |r| {
                     Ok(Prefs {
                         question: r.get(0)?,
                         ended: r.get(1)?,
                         late: r.get(2)?,
+                        pull: r.get(3)?,
                     })
                 },
             )
@@ -165,6 +178,21 @@ mod tests {
     use super::*;
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     #[test]
+    fn older_preferences_are_kept_and_gain_pull_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = Connection::open(dir.path().join("push.db")).unwrap();
+        old.execute_batch("CREATE TABLE prefs (id INTEGER PRIMARY KEY CHECK(id=1), question INTEGER NOT NULL, ended INTEGER NOT NULL, late INTEGER NOT NULL); INSERT INTO prefs VALUES (1,1,0,1);").unwrap();
+        let store = Store::new(dir.path());
+        let prefs = store.prefs().unwrap();
+        assert_eq!((prefs.ended, prefs.pull), (false, true));
+        let update = PrefsUpdate {
+            pull: Some(false),
+            ..Default::default()
+        };
+        assert!(!store.update_prefs(update).unwrap().pull);
+        assert!(!store.prefs().unwrap().pull);
+    }
+    #[test]
     fn durable_and_concurrent() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_path_buf();
@@ -195,7 +223,8 @@ mod tests {
             Prefs {
                 question: true,
                 ended: true,
-                late: true
+                late: true,
+                pull: true
             }
         );
         store

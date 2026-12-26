@@ -213,6 +213,9 @@ export type Pull = {
   passed?: number;
   running?: number;
   failing?: string[];
+  /** head is the commit it ends at, and base the branch it goes into. */
+  head?: string | null;
+  base?: string | null;
 };
 
 /** Preview is a pending reply's text so far, numbered by its latest preview event. */
@@ -429,6 +432,8 @@ export const api = {
   stopJob: (chatId: string, jobId: string) => request<object>("POST", `/api/chats/${chatId}/jobs/${jobId}/stop`),
   /** dismissJob puts an ended job's card away until its session is given more. */
   dismissJob: (chatId: string, jobId: string) => request<{ job: Job }>("POST", `/api/chats/${encodeURIComponent(chatId)}/jobs/${encodeURIComponent(jobId)}/dismiss`),
+  /** mergeJob merges a job's pull request if it still ends at `head` and is ready. */
+  mergeJob: (chatId: string, jobId: string, head: string) => request<{ job: Job }>("POST", `/api/chats/${encodeURIComponent(chatId)}/jobs/${encodeURIComponent(jobId)}/merge`, { head }),
   /** voice reports whether the server has what dictation and reading aloud need. */
   voice: () => request<{ available: boolean }>("GET", "/api/voice").then((d) => d.available),
   transcribe: async (recording: Blob) => {

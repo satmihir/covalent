@@ -153,7 +153,7 @@ impl Fake {
                     .unwrap()
                     .to_ascii_lowercase();
                 assert!(headers.contains("content-encoding: aes128gcm"));
-                assert!(headers.contains("topic: job123"));
+                assert!(headers.contains("topic: job123") || headers.contains("topic: test"));
                 let length: usize = headers
                     .lines()
                     .find_map(|s| s.strip_prefix("content-length: "))
@@ -327,6 +327,41 @@ fn ending_payload_is_encrypted_and_honest_on_failure() {
     fake.recv();
 }
 #[test]
+fn a_pull_request_is_news_once_for_each_commit_and_state_when_the_session_rests() {
+    let dir = tempfile::tempdir().unwrap();
+    let push = Push::new(dir.path().into());
+    let fake = Fake::new(201, false);
+    push.store.add(&fake.sub).unwrap();
+    let pull = |head: &str, status: &str| {
+        Some(json!({"url":"u","number":7,"head":head,"status":status,"failing":["macOS"]}))
+    };
+    let mut j = job();
+    j.question = None;
+    let silent = |push: &Push, j: &Job| {
+        push.saw(j);
+        assert!(fake.seen.recv_timeout(Duration::from_millis(250)).is_err());
+    };
+    // The session is at work, perhaps on this very failure.
+    j.pull = pull("a", "failing");
+    silent(&push, &j);
+    j.state = "finished".into();
+    j.ended_at_ms = Some(now_ms() - 3_600_001);
+    push.saw(&j);
+    let payload = fake.recv();
+    assert_eq!(payload["kind"], "pull");
+    assert_eq!(payload["body"], "Pull request 7 failed a check: macOS.");
+    silent(&push, &j);
+    j.pull = pull("b", "running");
+    silent(&push, &j);
+    j.pull = pull("b", "ready");
+    push.saw(&j);
+    fake.recv();
+    silent(&push, &j);
+    j.closed_at_ms = Some(now_ms());
+    j.pull = pull("c", "ready");
+    silent(&push, &j);
+}
+#[test]
 fn muted_and_unsubscribed_events_do_not_arrive_later() {
     let dir = tempfile::tempdir().unwrap();
     let push = Push::new(dir.path().into());
@@ -479,6 +514,38 @@ async fn request(app: Router, method: &str, path: &str, value: Value) -> (Status
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 #[tokio::test]
+async fn a_test_reaches_only_the_device_that_asks_and_says_what_went_wrong() {
+    let dir = tempfile::tempdir().unwrap();
+    let push = Push::new(dir.path().into());
+    let app = routes::<Arc<Push>>().with_state(push.clone());
+    let (asking, other) = (Fake::new(201, false), Fake::new(201, false));
+    let (gone, broken) = (Fake::new(410, false), Fake::new(500, false));
+    for fake in [&asking, &other, &gone, &broken] {
+        push.store.add(&fake.sub).unwrap();
+    }
+    let test = |endpoint: &str| {
+        request(
+            app.clone(),
+            "POST",
+            "/api/push/test",
+            json!({"endpoint": endpoint}),
+        )
+    };
+    assert_eq!(test(&asking.sub.endpoint).await.0, StatusCode::OK);
+    assert_eq!(asking.recv()["kind"], "test");
+    assert!(other.seen.try_recv().is_err());
+    for (endpoint, says) in [
+        (gone.sub.endpoint.as_str(), "expired"),
+        (broken.sub.endpoint.as_str(), "did not take it"),
+        ("https://example.com/unknown", "not signed up"),
+    ] {
+        let (status, body) = test(endpoint).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(body["message"].as_str().unwrap().contains(says), "{body}");
+    }
+    assert_eq!(push.store.list().unwrap().len(), 3);
+}
+#[tokio::test]
 async fn routes_validate_and_persist() {
     let dir = tempfile::tempdir().unwrap();
     let push = Push::new(dir.path().into());
@@ -488,7 +555,7 @@ async fn routes_validate_and_persist() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         info["prefs"],
-        json!({"question":true,"ended":true,"late":true})
+        json!({"question":true,"ended":true,"late":true,"pull":true})
     );
     for value in [
         json!([]),
