@@ -153,6 +153,10 @@ export type Items = { title: string; rows: Item[] };
 export type HistoryLine = { at_ms: number; kind: "started" | "step" | "update" | "asked" | "answered" | "message" | "ended"; text: string };
 export type Changes = { files: { path: string; added: number; removed: number; patch: string | null }[]; more: boolean };
 
+/** Pointer stands under a reply that passed something on to a job with its card in another chat.
+ *  title is the job's. */
+export type Pointer = { message_id: string; job_id: string; title: string };
+
 /** Job is one piece of work the chat gave a coding session, shown as a card. */
 export type Job = {
   id: string;
@@ -248,6 +252,7 @@ export type ServerEvent =
   | { type: "deleted"; chat_id: string }
   | { type: "coding_status" }
   | { type: "job"; job: Job }
+  | { type: "pointer"; chat_id: string; pointer: Pointer }
   /** memory says the pinned facts changed. */
   | { type: "memory" }
   /** connections says the servers chats can have changed. */
@@ -351,7 +356,7 @@ export const api = {
     request<{ job: Job }>("POST", `/api/chats/${encodeURIComponent(chatId)}/jobs/${encodeURIComponent(jobId)}/messages`, { request_id: requestId, text }).then((d) => d.job),
   chats: () => request<{ chats: Chat[]; mcp_servers?: string[]; mcp_opt_in?: string[] }>("GET", "/api/chats"),
   chat: (id: string) =>
-    request<{ chat: Chat; messages: Message[]; previews: Record<string, Preview>; jobs?: Job[] }>("GET", `/api/chats/${id}`),
+    request<{ chat: Chat; messages: Message[]; previews: Record<string, Preview>; jobs?: Job[]; pointers?: Pointer[] }>("GET", `/api/chats/${id}`),
   mcpConsent: (id: string, signal: AbortSignal) =>
     request<unknown>("GET", `/api/chats/${encodeURIComponent(id)}/mcp-consent`, undefined, { signal, cache: "no-store" }),
   mcpDecide: (id: string, decision: McpDecisionRequest, signal: AbortSignal) =>
@@ -407,6 +412,9 @@ export const api = {
       attachments,
       ...(confirmationId !== undefined ? { confirmation_id: confirmationId } : {}),
     }).then((d) => d.messages),
+  /** sendNewWork posts what was typed in Work's box: work of its own, for a new session. */
+  sendNewWork: (id: string, requestId: string, text: string) =>
+    request<{ messages: Message[] }>("POST", `/api/chats/${id}/messages`, { request_id: requestId, text, new_work: true }).then((d) => d.messages),
   respond: (chatId: string, widgetId: string, requestId: string, value: ConfirmationValue) =>
     request<{ messages: Message[]; response_request_id: string }>("POST", `/api/chats/${encodeURIComponent(chatId)}/widgets/${encodeURIComponent(widgetId)}/responses`, {
       request_id: requestId,

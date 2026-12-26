@@ -23,7 +23,7 @@ function read() {
   reading = true;
   changes = [];
   void api.jobs().then(jobs => {
-    state = reconcile(jobs, changes);
+    state = reconcile(jobs, changes, state.archived);
     publish(true, null);
   }, error => {
     publish(view.loaded, describe(error));
@@ -45,7 +45,15 @@ function onEvent(event: ServerEvent) {
     const unknown = !state.jobs.some(j => j.chat_id === event.job.chat_id) && !state.archived.has(event.job.chat_id);
     change(event);
     if (unknown) read();
-  } else if (event.type === "title" || event.type === "archived" || event.type === "deleted") change(event);
+  } else if (event.type === "pointer") {
+    // Work of an archived chat comes back into sight when another chat gives it more to do.
+    if (!state.jobs.some(j => j.id === event.pointer.job_id)) read();
+  } else if (event.type === "title") change(event);
+  else if (event.type === "archived" || event.type === "deleted") {
+    // Which jobs stay in sight depends on the other chats too, so the server says.
+    change(event);
+    read();
+  }
 }
 
 function start() {

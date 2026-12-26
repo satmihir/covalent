@@ -470,6 +470,12 @@ button {
   text-decoration: none;
 }
 
+/* A reply that gave work of another chat more to do says where it went. */
+.job-pointer { margin: -12px 0 28px; font-size: 14px; overflow-wrap: anywhere; }
+.job-pointer a { color: var(--accent); font-weight: 600; text-decoration: none; }
+.job-pointer a:hover { text-decoration: underline; }
+.job-pointer a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 4px; }
+
 .job-work-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .job-error { color: var(--danger); }
 

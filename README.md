@@ -704,16 +704,26 @@ without the chat asking the session anything, and after a restart. A session
 that never reports, or was started before the job tools existed, still shows
 its latest tool call and the first lines of its final reply.
 
-A card belongs to its session and lasts as long as the work does. Whatever you
-ask of the session next, such as opening a pull request or watching it, goes on
-in the same card, which moves under the reply that asked for it. It keeps its
+A session has one card, which lasts as long as the work does. Whatever you
+ask of the session next, such as opening a pull request or fixing a check, goes
+on in the same card, which moves under the reply that asked for it. It keeps its
 title, says what the current step is, and folds the earlier steps and their
-results. Once there is a pull request, Covalent reads it from GitHub with `gh`
-every minute or so, whether or not the session is working, and the card says how
-it stands: checks running or failed, ready to merge, merged. A card is over when
-its pull request is merged or closed, or when you press **Dismiss**; more work in
-its session brings it back. Until then it is listed above the message box
-whenever the card itself is out of sight.
+results. You can also ask from another chat: the card stays in the chat it began
+in, how the work ends is told there, and the reply that passed it on has a link,
+**Passed on to** and the job's title. A card is over when its pull request is
+merged or closed, or when you press **Dismiss**; more work in its session brings
+it back. Until then it is listed above the message box whenever the card itself
+is out of sight. Cards that an older version gave one session in several chats
+become one when Covalent starts, in the chat of the first, with the steps of all.
+
+Covalent watches pull requests itself, so no session has to stay up for them.
+It reads each from GitHub with `gh` about twice a minute, whether or not the
+session is working and also after a restart, and the card says how it stands:
+checks running or failed, ready to merge, merged. You are notified when it is
+ready or a check failed, and again for each new commit. GitHub shows checks only
+some seconds after a push, so a pull request is not called ready before its
+checks have started and passed. If two minutes go by without any, Covalent
+counts it as one without checks.
 
 A job can ask when a choice is yours. Answer with a button on its card, on
 **Work**, on the job's own page, or from a notification; you can also choose
@@ -735,11 +745,14 @@ states, as the session reports them.
 history, and **Show code** for changes in its worktree. The field **Steer it,
 or ask why** sends the session a message; if the job has ended, the message
 starts its next step. **Work** shows
-the same cards from all unarchived chats: first what needs you, then what is
+the same cards from all unarchived chats, and those of an archived chat that
+another chat gave more to do: first what needs you, then what is
 running, then what is still open, with finished work beside them. You can answer,
 steer, stop, merge and dismiss there. A job needs you when it asks something, or
 when its session is at rest and its pull request is ready to merge, has a failed
-check or conflicts, or got a review that asks for changes.
+check or conflicts, or got a review that asks for changes. What you type under
+**What else needs doing?** is new work: the first reply to it cannot give it to
+a session that is there already.
 
 **Merge** appears on a card once GitHub says its pull request is ready, and asks
 once more before it merges. Covalent checks again first and refuses if there are
@@ -757,16 +770,16 @@ directly: `session_send` for more instructions or an answer, `session_ask` for
 a question to the agent, and `session_status` or `session_read` for progress
 and history. There is no new read-back, permission request or
 `show_confirmation`; the session keeps its existing settings. The chat only
-clarifies the target if it is ambiguous. A message from the chat that gave a
-session its work reaches it mid-turn, once its current tool calls finish; one
-from another chat waits for that turn to end. The chat stops a session only
-when you ask, and then at once. A re:agent session's request to work in
-another folder is answered in its [live view](#watching-a-reagent-session-live),
+clarifies the target if it is ambiguous. A message reaches a working session
+mid-turn, once its current tool calls finish, whichever chat it comes from. The
+chat stops a session only when you ask, and then at once. A re:agent session's
+request to work in another folder is answered in its [live view](#watching-a-reagent-session-live),
 not through `show_confirmation`.
 
 Instructions and tool declarations are saved when a chat opens, so existing
 chats keep their old behavior: one from before cards still asks before starting
-and stopping work, though its work gets cards too. A new chat can target an
+and stopping work, though its work gets cards too, and one from before Covalent
+watched pull requests may still ask a session to. A new chat can target an
 existing coding session.
 
 Besides `reagent_settings`, the chat has `repo_find` and `repo_clone` (through
@@ -786,10 +799,10 @@ and sent to once the terminal no longer has them open; the first message hands
 them to reactor.
 
 A session's process exits after ten minutes with nothing to do; the next message or question
-starts it again. When a coding turn ends, the chat that issued that particular
-turn records a short notice (stopped turns are silent). The thread shows it only
-where no card does, or as a line pointing back to the card once the chat has
-moved on. Agents are asked to lead
+starts it again. When a coding turn ends, the chat that has the session's card
+records a short notice, whichever chat asked for the turn (stopped
+turns are silent). The thread shows it only where no card does, or as a line
+pointing back to the card once the chat has moved on. Agents are asked to lead
 with a summary of changes and checks, then a `Next:` line suggesting one step
 or asking for a decision. The notice excerpts that report; it doesn't verify
 success. The chat may briefly mention it after a later answer if relevant.

@@ -18,6 +18,8 @@ test("job calls use the API's paths and unwrap the promised responses", async ()
     assert.equal((await api.answerJob("chat", "one", "question", { option: 1 })).id, "one");
     await api.answerJob("chat", "one", "question", { text: "mine" });
     assert.equal((await api.messageJob("chat", "one", "request", "hello")).id, "one");
+    await api.sendNewWork("chat", "request", "Fix it");
+    assert.deepEqual(calls.pop(), { path: "/api/chats/chat/messages", method: "POST", body: { request_id: "request", text: "Fix it", new_work: true } });
     assert.deepEqual(calls.map((c) => [c.path, c.method, c.body]), [
       ["/api/jobs", "GET", undefined], ["/api/jobs/one", "GET", undefined],
       ["/api/jobs/one/changes", "GET", undefined],

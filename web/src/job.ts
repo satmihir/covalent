@@ -1,4 +1,4 @@
-import type { Job, Message, Pull } from "./api";
+import type { Job, Message, Pointer, Pull } from "./api";
 
 /** elapsed says how long a job's current step has run, or ran, to the minute. */
 export function elapsed(job: Job, nowMs: number): string {
@@ -128,6 +128,12 @@ export function latest(snapshot: Job[], events: Iterable<Job>): Job[] {
 
 export function upsertJob(jobs: Job[], job: Job): Job[] {
   return jobs.some((j) => j.id === job.id) ? jobs.map((j) => (j.id === job.id ? job : j)) : [...jobs, job];
+}
+
+/** withPointer adds a pointer to a chat's, once for each reply and job. */
+export function withPointer(pointers: Pointer[], pointer: Pointer): Pointer[] {
+  const known = pointers.some((p) => p.message_id === pointer.message_id && p.job_id === pointer.job_id);
+  return known ? pointers : [...pointers, pointer];
 }
 
 /** placeJobs puts each job under the reply that last gave it work; one whose reply is not in the

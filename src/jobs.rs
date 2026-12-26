@@ -1,15 +1,18 @@
-//! A job is the work a chat gave one coding session, through all its follow-ups. The chat shows
-//! it as one card under the reply that last gave it something to do, drawn from the record kept here, so nothing depends on the chat's
-//! model checking in. reactor's events say what happened; the session's own reports, through
+//! A job is the work given to one coding session, through all its follow-ups, whichever chat asks
+//! for them. The chat it began in shows it as one card, under the reply there that last gave it
+//! something to do, drawn from the record kept here, so nothing depends on the chat's model
+//! checking in. reactor's events say what happened; the session's own reports, through
 //! the tools below, say what it means.
 
 mod left;
 mod lists;
 pub(crate) mod outbox;
+mod pointers;
 mod pull;
 mod steps;
 mod timing;
 pub(crate) use lists::ListedJob;
+pub use pointers::Pointer;
 pub(crate) use pull::Followed;
 pub use steps::Step;
 mod shown;
@@ -93,6 +96,11 @@ pub(crate) const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS job_messages (
         request_id TEXT PRIMARY KEY, source_job TEXT NOT NULL, text TEXT NOT NULL,
         target_job TEXT
+    );
+    CREATE TABLE IF NOT EXISTS job_pointers (
+        message_id TEXT NOT NULL REFERENCES messages(id),
+        job_id TEXT NOT NULL REFERENCES jobs(id),
+        PRIMARY KEY (message_id, job_id)
     );";
 
 /// Upgrade old databases without changing the names referenced by job_runs.
@@ -181,10 +189,7 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     }
     // Existing installations may already have the old partial index.
     conn.execute_batch("DROP INDEX IF EXISTS jobs_working; CREATE UNIQUE INDEX jobs_working ON jobs(chat_id, seat) WHERE state IN ('working','waiting');")?;
-    if split {
-        steps::join(conn)?;
-    }
-    Ok(())
+    steps::join(conn, split)
 }
 
 fn json_column<T: serde::de::DeserializeOwned>(
@@ -336,13 +341,14 @@ pub struct Item {
     pub detail: Option<String>,
 }
 
-/// Job is one card. It lasts as long as its session's work in the chat does: a follow-up after
-/// it ended, such as opening or watching a pull request, is its next step.
+/// Job is one card. It lasts as long as its session's work does: a follow-up after it ended, such
+/// as opening a pull request, is its next step, whichever chat asked for it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Job {
     pub id: String,
+    /// chat_id is the chat it began in, which has its card.
     pub chat_id: String,
-    /// message_id is the reply that last gave it work, which the card sits under.
+    /// message_id is the reply there that last gave it work, which the card sits under.
     pub message_id: Option<String>,
     pub session_id: String,
     pub backend: String,
@@ -448,6 +454,35 @@ fn by_id(conn: &Connection, id: &str) -> rusqlite::Result<Option<Job>> {
         .optional()
 }
 
+/// Known is the job that a session has already.
+struct Known {
+    id: String,
+    chat_id: String,
+    title: String,
+    active: bool,
+}
+
+/// Known_job finds the one job of a turn's session. A session that has not said its ID yet is
+/// told by its seat.
+fn known_job(conn: &Connection, run: &RunRef) -> rusqlite::Result<Option<Known>> {
+    conn.query_row(
+        "SELECT j.id, j.chat_id, j.title, j.state IN ('working','waiting')
+         FROM jobs j LEFT JOIN job_runs r ON r.job_id = j.id AND r.run_id = ?1
+         WHERE r.run_id IS NOT NULL OR (j.session_id = ?2 AND (?2 != '' OR j.seat = ?3))
+         ORDER BY r.run_id IS NULL, j.rowid DESC LIMIT 1",
+        params![run.run_id, run.session.session_id, run.session.instance_id],
+        |row| {
+            Ok(Known {
+                id: row.get(0)?,
+                chat_id: row.get(1)?,
+                title: row.get(2)?,
+                active: row.get(3)?,
+            })
+        },
+    )
+    .optional()
+}
+
 /// Working is a turn of a job that has not ended.
 pub(crate) struct Working {
     pub chat_id: String,
@@ -546,24 +581,20 @@ impl Store {
         by_id(&self.conn, id)
     }
 
-    /// Begin_job records a turn a chat's tool call started, in the job that chat has for the
-    /// session. Only a session new to the chat gets a new one. A turn already recorded changes
-    /// nothing.
+    /// Job_home is the chat that has the card of a turn's session, if there is one.
+    pub(crate) fn job_home(&self, run: &RunRef) -> rusqlite::Result<Option<String>> {
+        Ok(known_job(&self.conn, run)?.map(|known| known.chat_id))
+    }
+
+    /// Begin_job records a turn a chat's tool call started, in the one job its session has,
+    /// which stays in the chat it began in. Only a session without one gets a new job, in this
+    /// chat. A turn already recorded changes nothing.
     pub fn begin_job(&mut self, chat_id: &str, begun: &Begun, now: i64) -> rusqlite::Result<Job> {
         let tx = self.conn.transaction()?;
         let session = &begun.run.session;
-        let known: Option<(String, bool, String)> = tx
-            .query_row(
-                "SELECT j.id, j.state IN ('working','waiting'), j.title
-                 FROM jobs j LEFT JOIN job_runs r ON r.job_id = j.id AND r.run_id = ?3
-                 WHERE j.chat_id = ?1 AND (j.session_id = ?2 OR r.run_id IS NOT NULL)
-                 ORDER BY r.run_id IS NULL, j.rowid DESC LIMIT 1",
-                params![chat_id, session.session_id, begun.run.run_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
+        let known = known_job(&tx, &begun.run)?;
         let id = match &known {
-            Some((id, _, _)) => id.clone(),
+            Some(known) => known.id.clone(),
             None => {
                 let id = reagent::types::new_id();
                 tx.execute(
@@ -591,12 +622,12 @@ impl Store {
             params![id, begun.run.run_id],
         )?;
         if added > 0 {
-            if let Some((_, active, title)) = &known {
+            if let Some(known) = &known {
                 let ask = line(&begun.title);
-                if !active || &ask != title {
+                if !known.active || ask != known.title {
                     add_history(&tx, &id, "step", &ask, now)?;
                 }
-                if !active {
+                if !known.active {
                     // This stretch of work ends as its own turns do, and reports for itself.
                     tx.execute(
                         "UPDATE job_runs SET state = 'past' WHERE job_id = ?1 AND state != 'working'",
@@ -608,7 +639,9 @@ impl Store {
                         [&id],
                     )?;
                 }
-                move_to_reply(&tx, &id)?;
+                if known.chat_id == chat_id {
+                    move_to_reply(&tx, &id)?;
+                }
                 tx.execute(
                     "UPDATE jobs SET seat = ?2, closed_at_ms = NULL WHERE id = ?1",
                     [&id, &session.instance_id],
@@ -625,7 +658,7 @@ impl Store {
         Ok(job)
     }
 
-    /// Job_asked records more asked of a working job in the turn it is in.
+    /// Job_asked records what a chat asks of a working job in the turn it is in.
     pub(crate) fn job_asked(
         &self,
         chat_id: &str,
@@ -634,16 +667,20 @@ impl Store {
         now: i64,
     ) -> rusqlite::Result<Option<Job>> {
         let tx = self.conn.unchecked_transaction()?;
-        let id: Option<String> = tx
+        let job: Option<(String, bool)> = tx
             .query_row(
-                "SELECT j.id FROM jobs j JOIN job_runs r ON r.job_id = j.id WHERE j.chat_id = ?1 AND r.run_id = ?2",
+                "SELECT j.id, j.chat_id = ?1 FROM jobs j JOIN job_runs r ON r.job_id = j.id WHERE r.run_id = ?2",
                 [chat_id, run_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        let Some(id) = id else { return Ok(None) };
+        let Some((id, own)) = job else {
+            return Ok(None);
+        };
         add_history(&tx, &id, "step", &line(ask), now)?;
-        move_to_reply(&tx, &id)?;
+        if own {
+            move_to_reply(&tx, &id)?;
+        }
         let job = by_id(&tx, &id)?;
         tx.commit()?;
         Ok(job)
@@ -736,7 +773,6 @@ impl Store {
         by_id(&self.conn, id)
     }
 
-    /// Working_job_runs lists the turns no end is recorded for, in the order they were given.
     /// Unchecked_jobs are those whose branch was not read when they ended, because Covalent
     /// went away first, as `(id, session_id)`. Only a session's latest job can still be read:
     /// its branch may have moved on from the others.
@@ -749,6 +785,7 @@ impl Store {
         unchecked.collect()
     }
 
+    /// Working_job_runs lists the turns no end is recorded for, in the order they were given.
     pub(crate) fn working_job_runs(&self) -> rusqlite::Result<Vec<Working>> {
         let mut rows = self.conn.prepare(
             "SELECT j.chat_id, j.name, j.backend, j.repo, j.title, j.session_id, j.seat, r.run_id
@@ -1183,8 +1220,17 @@ mod tests {
     #[test]
     fn a_deleted_chat_takes_everything_its_jobs_kept_and_no_other_chats() {
         let (_dir, mut store) = store();
+        let reply = |id: &str, chat: &str| {
+            format!("INSERT INTO messages (id, chat_id, role, text, status, created_at_ms) VALUES ('{id}', '{chat}', 'assistant', '', 'pending', 1)")
+        };
         for (chat, run) in [("a", "1"), ("b", "2")] {
-            let job = store.begin_job(chat, &begun(run), 1).unwrap();
+            store
+                .conn
+                .execute_batch(&reply(&format!("reply-{chat}"), chat))
+                .unwrap();
+            let mut begun = begun(run);
+            begun.run.session.session_id = format!("session-{chat}");
+            let job = store.begin_job(chat, &begun, 1).unwrap();
             for sql in [
                 "INSERT INTO job_history (job_id, at_ms, kind, text) VALUES (?1, 1, 'update', 'secret')",
                 "INSERT INTO job_questions (job_id, id) VALUES (?1, 'q')",
@@ -1194,6 +1240,11 @@ mod tests {
             ] {
                 store.conn.execute(sql, [&job.id]).unwrap();
             }
+        }
+        // Each chat also passed something on to the other's job.
+        for (chat, other) in [("a", "b"), ("b", "a")] {
+            let job = store.jobs(other).unwrap().remove(0);
+            store.point_to_job(chat, &job).unwrap().unwrap();
         }
         let count = |store: &Store, table: &str| -> i64 {
             let sql = format!("SELECT count(*) FROM {table}");
@@ -1206,13 +1257,19 @@ mod tests {
             "job_questions",
             "job_outbox",
             "job_messages",
+            "messages",
         ];
         let before = tables.map(|table| count(&store, table));
         store.delete_chat("a").unwrap();
         let after = tables.map(|table| count(&store, table));
         assert_eq!(after.map(|left| left * 2), before);
+        assert_eq!(
+            count(&store, "job_pointers"),
+            0,
+            "both named the deleted chat"
+        );
         store.delete_chat("b").unwrap();
-        assert_eq!(tables.map(|table| count(&store, table)), [0; 6]);
+        assert_eq!(tables.map(|table| count(&store, table)), [0; 7]);
     }
 
     #[test]
@@ -1423,8 +1480,12 @@ mod tests {
             Err(JobReportError::Refused(_))
         ));
         assert_eq!(before, store.job(&first.id).unwrap().unwrap());
-        // A refusal by the second working job must not partially update the first.
-        let second = store.begin_job("b", &begun("2"), 2).unwrap();
+        // A refusal by the second working job must not partially update the first. A session has
+        // only one job, so the second one is another session's that names the same seat.
+        let mut another = begun("2");
+        another.run.session.session_id = "another".into();
+        let second = store.begin_job("b", &another, 2).unwrap();
+        assert_ne!(second.id, first.id);
         let charts = serde_json::to_string(&before.charts).unwrap();
         store
             .conn
@@ -1654,7 +1715,9 @@ mod tests {
     fn questions_wait_replace_withdraw_answer_and_history() {
         let (dir, mut store) = store();
         let job = store.begin_job("a", &begun("1"), 10).unwrap();
-        store.begin_job("b", &begun("2"), 11).unwrap();
+        // More asked from another chat is the same job's, which asks its question once.
+        let also = store.begin_job("b", &begun("2"), 11).unwrap();
+        assert_eq!((&also.id, also.chat_id.as_str()), (&job.id, "a"));
         for bad in [
             json!({}),
             json!({"question":"?", "options":[{"label":"a"}]}),
@@ -1672,7 +1735,7 @@ mod tests {
         let first = store.job_report("seat", &ask).unwrap();
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].id, job.id);
-        assert!(store.jobs("b").unwrap()[0].question.is_none());
+        assert!(store.jobs("b").unwrap().is_empty());
         let q1 = first[0].question.as_ref().unwrap();
         let q2 = store
             .job_report("seat", &ask)
@@ -1683,8 +1746,13 @@ mod tests {
         assert_ne!(q1.id, q2.id);
         assert!(!store.answer_question(&job.id, &q1.id, "A", 12).unwrap());
         let done = ended(Outcome::Completed);
+        let working = store
+            .end_job_run("a", &begun("1").run, Some(&done), 19)
+            .unwrap()
+            .unwrap();
+        assert_eq!(working.state, "working");
         let waiting = store
-            .end_job_run("a", &begun("1").run, Some(&done), 20)
+            .end_job_run("a", &begun("2").run, Some(&done), 20)
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -1787,14 +1855,22 @@ mod tests {
         assert_eq!(first.title, "Make a cold start faster");
         assert_eq!(store.begin_job("a", &begun("1"), 11).unwrap(), first);
         assert_eq!(store.begin_job("a", &begun("2"), 12).unwrap().id, first.id);
-        // Another chat's message to the same session is that chat's own job.
-        let other = store.begin_job("b", &begun("3"), 13).unwrap();
+        // Another chat's message to the same session goes on in the same job, in the chat it
+        // began in. Another session's work is a job of its own.
+        let same = store.begin_job("b", &begun("5"), 13).unwrap();
+        assert_eq!((&same.id, same.chat_id.as_str()), (&first.id, "a"));
+        assert!(store.jobs("b").unwrap().is_empty());
+        let mut elsewhere = begun("3");
+        elsewhere.run.session.session_id = "other".into();
+        let other = store.begin_job("b", &elsewhere, 13).unwrap();
         assert_ne!(other.id, first.id);
 
         let run = |id: &str| begun(id).run;
         let done = ended(Outcome::Completed);
-        let job = store.end_job_run("a", &run("1"), Some(&done), 20).unwrap();
-        assert_eq!(job.unwrap().state, "working");
+        for turn in ["1", "5"] {
+            let job = store.end_job_run("a", &run(turn), Some(&done), 20).unwrap();
+            assert_eq!(job.unwrap().state, "working");
+        }
         let job = store.end_job_run("a", &run("2"), Some(&done), 21).unwrap();
         let job = job.unwrap();
         assert_eq!(
@@ -1949,6 +2025,172 @@ mod tests {
             assert_eq!(job.closed_at_ms, None);
             assert_eq!(store.jobs("b").unwrap()[0].closed_at_ms, Some(6));
         }
+    }
+
+    /// Reply stores a finished reply of a chat, or one still being written.
+    fn reply(store: &Store, id: &str, chat: &str, status: &str) {
+        store
+            .conn
+            .execute(
+                "INSERT INTO messages (id, chat_id, role, text, status, created_at_ms) VALUES (?1, ?2, 'assistant', '', ?3, 1)",
+                [id, chat, status],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn a_reply_points_once_to_what_it_passed_on_to_another_chats_job() {
+        let (_dir, mut store) = store();
+        reply(&store, "first", "a", "pending");
+        let job = store.begin_job("a", &begun("1"), 1).unwrap();
+        assert_eq!(job.message_id.as_deref(), Some("first"));
+        assert!(store.point_to_job("a", &job).unwrap().is_none(), "its own");
+        assert!(store.point_to_job("b", &job).unwrap().is_none(), "no reply");
+
+        reply(&store, "other", "b", "pending");
+        let job = store.begin_job("b", &begun("2"), 2).unwrap();
+        // The card stays where it was.
+        assert_eq!(job.message_id.as_deref(), Some("first"));
+        let pointer = store.point_to_job("b", &job).unwrap().unwrap();
+        store.point_to_job("b", &job).unwrap();
+        let expected = Pointer {
+            message_id: "other".into(),
+            job_id: job.id.clone(),
+            title: job.title.clone(),
+        };
+        assert_eq!(pointer, expected);
+        assert_eq!(store.pointers("b").unwrap(), [expected]);
+        assert!(store.pointers("a").unwrap().is_empty());
+        assert_eq!(store.reached_jobs("b").unwrap()[0].id, job.id);
+
+        // Words in the turn it is in are a step too, whoever says them.
+        let asked = store.job_asked("b", "2", "Say why", 3).unwrap().unwrap();
+        assert_eq!(asked.step.as_deref(), Some("Say why"));
+        assert_eq!((asked.id, asked.chat_id.as_str()), (job.id, "a"));
+
+        // An archived chat's card stays in the overview for the chat that gave it more to do.
+        let archive = |chat: &str| {
+            let sql = "UPDATE chats SET archived_at_ms = 5 WHERE id = ?1";
+            store.conn.execute(sql, [chat]).unwrap();
+            store.all_jobs().unwrap().len()
+        };
+        assert_eq!(archive("a"), 1);
+        assert_eq!(archive("b"), 0);
+    }
+
+    #[test]
+    fn cards_a_session_had_in_several_chats_become_one_in_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("covalent.db");
+        let mut store = Store::open(&path).unwrap();
+        for chat in ["a", "b", "c"] {
+            store.create_chat(chat, "m", "low", None, 1).unwrap();
+            reply(&store, &format!("reply-{chat}"), chat, "pending");
+        }
+        let done = ended(Outcome::Completed);
+        let pull = json!({"url": "u", "number": 7, "state": "OPEN", "status": "running"});
+        let mut ids = Vec::new();
+        for (n, (chat, title)) in [("a", "Fix it"), ("b", "Open a PR"), ("c", "Say why")]
+            .into_iter()
+            .enumerate()
+        {
+            let mut turn = begun(&n.to_string());
+            turn.title = title.into();
+            turn.run.session.session_id = format!("s{n}");
+            let at = n as i64 * 10;
+            ids.push(store.begin_job(chat, &turn, at + 1).unwrap().id);
+            store
+                .end_job_run(chat, &turn.run, Some(&done), at + 2)
+                .unwrap();
+        }
+        store.set_job_pull(&ids[1], &pull, None, 13).unwrap();
+        // The first was worked on last, and its turn is still going.
+        let mut turn = begun("9");
+        turn.title = "Fix the lint".into();
+        turn.run.session.session_id = "s0".into();
+        store.begin_job("a", &turn, 30).unwrap();
+        store
+            .conn
+            .execute_batch("UPDATE jobs SET session_id = 's'")
+            .unwrap();
+        drop(store);
+
+        let mut before = None;
+        for _ in 0..2 {
+            let store = Store::open(&path).unwrap();
+            let [job] = &store.jobs("a").unwrap()[..] else {
+                panic!("expected one card");
+            };
+            assert!(store.jobs("b").unwrap().is_empty() && store.jobs("c").unwrap().is_empty());
+            assert_eq!((&job.id, job.title.as_str()), (&ids[0], "Fix it"));
+            assert_eq!(
+                (job.state.as_str(), job.step.as_deref()),
+                ("working", Some("Fix the lint"))
+            );
+            let earlier: Vec<_> = job.earlier.iter().map(|s| s.ask.as_str()).collect();
+            assert_eq!(earlier, ["Fix it", "Open a PR", "Say why"]);
+            assert!(job.earlier.iter().all(|step| step.outcome.is_some()));
+            assert_eq!(job.message_id.as_deref(), Some("reply-a"));
+            assert_eq!(job.pull.as_ref(), Some(&pull));
+            // The replies that had a card of their own lead to the one there is.
+            for chat in ["b", "c"] {
+                let [pointer] = &store.pointers(chat).unwrap()[..] else {
+                    panic!("expected one pointer");
+                };
+                assert_eq!(pointer.message_id, format!("reply-{chat}"));
+                assert_eq!(pointer.job_id, job.id);
+            }
+            let (_, _, history) = store.job_detail(&job.id).unwrap().unwrap();
+            let history: Vec<_> = history
+                .iter()
+                .map(|row| (row.at_ms, row.kind.clone(), row.text.clone()))
+                .collect();
+            assert_eq!(history.iter().filter(|row| row.1 == "started").count(), 1);
+            assert_eq!(*before.get_or_insert(history.clone()), history);
+        }
+
+        // The turn it is in ends the one card.
+        let mut store = Store::open(&path).unwrap();
+        turn.run.session.session_id = "s".into();
+        let job = store.end_job_run("a", &turn.run, Some(&done), 40).unwrap();
+        assert_eq!(job.unwrap().state, "finished");
+    }
+
+    #[test]
+    fn a_question_still_open_in_another_chats_card_keeps_the_one_card_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("covalent.db");
+        let mut store = Store::open(&path).unwrap();
+        let done = ended(Outcome::Completed);
+        let mut ids = Vec::new();
+        for (n, chat) in ["a", "b"].into_iter().enumerate() {
+            store.create_chat(chat, "m", "low", None, 1).unwrap();
+            let mut turn = begun(&n.to_string());
+            turn.run.session.session_id = format!("s{n}");
+            turn.run.session.instance_id = format!("seat{n}");
+            ids.push(store.begin_job(chat, &turn, n as i64 * 10 + 1).unwrap().id);
+            if n == 0 {
+                let ask = json!({"question":"Which?","options":[{"label":"One"},{"label":"Two"}]});
+                let ask = report("job_ask", &ask).unwrap();
+                store.job_report("seat0", &ask).unwrap();
+            }
+            store
+                .end_job_run(chat, &turn.run, Some(&done), n as i64 * 10 + 3)
+                .unwrap();
+        }
+        store
+            .conn
+            .execute_batch("UPDATE jobs SET session_id = 's', seat = 'seat'")
+            .unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let jobs = store.jobs("a").unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(
+            (jobs[0].state.as_str(), jobs[0].ended_at_ms),
+            ("waiting", None)
+        );
+        assert_eq!(jobs[0].question.as_ref().unwrap().state, "open");
     }
 
     #[test]

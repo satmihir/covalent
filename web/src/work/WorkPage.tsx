@@ -69,7 +69,7 @@ export function WorkPage() {
         }
         current.chatId = (await api.create(model, effort)).id;
       }
-      await api.send(current.chatId, current.requestId, current.text);
+      await api.sendNewWork(current.chatId, current.requestId, current.text);
       setDraft("");
       setSending(false);
       busy.current = false;

@@ -7,6 +7,7 @@ import {
   type CodingStatus,
   type Fact,
   type Job,
+  type Pointer,
   type Message,
   type Model,
   type Preview,
@@ -25,7 +26,7 @@ import { accept } from "./attachments";
 import { Files } from "./Files";
 import { nativeApp, VOICE_ENDED } from "./nativeApp";
 import { touched } from "./fileView";
-import { latest, upsertJob } from "./job";
+import { latest, upsertJob, withPointer } from "./job";
 import { listen } from "./work/events";
 import { Nav } from "./work/Nav";
 import { rememberChat, route } from "./work/navigate";
@@ -135,6 +136,8 @@ export function App({ active = true }: { active?: boolean }) {
   const [jobs, setJobs] = useState<Job[]>([]);
   // Cards that changed while a snapshot was on its way are newer than it.
   const jobEvents = useRef<Job[]>([]);
+  const [pointers, setPointers] = useState<Pointer[]>([]);
+  const pointerEvents = useRef<Pointer[]>([]);
   // Unsaved widget answers belong to this page session, not the mounted thread.
   const widgetDrafts = useRef(new Map<string, Record<string, string | string[]>>());
   const [draft, setDraft] = useState("");
@@ -325,6 +328,8 @@ export function App({ active = true }: { active?: boolean }) {
       setMessages(inFlight ?? []);
       setJobs([]);
       jobEvents.current = [];
+      setPointers([]);
+      pointerEvents.current = [];
       setSending(!!inFlight);
       setReadyChat(null);
       setOpenChat(null);
@@ -368,6 +373,7 @@ export function App({ active = true }: { active?: boolean }) {
           return [...reconcile(snapshot.messages, list, id), ...waiting];
         });
         setJobs(latest(snapshot.jobs ?? [], jobEvents.current.slice(seen)));
+        setPointers(pointerEvents.current.reduce(withPointer, snapshot.pointers ?? []));
         showPreviews(snapshot.previews);
         if (connected.current && epoch === connectionEpoch.current) setReadyChat(id);
         return snapshot;
@@ -660,6 +666,11 @@ export function App({ active = true }: { active?: boolean }) {
         if (event.job.chat_id === current.current) {
           jobEvents.current.push(event.job);
           setJobs((list) => upsertJob(list, event.job));
+        }
+      } else if (event.type === "pointer") {
+        if (event.chat_id === current.current) {
+          pointerEvents.current.push(event.pointer);
+          setPointers((list) => withPointer(list, event.pointer));
         }
       } else if (event.type === "memory") {
         refreshFacts().catch(() => {});
@@ -1290,6 +1301,7 @@ export function App({ active = true }: { active?: boolean }) {
             chatId={chatId}
             messages={messages}
             jobs={jobs}
+            pointers={pointers}
             previews={previews}
             fileUrl={(path) => (openChat?.workspace && chatId ? api.fileUrl(chatId, path) : api.imageUrl(path))}
             onOpenFile={folder ? openFile : undefined}

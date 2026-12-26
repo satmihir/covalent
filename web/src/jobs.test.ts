@@ -21,6 +21,14 @@ test("replay events over an older snapshot, retaining and changing chat titles",
   assert.equal(applyChange(archived, { type: "job", job: old }).jobs.length, 0);
 });
 
+test("a job the server still lists after its chat was archived is followed on", () => {
+  const archived = applyChange(reconcile([job()], []), { type: "archived", chat_id: "c" });
+  const read = reconcile([job()], [], archived.archived);
+  const change = (id: string) => applyChange(read, { type: "job", job: job({ id, doing: "New" }) }).jobs;
+  assert.deepEqual(change("j").map(j => j.doing), ["New"]);
+  assert.deepEqual(change("other").map(j => j.id), ["j"]);
+});
+
 test("only open questions need the owner", () => {
   assert.equal(needsYou(job()), false);
   assert.equal(needsYou(job({ question: { state: "open" } as NonNullable<Job["question"]> })), true);

@@ -1537,6 +1537,83 @@ done
     }
 
     #[test]
+    fn a_session_is_told_to_leave_the_pull_request_to_covalent() {
+        for note in [NOTE, VIEW_NOTE] {
+            assert!(note.contains("Covalent watches the pull request itself: open it, then end your turn without waiting for its checks."), "{note}");
+        }
+        for note in [UNWATCHED_NOTE, UNWATCHED_VIEW_NOTE] {
+            assert!(!note.contains("Covalent watches"), "{note}");
+        }
+    }
+
+    /// What Work's box asks for gets a session of its own; the chat's later turns may steer any.
+    #[test]
+    fn new_work_is_not_given_to_a_session_that_has_other_work() {
+        use crate::chats::{Chats, Launch};
+        use crate::store::Store;
+
+        let Some(root) =
+            isolated("coding::tests::new_work_is_not_given_to_a_session_that_has_other_work")
+        else {
+            return;
+        };
+        let coding = coding(&root);
+        let launch = Launch {
+            model: Some("gpt-6.1-sol".into()),
+            effort: Some("low".into()),
+            title_model: None,
+            title_effort: None,
+            scripted: None,
+            data: coding.data.clone(),
+            images: false,
+            mcp_servers: Vec::new(),
+            google: None,
+        };
+        let store = Store::open(&root.join("covalent.db")).unwrap();
+        let chats = Chats::with_coding(store, launch, coding.clone());
+        let a = chats.create(None, None).unwrap().id;
+        let b = chats.create(None, None).unwrap().id;
+        let steps = || chats.jobs(&a).unwrap()[0].earlier.len();
+        chats
+            .send(&a, "start", "START_TEST_SESSION", false, &[])
+            .unwrap();
+        eventually("the first work to end", || {
+            chats
+                .jobs(&a)
+                .unwrap()
+                .iter()
+                .any(|j| j.state == "finished")
+        });
+        let answered = |chat: &str, replies: usize| {
+            eventually("the reply", || {
+                let rows = chats.get(chat).unwrap().1;
+                let done =
+                    |r: &&crate::store::Message| r.role == "assistant" && r.status == "complete";
+                rows.iter().filter(done).count() == replies
+            });
+        };
+        // The same request again, as after a lost answer, changes nothing.
+        for _ in 0..2 {
+            chats.send_new_work(&b, "new", "SEND_TEST_SESSION").unwrap();
+        }
+        answered(&b, 1);
+        assert_eq!(steps(), 0);
+        assert!(chats.pointers(&b).unwrap().is_empty());
+
+        chats
+            .send(&b, "later", "SEND_TEST_SESSION", false, &[])
+            .unwrap();
+        answered(&b, 2);
+        eventually("the step", || steps() == 1);
+        assert_eq!(chats.pointers(&b).unwrap().len(), 1);
+        eventually("the second turn to end", || {
+            chats.jobs(&a).unwrap()[0].state == "finished"
+        });
+    }
+
+    /// Each turn's ending is told once, in the chat that issued the call which began the session
+    /// and so has its card, though another chat asked for the turn.
+    #[test]
     fn each_coding_turn_notifies_the_chat_that_issued_its_tool_call() {
         use crate::chats::{Chats, Event, Launch};
         use crate::store::Store;
@@ -1563,23 +1640,32 @@ done
         let a = chats.create(None, None).unwrap().id;
         let b = chats.create(None, None).unwrap().id;
         let mut events = chats.subscribe();
-        let mut both = Vec::new();
+        let mut both: Vec<String> = Vec::new();
         for (chat, prompt) in [(&a, "START_TEST_SESSION"), (&b, "SEND_TEST_SESSION")] {
             chats.send(chat, prompt, prompt, false, &[]).unwrap();
             eventually("one normal chat reply and a coding notice", || {
-                let rows = chats.get(chat).unwrap().1;
-                rows.len() == 3 && rows.iter().all(|r| r.status == "complete")
+                let rows = |chat| chats.get(chat).unwrap().1;
+                let notices = rows(&a).iter().filter(|r| r.role == "notice").count();
+                let turn = rows(chat);
+                let turn: Vec<_> = turn.iter().filter(|r| r.role != "notice").collect();
+                notices == both.len() + 1
+                    && turn.len() == 2
+                    && turn.iter().all(|r| r.status == "complete")
             });
             let rows = chats.get(chat).unwrap().1;
             assert!(rows.iter().all(|row| &row.chat_id == chat));
             // The watcher can record a notice before or after the chat's pair is stored.
-            let (notices, turn): (Vec<_>, Vec<_>) =
-                rows.iter().partition(|row| row.role == "notice");
+            let turn: Vec<_> = rows.iter().filter(|row| row.role != "notice").collect();
             let [user, reply] = turn.as_slice() else {
                 panic!("expected one chat turn: {rows:?}");
             };
+            assert_eq!(rows.len(), if chat == &a { 3 } else { 2 }, "{rows:?}");
+            let told = chats.get(&a).unwrap().1;
+            let new =
+                |row: &&crate::store::Message| row.role == "notice" && !both.contains(&row.id);
+            let notices: Vec<_> = told.iter().filter(new).collect();
             let [notice] = notices.as_slice() else {
-                panic!("expected one coding notice: {rows:?}");
+                panic!("expected one coding notice: {told:?}");
             };
             assert_eq!(user.role, "user");
             assert_eq!(user.id, prompt);
@@ -1597,11 +1683,28 @@ done
                 );
                 "Tests pass.\nNext: Try signing in.\n\nThe full coding reply contains this detail."
             };
-            assert_eq!(chats.coding_reply(chat, &notice.id).unwrap(), expected);
-            both.push(notice.id.clone());
+            assert_eq!(chats.coding_reply(&a, &notice.id).unwrap(), expected);
+            assert!(chats.coding_reply(&b, &notice.id).is_err());
+            let id = notice.id.clone();
+            both.push(id);
         }
         assert_ne!(both[0], both[1]);
-        assert_eq!(chats.get(&a).unwrap().1.len(), 3);
+        assert_eq!(chats.get(&a).unwrap().1.len(), 4);
+        // The other chat's reply points to the one card, once, and has none of its own.
+        let [job] = &chats.jobs(&a).unwrap()[..] else {
+            panic!("expected one job");
+        };
+        assert_eq!(job.earlier.len(), 1);
+        assert!(chats.jobs(&b).unwrap().is_empty());
+        let rows = chats.get(&b).unwrap().1;
+        let pointers = chats.pointers(&b).unwrap();
+        assert_eq!(pointers.len(), 1);
+        assert_eq!(pointers[0].message_id, rows[1].id);
+        assert_eq!(
+            (&pointers[0].job_id, &pointers[0].title),
+            (&job.id, &job.title)
+        );
+        assert!(chats.pointers(&a).unwrap().is_empty());
         let mut routed = Vec::new();
         eventually("two notice events", || {
             while let Ok(event) = events.try_recv() {
@@ -1615,40 +1718,37 @@ done
         });
         assert_eq!(routed.len(), 2);
         assert!(routed.contains(&(a.clone(), both[0].clone())));
-        assert!(routed.contains(&(b.clone(), both[1].clone())));
-        assert!(chats.coding_reply(&b, &both[0]).is_err());
+        assert!(routed.contains(&(a.clone(), both[1].clone())));
         let done = chats.coding_status().unwrap();
-        assert!(!done[&b].active);
-        assert_eq!(done[&b].reply_ids, [both[1].clone()]);
+        assert!(!done[&a].active && !done[&b].active);
+        assert_eq!(done[&a].reply_ids, both);
+        assert!(done[&b].reply_ids.is_empty());
 
         chats
             .send(&b, "held", "HOLD_TEST_SESSION", false, &[])
             .unwrap();
-        eventually("active coding in its issuing chat", || {
+        eventually("active coding in the chat that has its card", || {
             let statuses = chats.coding_status().unwrap();
-            statuses[&b].active && coding.status("fix-it").unwrap()["state"] == "working"
+            statuses[&a].active && coding.status("fix-it").unwrap()["state"] == "working"
         });
         let active = chats.coding_status().unwrap();
-        assert!(active[&b].active);
-        assert!(!active[&a].active);
-        assert_eq!(active[&b].reply_ids, [both[1].clone()]);
+        assert!(active[&a].active);
+        assert!(!active[&b].active);
+        assert_eq!(active[&a].reply_ids, both);
         coding.stop("fix-it").unwrap();
         eventually("the stopped watch to clear", || {
-            !chats.coding_status().unwrap()[&b].active
+            !chats.coding_status().unwrap()[&a].active
         });
-        assert_eq!(
-            chats.coding_status().unwrap()[&b].reply_ids,
-            [both[1].clone()]
-        );
+        assert_eq!(chats.coding_status().unwrap()[&a].reply_ids, both);
         assert_eq!(
             chats
-                .get(&b)
+                .get(&a)
                 .unwrap()
                 .1
                 .iter()
                 .filter(|row| row.role == "notice")
                 .count(),
-            1
+            2
         );
         // Let the fixture's daemon exit before its isolated HOME is removed.
         let id = coding.find("fix-it").unwrap().saved.session_id;

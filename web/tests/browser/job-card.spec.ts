@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import type { Job, Message, ServerEvent } from "../../src/api";
+import type { Job, Message, Pointer, ServerEvent } from "../../src/api";
 import { expect, existingChat, test } from "./fixtures";
 
 const start = Date.now() - 4 * 60_000 - 5000;
@@ -19,7 +19,7 @@ const asked = [
 ];
 
 /** open shows the chat with an event stream the test can write to. */
-async function open(page: Page, messages: Message[], jobs: Job[]) {
+async function open(page: Page, messages: Message[], jobs: Job[], pointers: Pointer[] = []) {
   await page.addInitScript(() => {
     class Stream extends EventTarget {
       onopen: (() => void) | null = null;
@@ -33,7 +33,7 @@ async function open(page: Page, messages: Message[], jobs: Job[]) {
     }
     window.EventSource = Stream as unknown as typeof EventSource;
   });
-  await page.route(`**/api/chats/${existingChat.id}`, (route) => route.fulfill({ json: { chat: existingChat, messages, previews: {}, jobs } }));
+  await page.route(`**/api/chats/${existingChat.id}`, (route) => route.fulfill({ json: { chat: existingChat, messages, previews: {}, jobs, pointers } }));
   await page.goto(`/c/${existingChat.id}`);
 }
 const emit = (page: Page, event: ServerEvent) =>
@@ -356,6 +356,29 @@ test("a follow-up goes on in the same card, which moves under the reply that ask
   await card.getByText("1 earlier step").click();
   await expect(card).toContainText("The cache was opened twice.");
   await page.screenshot({ path: info.outputPath("follow-up.png") });
+});
+
+test("a reply that passed something on to work of another chat links to it once", async ({ page }, info) => {
+  const title = "Find why cold starts are slow and fix it";
+  const to = (message_id: string): Pointer => ({ message_id, job_id: "job-9", title });
+  const later = [message("ask-2", "user", "And tell it to add a test"), message("reply-2", "assistant", "Passed that on as well.")];
+  await open(page, [...asked, ...later], [], [to("reply-1")]);
+  const links = page.getByRole("link", { name: `Passed on to ${title}` });
+  await expect(links).toHaveCount(1);
+  // It is there as soon as the server says so, once for each reply.
+  await emit(page, { type: "pointer", chat_id: existingChat.id, pointer: to("reply-2") });
+  await emit(page, { type: "pointer", chat_id: existingChat.id, pointer: to("reply-2") });
+  await emit(page, { type: "pointer", chat_id: "another", pointer: { ...to("reply-1"), job_id: "job-8" } });
+  await expect(links).toHaveCount(2);
+  await expect(page.getByRole("article")).toHaveCount(0);
+  for (const link of await links.all()) await expect(link).toHaveAttribute("href", "/j/job-9");
+  const y = async (at: ReturnType<Page["getByText"]>) => (await at.boundingBox())!.y;
+  expect(await y(links.first())).toBeGreaterThan(await y(page.getByText("On it.")));
+  expect(await y(links.first())).toBeLessThan(await y(page.getByText("And tell it to add a test")));
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(links.last()).toBeInViewport();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.screenshot({ path: info.outputPath("pointer.png") });
 });
 
 test("a card follows its pull request until it is merged, and can be dismissed", async ({ page }, info) => {

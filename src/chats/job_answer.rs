@@ -190,9 +190,13 @@ impl Chats {
     ) -> HostToolOutcome {
         let result = (|| -> Result<Value, String> {
             coding.require_session_mutations()?;
-            let jobs = self.jobs(chat_id).map_err(|e| e.message)?;
+            let jobs = self.store.lock().unwrap().reached_jobs(chat_id);
+            let jobs = jobs.map_err(|e| e.to_string())?;
             let (id, body, answer) = prepare(&jobs, args)?;
-            let job = self.answer_job(chat_id, &id, body).map_err(|e| e.message)?;
+            // The card may be in another chat that this one gave more to do.
+            let card = jobs.iter().find(|job| job.id == id);
+            let card = card.map_or(chat_id, |job| &job.chat_id);
+            let job = self.answer_job(card, &id, body).map_err(|e| e.message)?;
             Ok(json!({"answer": answer, "job": job.id, "session": job.name}))
         })();
         match result {

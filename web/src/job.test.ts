@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { Job, Message } from "./api.ts";
-import { checked, elapsed, latest, nowText, outcome, placeJobs, stateText } from "./job.ts";
+import type { Job, Message, Pull } from "./api.ts";
+import { checked, elapsed, latest, nowText, outcome, placeJobs, pullText, stateText, withPointer } from "./job.ts";
 
 const MINUTE = 60_000;
 const job = (over: Partial<Job> = {}): Job => ({
@@ -55,6 +55,20 @@ test("a card sits under its reply, and its notice shows only once the chat moved
   assert.equal(placed.notices.get("n")?.hidden, false);
   placed = placeJobs(thread, [job({ message_id: null }), job({ message_id: "gone" })]);
   assert.equal(placed.loose.length, 2);
+});
+
+test("a pointer is shown once for each reply and job", () => {
+  const pointer = { message_id: "reply", job_id: "j", title: "Make cold starts faster" };
+  const other = { ...pointer, message_id: "later" };
+  const shown = [pointer, { ...pointer }, other].reduce(withPointer, []);
+  assert.deepEqual(shown, [pointer, other]);
+});
+
+test("a pull request whose checks have not started says so", () => {
+  const pull = { url: "u", number: 7, title: "t", state: "OPEN", status: "open", head: "a", base: "main", passed: 0, running: 0, failing: [] } as Pull;
+  assert.equal(pullText(pull), "Open, no checks yet");
+  assert.equal(pullText({ ...pull, passed: 2 }), "Open");
+  assert.equal(pullText({ ...pull, state: "MERGED", status: "merged" }), "Merged");
 });
 
 test("an event that overtook a snapshot wins over it", () => {

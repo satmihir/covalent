@@ -520,7 +520,18 @@ impl Store {
         // Rows go before the ones they refer to.
         const MESSAGES: &str = "(SELECT id FROM messages WHERE chat_id = ?1)";
         const JOBS: &str = "(SELECT id FROM jobs WHERE chat_id = ?1)";
+        // A job of another chat may have been told of here, before a session had only one card.
+        tx.execute(
+            &format!(
+                "UPDATE jobs SET notice_id = NULL WHERE chat_id != ?1 AND notice_id IN {MESSAGES}"
+            ),
+            [chat_id],
+        )?;
         for (table, rows) in [
+            (
+                "job_pointers",
+                format!("job_id IN {JOBS} OR message_id IN {MESSAGES}"),
+            ),
             ("job_runs", format!("job_id IN {JOBS}")),
             ("job_history", format!("job_id IN {JOBS}")),
             ("job_questions", format!("job_id IN {JOBS}")),
@@ -900,12 +911,15 @@ impl Store {
         rows.collect()
     }
 
-    /// Coding_reply returns a full reply for a notice belonging to the requested chat.
+    /// Coding_reply returns a full reply for a notice belonging to the requested chat, or to a
+    /// job that has its card there.
     pub fn coding_reply(&self, chat_id: &str, notice_id: &str) -> rusqlite::Result<Option<String>> {
         self.conn
             .query_row(
                 "SELECT r.text FROM coding_replies r JOIN messages m ON m.id = r.notice_id
-                 WHERE r.notice_id = ?1 AND m.chat_id = ?2",
+                 WHERE r.notice_id = ?1 AND (m.chat_id = ?2 OR EXISTS (
+                    SELECT 1 FROM coding_notices n JOIN job_runs t ON t.run_id = n.run_id
+                    JOIN jobs j ON j.id = t.job_id WHERE n.notice_id = ?1 AND j.chat_id = ?2))",
                 params![notice_id, chat_id],
                 |row| row.get(0),
             )
