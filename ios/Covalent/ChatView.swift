@@ -12,6 +12,7 @@ struct ChatView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var failure: String?
     @State private var voice = VoiceSession()
+    private let notifications = Notifications.shared
 
     var body: some View {
         if let failure {
@@ -25,7 +26,7 @@ struct ChatView: View {
                 Button("Change address", action: changeAddress)
             }
         } else {
-            WebPage(server: server, voice: voice) {
+            WebPage(server: server, voice: voice, opened: notifications.opened) {
                 voice.stop()
                 failure = $0
             }
@@ -62,6 +63,8 @@ private struct WebPage: UIViewRepresentable {
 
     let server: Server
     let voice: VoiceSession
+    /// opened is the page a tapped notification is for, until the web view has it.
+    let opened: String?
     let failed: (String) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -73,6 +76,9 @@ private struct WebPage: UIViewRepresentable {
         configuration.allowsInlineMediaPlayback = true
         // The page sees this handler and leaves voice mode to the app.
         configuration.userContentController.add(context.coordinator, name: "covalent")
+        // Apart from the first handler because the page waits for this one's answer.
+        configuration.userContentController.addScriptMessageHandler(
+            context.coordinator, contentWorld: .page, name: "covalentNotifications")
         let view = WKWebView(frame: .zero, configuration: configuration)
         view.navigationDelegate = context.coordinator
         view.uiDelegate = context.coordinator
@@ -94,15 +100,32 @@ private struct WebPage: UIViewRepresentable {
         return view
     }
 
-    func updateUIView(_ view: WKWebView, context: Context) {}
+    func updateUIView(_ view: WKWebView, context: Context) {
+        guard let opened, let url = URL(string: opened, relativeTo: server.base) else { return }
+        // A view must not change what it is drawn from while it is being drawn.
+        Task { @MainActor in
+            guard Notifications.shared.opened == opened else { return }
+            Notifications.shared.opened = nil
+            // The page goes there itself, which keeps a voice conversation going. A page that
+            // is not there yet, or is too old to, is loaded instead.
+            let went = try? await view.callAsyncJavaScript(
+                "return window.covalentOpen ? (window.covalentOpen(path), true) : false",
+                arguments: ["path": opened], in: nil, contentWorld: .page)
+            if went as? Bool != true { view.load(URLRequest(url: url)) }
+        }
+    }
 
     static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
         coordinator.closeVoice()
         view.configuration.userContentController.removeScriptMessageHandler(forName: "covalent")
+        view.configuration.userContentController.removeScriptMessageHandler(
+            forName: "covalentNotifications", contentWorld: .page)
     }
 
     @MainActor
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler,
+        WKScriptMessageHandlerWithReply
+    {
         private let server: Server
         private let voice: VoiceSession
         private let failed: (String) -> Void
@@ -127,6 +150,21 @@ private struct WebPage: UIViewRepresentable {
             let cookies = message.webView?.configuration.websiteDataStore.httpCookieStore
             // The app's own requests travel apart from the page's, so they are given the sign-in.
             voice.start(server: server, chatId: chatId) { await cookies?.allCookies() ?? [] }
+        }
+
+        /// The page posts "state" to learn whether notifications are on, and "ask" to turn them on.
+        func userContentController(
+            _ controller: WKUserContentController, didReceive message: WKScriptMessage
+        ) async -> (Any?, String?) {
+            let origin = message.frameInfo.securityOrigin
+            guard message.frameInfo.isMainFrame, origin.host == base.host(),
+                let asked = message.body as? String, asked == "state" || asked == "ask"
+            else { return (nil, "Not available.") }
+            do {
+                return (try await Notifications.shared.state(asking: asked == "ask"), nil)
+            } catch {
+                return (nil, error.localizedDescription)
+            }
         }
 
         func closeVoice() { voice.close() }

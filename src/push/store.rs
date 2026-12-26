@@ -1,5 +1,8 @@
 //! Durable push state, opened only when first used.
-use super::send::{self, Subscription};
+use super::{
+    apple::Phone,
+    send::{self, Subscription},
+};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -51,6 +54,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS prefs (id INTEGER PRIMARY KEY CHECK(id=1), question INTEGER NOT NULL, ended INTEGER NOT NULL, late INTEGER NOT NULL, pull INTEGER NOT NULL DEFAULT 1);
             INSERT OR IGNORE INTO prefs (id,question,ended,late) VALUES (1,1,1,1);
             CREATE TABLE IF NOT EXISTS subscriptions (endpoint TEXT PRIMARY KEY, p256dh TEXT NOT NULL, auth TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS phones (token TEXT PRIMARY KEY, app TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS sent (kind TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(kind,id));").map_err(|e| format!("Could not initialize push database: {e}"))?;
         // Databases from before pull requests were followed. Another thread may add it first.
         if db.prepare("SELECT pull FROM prefs").is_err() {
@@ -156,6 +160,38 @@ impl Store {
                         p256dh: r.get(1)?,
                         auth: r.get(2)?,
                     },
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+    pub fn add_phone(&self, phone: &Phone) -> Result<(), String> {
+        phone.validate()?;
+        self.open()?
+            .execute(
+                "INSERT INTO phones VALUES (?1,?2) ON CONFLICT(token) DO UPDATE SET app=excluded.app",
+                params![phone.token, phone.app],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub fn remove_phone(&self, token: &str) -> Result<(), String> {
+        self.open()?
+            .execute("DELETE FROM phones WHERE token=?1", [token])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub fn phones(&self) -> Result<Vec<Phone>, String> {
+        let db = self.open()?;
+        let mut stmt = db
+            .prepare("SELECT token,app FROM phones ORDER BY token")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(Phone {
+                    token: r.get(0)?,
+                    app: r.get(1)?,
                 })
             })
             .map_err(|e| e.to_string())?;

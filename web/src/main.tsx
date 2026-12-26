@@ -5,7 +5,9 @@ import { Session } from "./Session";
 import { sessionPath } from "./sessionView";
 import { WorkPage } from "./work/WorkPage";
 import { JobPage } from "./work/JobPage";
-import { interceptLinks, rememberChat, route } from "./work/navigate";
+import { interceptLinks, navigate, rememberChat, route } from "./work/navigate";
+import { nativeNotifications } from "./nativeApp";
+import { savePhone } from "./push";
 import "./styles.css";
 
 function Pages() {
@@ -44,6 +46,15 @@ function Pages() {
       {page?.page === "work" ? <WorkPage /> : page?.page === "job" && page.id ? <JobPage key={page.id} id={page.id} /> : session ? <Session id={session} /> : null}
     </div>}
   </>;
+}
+
+if (nativeNotifications) {
+  // The app opens a tapped notification here, without loading the page again.
+  (window as { covalentOpen?: (path: string) => void }).covalentOpen = (path) => {
+    if (route(path)) navigate(path); else location.assign(path);
+  };
+  // iOS can change a phone's token, so Covalent is told the current one on every start.
+  nativeNotifications.postMessage("state").then(savePhone).catch(() => {});
 }
 
 createRoot(document.getElementById("root")!).render(<StrictMode><Pages /></StrictMode>);

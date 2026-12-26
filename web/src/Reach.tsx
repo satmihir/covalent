@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { describe, request } from "./api";
-import { nativeApp } from "./nativeApp";
+import { nativeApp, nativeNotifications } from "./nativeApp";
+import { PhoneReach } from "./PhoneReach";
 import { restoreSubscription, sendTest, subscribe, unsupportedMessage, type Preferences, type PushSettings } from "./push";
 import "./reach.css";
 
@@ -102,7 +103,7 @@ export function Reach() {
     {loadError && <p className="reach-error" role="alert">Could not load notification settings: {loadError} <button type="button" onClick={() => setReload(n => n + 1)}>Try again</button></p>}
     {error && <p className="reach-error" role="alert">{error}</p>}
     <div className="reach-device">
-      {!supported ? <p className="reach-status">{unsupportedMessage(!!nativeApp, navigator.userAgent, window.isSecureContext)}</p> :
+      {nativeNotifications ? settings && <PhoneReach settings={settings} /> : !supported ? <p className="reach-status">{unsupportedMessage(!!nativeApp, navigator.userAgent, window.isSecureContext)}</p> :
         permission === "denied" ? <p className="reach-status">{blocked}</p> : checking ? null : subscribed ? <>
           <p className="reach-status">Notifications are on for this device.{settings && !Object.values(settings.prefs).some(Boolean) && " Nothing is sent while all the switches are off."}</p>
           <button type="button" className="reach-test" disabled={test === "sending"} onClick={() => void tryIt()}>{test === "sending" ? "Sending…" : "Send a test"}</button>

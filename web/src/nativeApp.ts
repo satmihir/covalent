@@ -3,10 +3,19 @@
  *  starts it in that chat, and posting null ends it. */
 type NativeApp = { postMessage: (message: { voice: string | null }) => void };
 
-type Webkit = { messageHandlers?: { covalent?: NativeApp } };
+/** PhoneState is whether the app may notify: off until the user is asked, or on with the token
+ *  that reaches this phone. */
+export type PhoneState = { state: "off" | "denied" } | { state: "on"; token: string; app: string };
+type NativeNotifications = { postMessage: (message: "state" | "ask") => Promise<PhoneState> };
+
+type Webkit = { messageHandlers?: { covalent?: NativeApp; covalentNotifications?: NativeNotifications } };
 
 export const nativeApp: NativeApp | null =
   (window as { webkit?: Webkit }).webkit?.messageHandlers?.covalent ?? null;
+
+/** nativeNotifications is the app's own notifications; null in a browser and in older apps. */
+export const nativeNotifications: NativeNotifications | null =
+  (window as { webkit?: Webkit }).webkit?.messageHandlers?.covalentNotifications ?? null;
 
 /** VOICE_ENDED is the window event the app sends when its voice mode has ended. Its detail is
  *  the reason, when it ended because something failed. */

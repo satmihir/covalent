@@ -151,8 +151,8 @@ locks or another app is in front, the way a native voice app does. Everything
 else Covalent does (chats, files, images, uploads) should be there too,
 without being built twice.
 
-Not in this design: the App Store, iPad layouts, Android, notifications, a
-lock-screen Live Activity, CarPlay, offline use, and running Covalent's server
+Not in this design: the App Store, iPad layouts, Android, notifications (added
+since, see the README), a lock-screen Live Activity, CarPlay, offline use, and running Covalent's server
 anywhere but the Mac.
 
 ## Why a web page cannot do this
