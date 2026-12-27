@@ -4,11 +4,15 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// Search has a new chat call `search_memory` and returns what the model was given for it.
-fn search(app: &Covalent, arguments: Value) -> String {
-    let chat = app.chat();
+pub fn search(app: &Covalent, arguments: Value) -> String {
+    search_from(app, &app.chat(), arguments)
+}
+
+/// Search_from has this chat do it.
+pub fn search_from(app: &Covalent, chat: &str, arguments: Value) -> String {
     app.model.push(Reply::call("search_memory", arguments));
     app.model.push(Reply::text("I looked."));
-    app.say(&chat, "What do you remember?");
+    app.say(chat, "What do you remember?");
     let input = app.model.requests().last().unwrap()["input"].clone();
     let items = input.as_array().unwrap().iter();
     let output = items

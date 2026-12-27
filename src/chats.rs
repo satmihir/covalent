@@ -1949,7 +1949,7 @@ impl Chats {
             .collect()
     }
 
-    /// Look_back answers a chat's `search_memory` call from the other chats.
+    /// Look_back answers a chat's `search_memory` call from the other chats and the notes of them.
     fn look_back(&self, chat_id: &str, call: &HostToolCall) -> HostToolOutcome {
         let argument = |name: &str| {
             let value = call.arguments[name].as_str().map(str::trim);
@@ -1967,26 +1967,37 @@ impl Chats {
             },
         };
         let found = (|| {
-            let query = argument("query").unwrap_or_default();
-            let meaning = self.memory.meaning(query);
-            let mut found = self.memory.search(&distill::Search {
-                query,
+            let (query, topic) = (argument("query"), argument("topic"));
+            if query.is_none() && topic.is_none() {
+                let message = "Give a query or a topic.";
+                return Err(Failure::new(400, "invalid_argument", message));
+            }
+            let meaning = query.and_then(|query| self.memory.meaning(query));
+            let search = distill::Search {
+                query: query.unwrap_or_default(),
                 meaning: meaning.as_ref(),
                 since_ms: day("since", false)?,
                 until_ms: day("until", true)?,
                 except: Some(chat_id),
                 limit: 20,
-            })?;
+            };
+            let few = distill::Search { limit: 8, ..search };
+            let notes = self.memory.noted(&few, topic)?;
+            let Some(query) = query else {
+                return Ok((notes, Vec::new()));
+            };
+            let mut found = self.memory.search(&search)?;
             let turns = self.store.lock().unwrap().turns(Some(chat_id))?;
             let asked = turns.iter().rfind(|turn| turn.role == distill::Role::User);
             if let Some(asked) = asked {
                 crate::memory::repeats_last(&mut found, &asked.text);
             }
-            self.said(found, query)
+            Ok((notes, self.said(found, query)?))
         })();
+        let found = found.and_then(|(notes, said)| Ok((self.dated(notes)?, said)));
         match found {
-            Ok(found) => {
-                let results: Vec<_> = found
+            Ok((notes, said)) => {
+                let results: Vec<_> = said
                     .iter()
                     .map(|said| {
                         serde_json::json!({"date": said.date, "speaker": said.speaker,
@@ -1996,7 +2007,7 @@ impl Chats {
                 HostToolOutcome {
                     ok: true,
                     message: String::new(),
-                    data: serde_json::json!({ "results": results }),
+                    data: serde_json::json!({"notes_about_the_user": notes, "results": results}),
                 }
             }
             Err(error) => HostToolOutcome {

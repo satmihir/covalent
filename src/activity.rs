@@ -1,3 +1,4 @@
+use crate::memory::SEARCH;
 use reagent::session_api::{BlockView, ContentBytes, EntryContent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -298,12 +299,12 @@ fn text(bytes: &ContentBytes) -> String {
     String::from_utf8_lossy(&bytes.bytes).into_owned()
 }
 
-/// Target reads the argument a row names: a search's text, an image's path, a repository, a
-/// coding Session's name, or a file's path.
+/// Target reads the argument a row names: a search's text or topic, an image's path, a repository,
+/// a coding Session's name, or a file's path.
 fn target(tool: &str, arguments: &[u8]) -> Option<String> {
     let key = match tool {
         "mcp_list" | "mcp_describe" | "mcp_call" => return None,
-        "search_text" | "repo_find" | crate::memory::SEARCH => "query",
+        "search_text" | "repo_find" | SEARCH => "query",
         "generate_image" => "output_path",
         "repo_clone" => "repo",
         crate::memory::REMEMBER => "fact",
@@ -312,7 +313,9 @@ fn target(tool: &str, arguments: &[u8]) -> Option<String> {
         _ => "path",
     };
     if let Ok(arguments) = serde_json::from_slice::<Value>(arguments) {
-        return arguments[key].as_str().map(str::to_owned);
+        let named = arguments[key].as_str().filter(|target| !target.is_empty());
+        let topic = || arguments["topic"].as_str().filter(|_| tool == SEARCH);
+        return named.or_else(topic).map(str::to_owned);
     }
     // Long arguments, such as a whole file's text, arrive cut short; the path usually comes first.
     let arguments = String::from_utf8_lossy(arguments);

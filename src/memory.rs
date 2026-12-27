@@ -30,6 +30,12 @@ const BY_WORDS: &str = r#"A search finds messages that have any of its words, an
 
 const BY_MEANING: &str = r#"A search finds messages that sound like it. The user's question rarely sounds like what they said when they told you, so do not search for the question. Send four to six searches at once, in one step, each one short sentence the user might have said in passing about a different side of the subject. Make it one particular thing with a plain detail, as people talk: a sentence that lists possibilities or stays general finds nothing. To find out where someone lives: "The landlord is raising our rent again", "We finally unpacked the last moving boxes", "My commute from the new neighborhood takes an hour", "The power went out and the driveway is full of snow". Some results will have nothing to do with the question. Unless that settles it, send one more such round, with names from what you found and with sides you had not thought of. Only then say what you could not find."#;
 
+/// NOTED tells a model of the notes, once there are any. The topics follow it.
+const NOTED: &str = "A search also finds notes about the user, which a model made from those chats. A note can be wrong or out of date, and what the user said themselves counts for more. The notes on a topic come all at once, the latest hundred or so if there are more, when you give the topic instead of a query. Do that first for a broad question, such as what the user likes, does, thinks or is working on, with all topics that may bear on it in one step. Then search for what the notes leave open. The topics, with how many notes each has: ";
+
+/// TOPICS bounds in bytes what a chat is told of the topics. The latest come first.
+const TOPICS: usize = 1_000;
+
 /// Memory is what chats know from earlier chats: facts every chat is told, and all that was
 /// said, which a chat can search.
 pub struct Memory {
@@ -146,6 +152,10 @@ impl Memory {
             Some(_) => (BY_MEANING, "One short sentence the user might have said."),
             None => (BY_WORDS, "The words to look for."),
         };
+        let mut description = [LOOK_BACK[0], how, LOOK_BACK[1]].join("\n\n");
+        if let Some(topics) = self.topics() {
+            description += &format!("\n\n{NOTED}{topics}.");
+        }
         [
             HostTool {
                 name: REMEMBER.into(),
@@ -155,15 +165,58 @@ impl Memory {
             },
             HostTool {
                 name: SEARCH.into(),
-                description: [LOOK_BACK[0], how, LOOK_BACK[1]].join("\n\n"),
+                description,
                 input_schema: json!({"type":"object","properties":{
                     "query":{"type":"string","description":query},
+                    "topic":{"type":"string","description":"Instead of a query, a topic to get the notes on."},
                     "since":{"type":"string","description":"Only from this day on, as YYYY-MM-DD."},
                     "until":{"type":"string","description":"Only up to and including this day, as YYYY-MM-DD."}
-                },"required":["query"],"additionalProperties":false}),
+                },"additionalProperties":false}),
                 read_only: true,
             },
         ]
+    }
+
+    /// Topics names what there are notes on, or None without notes.
+    fn topics(&self) -> Option<String> {
+        let topics = self.notes.as_ref()?.lock().unwrap().topics();
+        let mut left = TOPICS;
+        let named: Vec<String> = topics
+            .iter()
+            .map(|topic| format!("{} ({})", topic.name, topic.notes))
+            .take_while(|topic| {
+                let fits = topic.len() + 2 <= left;
+                left = left.saturating_sub(topic.len() + 2);
+                fits
+            })
+            .collect();
+        (!named.is_empty()).then(|| named.join(", "))
+    }
+
+    /// Noted finds notes: those on a topic, the latest first, as far as they fit in one result, or
+    /// else those that bear most on the query.
+    pub fn noted(&self, search: &Search, topic: Option<&str>) -> Result<Vec<Note>, Failure> {
+        let Some(notes) = &self.notes else {
+            return Ok(Vec::new());
+        };
+        let mut notes = notes.lock().unwrap();
+        let Some(topic) = topic else {
+            return Ok(notes.search(search)?);
+        };
+        let dates = search.since_ms.unwrap_or(i64::MIN)..=search.until_ms.unwrap_or(i64::MAX);
+        let elsewhere = |note: &Note| note.said().any(|s| Some(&*s.session) != search.except);
+        let mut left = RESULTS;
+        let listed = notes.list().into_iter().filter(|note| {
+            note.topic.eq_ignore_ascii_case(topic)
+                && dates.contains(&note.at_ms())
+                && elsewhere(note)
+        });
+        let fits = |note: &Note| {
+            let rest = left.checked_sub(note.text.len());
+            left = rest.unwrap_or(0);
+            rest.is_some()
+        };
+        Ok(listed.take_while(fits).collect())
     }
 
     pub fn search(&self, search: &Search) -> Result<Vec<Found>, Failure> {
