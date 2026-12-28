@@ -479,17 +479,13 @@ impl Store {
         )?;
         let rows = statement.query_map([chat_id], |row| {
             let role: String = row.get(2)?;
-            Ok(distill::Turn {
-                id: row.get(0)?,
-                session: row.get(1)?,
-                role: if role == "user" {
-                    distill::Role::User
-                } else {
-                    distill::Role::Assistant
-                },
-                at_ms: row.get(3)?,
-                text: row.get(4)?,
-            })
+            let role = match role.as_str() {
+                "user" => distill::Role::User,
+                _ => distill::Role::Assistant,
+            };
+            let (id, chat, text): (String, String, String) =
+                (row.get(0)?, row.get(1)?, row.get(4)?);
+            Ok(distill::Turn::said(&id, &chat, role, row.get(3)?, &text))
         })?;
         rows.collect()
     }

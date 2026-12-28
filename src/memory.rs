@@ -1,11 +1,12 @@
 use crate::chats::Failure;
 use distill::{
     Candidates, Embedder, Error, Fact, Found, History, Note, Notes, Pinned, Reading, Role, Search,
-    Source, Turn, Vector,
+    Source, Turn,
 };
 use reagent::session_api::{HostTool, HostToolCall, HostToolOutcome};
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -15,9 +16,11 @@ pub const REMEMBER: &str = "remember";
 /// SEARCH names the tool a chat looks through earlier chats with.
 pub const SEARCH: &str = "search_memory";
 
-/// RESULTS and RESULT bound in bytes what one search adds to a chat, together and each.
-const RESULTS: usize = 16_000;
-const RESULT: usize = 3_000;
+/// ROOM bounds in tokens, of four characters each, what one search adds to a chat.
+pub const ROOM: usize = 4_000;
+
+/// BATCH is how many turns are embedded before they are kept, so that a restart loses little.
+const BATCH: usize = 32;
 
 /// LOOK_BACK describes the search to a model, with BY_WORDS or BY_MEANING in the middle. Each round
 /// of searches costs the user seconds, and a search almost none, so it asks for several at once.
@@ -47,8 +50,6 @@ pub struct Memory {
     notes: Option<Mutex<Notes>>,
     /// embedder is None without a model, and searches then go by words alone.
     embedder: Option<Embedder>,
-    /// embedding lets one thread at a time make vectors. Searches do not wait for it.
-    embedding: Mutex<()>,
     candidates: Mutex<Candidates>,
     /// reading lets one message at a time be read for evidence, so that two do not add one fact
     /// twice. It is held during a model's reply, so nothing else waits for it.
@@ -58,7 +59,9 @@ pub struct Memory {
 impl Memory {
     /// Open keeps memory in its own folder of Covalent's data.
     pub fn open(data: &Path) -> Self {
-        let history = History::open(data.join("memory/history"))
+        // `memory/history` is what an earlier Covalent kept, in another form. It is left alone.
+        let history = History::open(data.join("memory/recall"))
+            .and_then(|history| forgotten_before(history, &data.join("memory/history")))
             .inspect_err(|e| eprintln!("covalent: chats cannot be searched: {e}"))
             .ok();
         let notes = Notes::open(data.join("memory/notes"))
@@ -69,7 +72,6 @@ impl Memory {
             history: history.map(Mutex::new),
             notes: notes.map(Mutex::new),
             embedder: embedder(&data.join("memory/model")),
-            embedding: Mutex::new(()),
             candidates: Mutex::new(Candidates::new(data.join("memory"))),
             reading: Mutex::new(()),
         };
@@ -106,43 +108,57 @@ impl Memory {
     }
 
     /// Keep adds turns to what can be searched; those it has or was told to forget change nothing.
+    /// With a model it embeds them, and what was kept while there was none: a sentence takes 10 to
+    /// 20 ms, and every chat of a long-used Covalent many minutes. Searches go on meanwhile.
     pub fn keep(&self, turns: &[Turn]) {
         let Some(history) = &self.history else { return };
-        if let Err(error) = history.lock().unwrap().add(turns) {
-            eprintln!("covalent: keep a chat for searching: {error}");
-        }
-    }
-
-    /// Embed makes the vectors that kept turns still lack, the latest first. The first time, that
-    /// takes minutes.
-    pub fn embed(&self) {
-        let (Some(history), Some(embedder)) = (&self.history, &self.embedder) else {
-            return;
-        };
-        let _embedding = self.embedding.lock().unwrap();
-        loop {
-            let turns = history.lock().unwrap().unembedded(embedder, 32);
-            let embedded = turns.and_then(|turns| {
-                for turn in &turns {
-                    let vector = embedder.vector(&turn.text);
-                    history.lock().unwrap().embed(&turn.id, &vector)?;
-                }
-                Ok(turns.len())
-            });
-            match embedded {
-                Ok(0) => return,
-                Ok(_) => {}
-                Err(error) => {
-                    eprintln!("covalent: prepare chats for searching by meaning: {error}");
-                    return;
-                }
+        let new = history.lock().unwrap().missing(turns);
+        let new: Vec<Turn> = new.into_iter().cloned().collect();
+        for batch in new.chunks(BATCH) {
+            let prepared = self.prepared(batch);
+            let kept = prepared.and_then(|prepared| history.lock().unwrap().keep(prepared));
+            if let Err(error) = kept {
+                eprintln!("covalent: keep a chat for searching: {error}");
+                return;
             }
         }
+        if self.embedder.is_none() {
+            return;
+        }
+        let blank: Vec<Turn> = {
+            let history = history.lock().unwrap();
+            history.blank().into_iter().cloned().collect()
+        };
+        if blank.is_empty() {
+            return;
+        }
+        let prepared = self.prepared(&blank);
+        let embedded = prepared.and_then(|prepared| history.lock().unwrap().replace(prepared));
+        if let Err(error) = embedded {
+            eprintln!("covalent: prepare chats for searching by meaning: {error}");
+        }
     }
 
-    /// Meaning gives what a search by meaning goes by, or None without a model.
-    pub fn meaning(&self, query: &str) -> Option<Vector> {
-        self.embedder.as_ref().map(|model| model.vector(query))
+    /// Embed_notes embeds the notes that no search has seen, so that the next search need not.
+    pub fn embed_notes(&self) {
+        let Some(notes) = &self.notes else { return };
+        let filled = notes.lock().unwrap().fill(&mut |texts| self.vectors(texts));
+        if let Err(error) = filled {
+            eprintln!("covalent: prepare notes for searching: {error}");
+        }
+    }
+
+    fn prepared(&self, turns: &[Turn]) -> Result<distill::Prepared, Error> {
+        let turns: Vec<&Turn> = turns.iter().collect();
+        History::prepare(&turns, &mut |texts| self.vectors(texts))
+    }
+
+    /// Vectors embeds texts. Without a model it gives empty vectors, which Distill takes to say so.
+    fn vectors(&self, texts: &[&str]) -> Vec<Vec<f32>> {
+        match &self.embedder {
+            Some(embedder) => embedder.vectors(texts),
+            None => vec![Vec::new(); texts.len()],
+        }
     }
 
     /// Tools declares `remember` and `search_memory` to a new chat. What makes a good search
@@ -201,26 +217,37 @@ impl Memory {
         };
         let mut notes = notes.lock().unwrap();
         let Some(topic) = topic else {
-            return Ok(notes.search(search)?);
+            return Ok(notes.search(search, &mut |texts| self.vectors(texts))?);
         };
         let dates = search.since_ms.unwrap_or(i64::MIN)..=search.until_ms.unwrap_or(i64::MAX);
         let elsewhere = |note: &Note| note.said().any(|s| Some(&*s.session) != search.except);
-        let mut left = RESULTS;
+        let mut left = search.room;
         let listed = notes.list().into_iter().filter(|note| {
             note.topic.eq_ignore_ascii_case(topic)
                 && dates.contains(&note.at_ms())
                 && elsewhere(note)
         });
         let fits = |note: &Note| {
-            let rest = left.checked_sub(note.text.len());
+            let rest = left.checked_sub(note.text.chars().count().div_ceil(4));
             left = rest.unwrap_or(0);
             rest.is_some()
         };
         Ok(listed.take_while(fits).collect())
     }
 
+    /// Search finds what bears most on a query, by its meaning and its words. Without a model it
+    /// finds only what has a word of it, as nothing else tells a message that bears on it apart.
     pub fn search(&self, search: &Search) -> Result<Vec<Found>, Failure> {
-        Ok(self.history()?.lock().unwrap().search(search)?)
+        let mut history = self.history()?.lock().unwrap();
+        if self.embedder.is_none() {
+            return Ok(history.mentioning(search));
+        }
+        Ok(history.search(search, &mut |texts| self.vectors(texts), None)?)
+    }
+
+    /// Mentioning finds only what has a word of the query.
+    pub fn mentioning(&self, search: &Search) -> Result<Vec<Found>, Failure> {
+        Ok(self.history()?.lock().unwrap().mentioning(search))
     }
 
     /// Forget_turns removes turns from what can be searched, for good.
@@ -247,7 +274,7 @@ impl Memory {
         };
         let mut notes = notes.lock().unwrap();
         let history = history.lock().unwrap();
-        notes.next(&history, now_ms, day)
+        notes.next(&history, now_ms, day, &mut |texts| self.vectors(texts))
     }
 
     /// Note keeps what a model noted of a reading.
@@ -257,10 +284,7 @@ impl Memory {
         };
         let mut notes = notes.lock().unwrap();
         notes.apply(reading, reply, &history.lock().unwrap())?;
-        match &self.embedder {
-            Some(embedder) => notes.embed(embedder),
-            None => Ok(()),
-        }
+        notes.fill(&mut |texts| self.vectors(texts))
     }
 
     /// Notes lists the notes, the latest first.
@@ -361,6 +385,21 @@ fn embedder(dir: &Path) -> Option<Embedder> {
         .ok()
 }
 
+/// Forgotten_before has a history forget what the one of an earlier Covalent was told to, whose
+/// file `forgotten` has an ID in quotes on each line. Without this, keeping every chat anew would
+/// bring those messages back.
+fn forgotten_before(mut history: History, before: &Path) -> Result<History, Error> {
+    let lines = match std::fs::read_to_string(before.join("forgotten")) {
+        Ok(lines) => lines,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(history),
+        Err(error) => return Err(error.into()),
+    };
+    let ids = lines.lines().map(serde_json::from_str::<String>);
+    let ids: Result<Vec<String>, _> = ids.collect();
+    history.forget(&ids.map_err(|e| Error::Store(format!("{}: {e}", before.display())))?)?;
+    Ok(history)
+}
+
 /// Repeats_last moves what the user said before that adds no word to the question they are asking
 /// now behind the other results: having asked already is no answer.
 pub fn repeats_last(found: &mut [Found], question: &str) {
@@ -372,24 +411,8 @@ pub fn repeats_last(found: &mut [Found], question: &str) {
     };
     let question = words(question);
     found.sort_by_key(|result| {
-        result.turn.role == Role::User && words(&result.turn.text).is_subset(&question)
+        result.role == Role::User && words(&result.text).is_subset(&question)
     });
-}
-
-/// Fitted shortens found texts to what one search may add to a chat, leaving out the last ones
-/// if they do not fit. Each text keeps the part that has the most of the words that were sought.
-pub fn fitted(found: Vec<Found>, query: &str) -> Vec<Found> {
-    let mut left = RESULTS;
-    let mut fitted = Vec::new();
-    for mut result in found {
-        result.turn.text = around(&result.turn.text, query, RESULT);
-        let Some(rest) = left.checked_sub(result.turn.text.len()) else {
-            break;
-        };
-        left = rest;
-        fitted.push(result);
-    }
-    fitted
 }
 
 /// Around gives at most `limit` bytes of a text, the part with most words of the query.
@@ -429,6 +452,8 @@ pub fn speaker(role: Role) -> &'static str {
     match role {
         Role::User => "user",
         Role::Assistant => "assistant",
+        Role::Tool => "tool",
+        Role::System => "system",
     }
 }
 
@@ -437,7 +462,7 @@ impl From<Error> for Failure {
         let (status, code) = match error {
             Error::NotFound(_) => (404, "not_found"),
             Error::Full(_) | Error::Refused(_) => (400, "invalid_argument"),
-            Error::Io(_) | Error::Store(_) => (500, "memory"),
+            Error::Io(_) | Error::Store(_) | Error::Model(_) => (500, "memory"),
         };
         Self::new(status, code, error.to_string())
     }

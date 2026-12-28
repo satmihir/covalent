@@ -14,10 +14,11 @@ const LONGEST: usize = 4000;
 /// message that was not read only counts for nothing.
 pub fn gather(launch: &Launch, memory: &Memory, turn: &Turn) {
     // "Yes" and "go on" say nothing, and a scripted model has nothing to say of the rest.
-    if turn.text.split_whitespace().count() < 3 || launch.scripted.is_some() {
+    let text = turn.text();
+    if text.split_whitespace().count() < 3 || launch.scripted.is_some() {
         return;
     }
-    let message: String = turn.text.chars().take(LONGEST).collect();
+    let message: String = text.chars().take(LONGEST).collect();
     let gathered = memory.gather(turn, &message, |question| {
         let options = SessionOptions {
             instructions: Some(OBSERVE.into()),

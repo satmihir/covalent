@@ -15,7 +15,7 @@ fn age(app: &mut Covalent) {
     )
     .unwrap();
     // The history is made again from the store, with the new times.
-    std::fs::remove_dir_all(app.data().join("memory/history")).unwrap();
+    std::fs::remove_dir_all(app.data().join("memory/recall")).unwrap();
     app.restart();
 }
 

@@ -517,21 +517,23 @@ impl Chats {
             memory: Memory::open(&launch.data),
             launch,
         });
-        // Chats from before they could be searched, and what a crash kept from being added.
-        chats.keep(None);
+        // Chats from before they could be searched, and what a crash kept from being added. That
+        // can take minutes, so nothing waits for it.
+        let all = chats.clone();
+        std::thread::spawn(move || {
+            all.keep(None);
+            all.memory.embed_notes();
+        });
         chats
     }
 
-    /// Keep lets one chat, or every chat, be searched as far as it has come: by words at once, and
-    /// by meaning when a thread in the background is done.
-    fn keep(self: &Arc<Self>, chat_id: Option<&str>) {
+    /// Keep lets one chat, or every chat, be searched as far as it has come.
+    fn keep(&self, chat_id: Option<&str>) {
         let turns = self.store.lock().unwrap().turns(chat_id);
         match turns {
             Ok(turns) => self.memory.keep(&turns),
             Err(error) => eprintln!("covalent: keep a chat for searching: {error}"),
         }
-        let chats = self.clone();
-        std::thread::spawn(move || chats.memory.embed());
     }
 
     /// Coding is how these chats reach coding Sessions.
@@ -1914,15 +1916,15 @@ impl Chats {
     /// Search_memory finds what was said about something in every chat, for the Memory screen. It
     /// goes by words alone, so that what is offered for forgetting has some of them.
     pub fn search_memory(&self, query: &str) -> Result<Vec<Said>, Failure> {
-        let found = self.memory.search(&distill::Search {
+        let found = self.memory.mentioning(&distill::Search {
             query,
-            meaning: None,
             since_ms: None,
             until_ms: None,
             except: None,
-            limit: 50,
+            hits: 50,
+            room: crate::memory::ROOM,
         })?;
-        self.said(found, query)
+        self.said(found)
     }
 
     /// Forget_turns takes messages out of what searches find. The chats still show them.
@@ -1930,20 +1932,20 @@ impl Chats {
         self.memory.forget_turns(ids)
     }
 
-    fn said(&self, found: Vec<distill::Found>, query: &str) -> Result<Vec<Said>, Failure> {
-        let found = crate::memory::fitted(found, query);
+    /// Said names the chat and the day of each found message. A long one comes as the part of it
+    /// that was sought.
+    fn said(&self, found: Vec<distill::Found>) -> Result<Vec<Said>, Failure> {
         let store = self.store.lock().unwrap();
         found
             .into_iter()
             .map(|found| {
-                let turn = found.turn;
                 Ok(Said {
-                    chat: store.chat(&turn.session)?.and_then(|chat| chat.title),
-                    date: store.day(turn.at_ms)?,
-                    speaker: crate::memory::speaker(turn.role),
-                    chat_id: turn.session,
-                    id: turn.id,
-                    text: turn.text,
+                    chat: store.chat(&found.session)?.and_then(|chat| chat.title),
+                    date: store.day(found.at_ms)?,
+                    speaker: crate::memory::speaker(found.role),
+                    chat_id: found.session,
+                    id: found.id,
+                    text: found.text,
                 })
             })
             .collect()
@@ -1972,27 +1974,26 @@ impl Chats {
                 let message = "Give a query or a topic.";
                 return Err(Failure::new(400, "invalid_argument", message));
             }
-            let meaning = query.and_then(|query| self.memory.meaning(query));
             let search = distill::Search {
                 query: query.unwrap_or_default(),
-                meaning: meaning.as_ref(),
                 since_ms: day("since", false)?,
                 until_ms: day("until", true)?,
                 except: Some(chat_id),
-                limit: 20,
+                hits: 20,
+                room: crate::memory::ROOM,
             };
-            let few = distill::Search { limit: 8, ..search };
+            let few = distill::Search { hits: 8, ..search };
             let notes = self.memory.noted(&few, topic)?;
-            let Some(query) = query else {
+            if query.is_none() {
                 return Ok((notes, Vec::new()));
-            };
+            }
             let mut found = self.memory.search(&search)?;
             let turns = self.store.lock().unwrap().turns(Some(chat_id))?;
             let asked = turns.iter().rfind(|turn| turn.role == distill::Role::User);
             if let Some(asked) = asked {
-                crate::memory::repeats_last(&mut found, &asked.text);
+                crate::memory::repeats_last(&mut found, &asked.text());
             }
-            Ok((notes, self.said(found, query)?))
+            Ok((notes, self.said(found)?))
         })();
         let found = found.and_then(|(notes, said)| Ok((self.dated(notes)?, said)));
         match found {

@@ -115,6 +115,28 @@ fn what_is_forgotten_is_not_found_or_brought_back_by_a_restart() {
 }
 
 #[test]
+fn what_an_earlier_covalent_forgot_stays_forgotten() {
+    let mut app = Covalent::start(vec![]);
+    let first = app.chat();
+    app.say(&first, "Maren is allergic to walnuts.");
+    app.say(&first, "Our car is a blue Volvo.");
+    let id = found(&app, "walnuts")[0]["id"].clone();
+
+    // As an earlier Covalent left it: its own folder with what it forgot, and no other.
+    app.stop();
+    let memory = app.data().join("memory");
+    std::fs::remove_dir_all(memory.join("recall")).unwrap();
+    std::fs::create_dir(memory.join("history")).unwrap();
+    std::fs::write(memory.join("history/forgotten"), format!("{id}\n")).unwrap();
+    app.restart();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while found(&app, "Volvo").is_empty() {
+        assert!(Instant::now() < deadline, "{}", app.log());
+    }
+    assert!(found(&app, "walnuts").is_empty());
+}
+
+#[test]
 fn a_deleted_chat_leaves_its_words_nowhere() {
     let mut app = Covalent::start(vec![]);
     let (doomed, kept) = (app.chat(), app.chat());
