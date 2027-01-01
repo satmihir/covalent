@@ -10,6 +10,7 @@ const PICTURES = ["png", "jpg", "jpeg", "webp", "gif", "bmp"];
 export function kind(path: string, size: number): "picture" | "text" | "download" {
   const extension = path.split(".").pop()?.toLowerCase() ?? "";
   if (path.includes(".") && PICTURES.includes(extension)) return "picture";
+  if (path.toLowerCase().endsWith(".pdf")) return "download";
   return size <= LARGEST_TEXT ? "text" : "download";
 }
 
@@ -61,7 +62,7 @@ export function folderPath(path: string, workspace?: string | null): string | nu
 
 /** Touched lists the files a reply created or changed, in the order it first touched them. */
 export function touched(activity: Action[], workspace?: string | null): string[] {
-  const writers = ["write_file", "edit_file", "generate_image"];
+  const writers = ["write_file", "edit_file", "generate_image", "render_pdf_page"];
   const paths = activity
     .filter((a) => writers.includes(a.tool))
     .flatMap((a) => a.targets?.length ? a.targets : a.state === "done" && a.target ? [a.target] : [])

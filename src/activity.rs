@@ -132,7 +132,7 @@ pub fn record(activity: &mut Vec<Action>, content: &EntryContent) -> bool {
             } else {
                 data["operation"].as_str().map(str::to_owned)
             };
-            if action.target.is_none() {
+            if action.target.is_none() || (action.tool == "render_pdf_page" && outcome.ok) {
                 action.target = data["path"].as_str().map(str::to_owned);
             }
             if !outcome.ok {

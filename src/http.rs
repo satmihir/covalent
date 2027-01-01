@@ -1702,6 +1702,30 @@ mod tests {
                         return;
                     }
                     let input = body["input"].to_string();
+                    if input.contains("Read the attached report.") {
+                        if input.contains("function_call_output") {
+                            let reply = if input.contains("Orchid shipment") {
+                                "Orchids on page 2."
+                            } else {
+                                "Missing PDF text."
+                            };
+                            send(done(reply, false));
+                        } else if input.contains("report.PDF (pdf, ")
+                            && body["tools"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .any(|t| t["name"] == "read_pdf")
+                        {
+                            let call = json!({"type":"function_call","id":"fc_pdf","call_id":"call_pdf","name":"read_pdf","arguments":json!({"path":"report.PDF","start_page":2}).to_string(),"status":"completed"});
+                            send(
+                                json!({"type":"response.completed","response":{"id":"fixture","status":"completed","model":body["model"],"output":[call],"usage":{"input_tokens":5,"output_tokens":2}}}),
+                            );
+                        } else {
+                            send(done("Missing PDF attachment or tool.", false));
+                        }
+                        return;
+                    }
                     if input.contains("Inspect the color swatch.") {
                         let mut log = std::fs::OpenOptions::new()
                             .create(true)
@@ -3389,6 +3413,41 @@ mod tests {
             let (status, _) = call(&app, "POST", &format!("/api/chats/{id}/messages"), send).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{attachments}");
         }
+    }
+
+    #[tokio::test]
+    async fn uploaded_pdf_text_reaches_the_model_and_activity_names_the_file() {
+        let release = tempfile::tempdir().unwrap();
+        let env = [
+            ("OPENAI_API_KEY", "covalent-test-key".to_owned()),
+            (
+                "REAGENT_OPENAI_BASE_URL",
+                stream_provider(release.path().join("release")),
+            ),
+        ];
+        if !isolated(
+            "http::tests::uploaded_pdf_text_reaches_the_model_and_activity_names_the_file",
+            &env,
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _, id) = fake_chat(dir.path()).await;
+        let (status, saved) = put(
+            &app,
+            &format!("/api/chats/{id}/files/report.PDF"),
+            crate::pdf::fixture("Orchid shipment"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        let send = json!({"request_id":"r1","text":"Read the attached report.","attachments":[saved["path"]]});
+        let (status, sent) = call(&app, "POST", &format!("/api/chats/{id}/messages"), send).await;
+        assert_eq!(status, StatusCode::OK, "{sent}");
+        let body = settled(&app, &id).await;
+        let reply = &body["messages"][1];
+        assert_eq!(reply["text"], "Orchids on page 2.", "{body}");
+        assert_eq!(reply["activity"][0]["target"], "report.PDF");
+        assert_eq!(reply["activity"][0]["state"], "done");
     }
 
     #[tokio::test]

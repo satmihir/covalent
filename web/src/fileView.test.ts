@@ -10,6 +10,7 @@ function action(tool: string, target: string | null, state: Action["state"] = "d
 test("pictures show inline, small files as text, and the rest as downloads", () => {
   assert.equal(kind("boat.PNG", 10 * LARGEST_TEXT), "picture");
   assert.equal(kind("art/sketch.webp", 1), "picture");
+  assert.equal(kind("scan.PDF", 100), "download");
   assert.equal(kind("notes.md", LARGEST_TEXT), "text");
   assert.equal(kind("Makefile", 10), "text");
   assert.equal(kind("png", 10), "text");
@@ -41,9 +42,11 @@ test("a reply's touched files are the ones it finished writing, editing or drawi
     action("edit_file", "b.md"),
     action("edit_file", "c.md", "failed"),
     action("generate_image", "boat.png"),
+    action("read_pdf", "book.pdf"),
+    action("render_pdf_page", "pdf-page-1.png"),
     action("write_file", "d.md", "working"),
     action("delete_file", "e.md"),
     action("write_file", null),
   ];
-  assert.deepEqual(touched(activity), ["b.md", "boat.png"]);
+  assert.deepEqual(touched(activity), ["b.md", "boat.png", "pdf-page-1.png"]);
 });

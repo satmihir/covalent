@@ -325,6 +325,8 @@ const VERBS: Record<string, [string, string, string]> = {
   edit_file: ["Editing", "Edited", "edit"],
   delete_file: ["Deleting", "Deleted", "delete"],
   read_file: ["Reading", "Read", "read"],
+  read_pdf: ["Reading", "Read", "read"],
+  render_pdf_page: ["Rendering a page of", "Created", "render a page of"],
   view_image: ["Looking at", "Looked at", "look at"],
   list_files: ["Listing", "Listed", "list"],
   search_text: ["Searching for", "Searched for", "search for"],
@@ -372,7 +374,7 @@ function label(action: Action): string {
 
 /** Opens says whether a finished call left a file worth opening from its row. */
 function opens(action: Action): boolean {
-  return action.state === "done" && !!action.target && ["read_file", "view_image", "write_file", "edit_file", "generate_image"].includes(action.tool);
+  return action.state === "done" && !!action.target && ["read_file", "read_pdf", "render_pdf_page", "view_image", "write_file", "edit_file", "generate_image"].includes(action.tool);
 }
 
 /** SessionLink opens a coding session's live view in a new tab. */
