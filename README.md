@@ -27,7 +27,7 @@ going, give it more to do, or stop it, without touching a keyboard.
 - **Pick the model for each chat.** OpenAI and Claude models, each with its
   reasoning effort, from one grid, on a ChatGPT plan or your own API keys.
   Switch in the middle of a chat and the history comes along.
-- **Work with files and pictures.** Every chat has a folder of its own. Drop
+- **Work with files and pictures.** Chats have folders for files; forks share their folder. Drop
   files in, and the model reads and edits them, looks at pictures, and, with
   an OpenAI key, makes new ones.
 - **Search the web**, with the pages it used listed under the reply.
@@ -348,7 +348,7 @@ There are two ways to forget, and neither can be undone:
   ones you pick: no chat finds them again. They stay readable in their own chat.
   Deleting a pinned fact searches for the messages it may have come from.
 - **Delete a chat,** from its menu in the sidebar. This erases its messages,
-  files, re:agent Session and traces. Facts it pinned stay until you delete
+  unshared files, re:agent Session and traces. Facts it pinned stay until you delete
   them in Memory. What another chat found in it stays in that
   chat, as do previews of its pictures in re:agent's shared cache, and copies in
   your backups. A chat that is replying has to finish first.
@@ -605,11 +605,27 @@ Apple, so Apple can read the job's title and the line under it.
 
 ## Files
 
-Each new chat has a folder of its own, `workspaces/<name>/` in Covalent's data
+A new chat starts with a folder, `workspaces/<name>/` in Covalent's data
 folder, and its model can list, read, search, create, edit and delete files
 there with re:agent's file tools. Ask for a file ("write a packing list as
 Markdown", "add sunscreen to it") and the reply lists what the model did, each
 call as one row while it works, folded to one line afterwards.
+
+**Fork from here** starts an independent chat through a completed message or
+reply, including the latest. It uses current instructions and tools with the
+source's model, effort and server selection. The source stays as it was. Job
+cards, pending questions and approvals do not transfer. A message no longer
+identifiable in the model's retained history cannot be used as a fork point.
+
+Forks share **the same live folder**. Even files uploaded after the selected
+message are present. Editing or deleting a file in either chat changes it for
+both. There is no snapshot or rollback. Deleting a chat removes the folder
+only when no other chat, including an archived chat, still uses it.
+
+The action is hidden on servers without re:agent's `SessionApi::fork`. The
+current dependency pins predate that API; after reactor and Covalent move to
+the same compatible re:agent revision, remove the temporary `reagent_fork`
+build guard and enable `fork_available` in the chat list response.
 
 The folder button in a chat's header opens the files panel beside the thread.
 It lists the chat's files (the first 500, in path order), marks the ones the
@@ -637,7 +653,7 @@ of text per page). On Linux install `poppler-utils` and `util-linux` for
 For scans and diagrams, the assistant can save a page as a new PNG in the
 chat folder and inspect it with `view_image` when available. There is no OCR
 service. Encrypted PDFs need an unlocked copy. Existing chats retain the
-instructions and tools they opened with; start a new chat to get PDF tools.
+instructions and tools they opened with; start a new chat or fork one to get PDF tools.
 
 A chat cannot run programs or commands itself (coding sessions can; see below),
 and its file tools stay inside its own folder. One reply can make at most 40
@@ -647,7 +663,7 @@ history to recover it. The visible thread and files stay intact, but the model
 remembers earlier turns only as the summary describes them; summarizing also
 uses a model request. If recovery fails, the message is not sent and you can
 try again. Web search stays on, so a chat that has read a file could put its
-text into a search query. Folders are never deleted, including when a chat is archived.
+text into a search query. Archiving a chat keeps its folder.
 Chats created before folders existed keep working as they did, without files.
 
 Covalent answers only requests addressed to this machine (`127.0.0.1`,
@@ -664,7 +680,7 @@ image then sits above a short reply. Click it to open it at full size, or use
 the download button. It works in OpenAI and Claude chats alike; an OpenAI model
 also sees a small copy of what it made, a Claude model is only told it was made.
 
-Images are saved as PNG files in the chat's folder and are never deleted. Each
+Images are saved as PNG files in the chat's folder. Each
 one costs about four cents on the API key, apart from any ChatGPT plan. The
 image prompt goes to OpenAI, also in chats whose model is Claude. Pictures made
 before chats had folders stay in `images/` in the data folder.

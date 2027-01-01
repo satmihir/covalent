@@ -37,7 +37,7 @@ import { ModelPicker } from "./ModelPicker";
 import { emptyConsent, McpConsentState } from "./mcpConsent";
 import type { Choice } from "./modelGrid";
 import { pairedReply } from "./pairedReply";
-import { DeleteChat } from "./DeleteChat";
+import { ChatDialog } from "./ChatDialog";
 import { Memory } from "./Memory";
 import { Personalization } from "./Personalization";
 import { Sidebar } from "./Sidebar";
@@ -201,6 +201,8 @@ export function App({ active = true }: { active?: boolean }) {
   const [remembering, setRemembering] = useState(false);
   /** deleting is the chat the user is asked about before it is erased. */
   const [deleting, setDeleting] = useState<string | null>(null);
+  const [forkPoint, setForkPoint] = useState<Message | null>(null);
+  const [forkAvailable, setForkAvailable] = useState(false);
   const [facts, setFacts] = useState<Fact[] | null>(null);
   const [connecting, setConnecting] = useState(false);
   // openChat is the open chat as last read, including an archived one the sidebar omits.
@@ -324,6 +326,7 @@ export function App({ active = true }: { active?: boolean }) {
       current.current = id;
       consent.select(id);
       setChatId(id);
+      setForkPoint(null);
       const inFlight = id === null ? undefined : sends.current.get(id);
       setMessages(inFlight ?? []);
       setJobs([]);
@@ -503,6 +506,7 @@ export function App({ active = true }: { active?: boolean }) {
       throw new Error("Could not load chat settings.");
     }
     chatsApplied.current = request;
+    setForkAvailable(response.fork_available === true);
     const enabled = !!mcp_servers?.length;
     const newlyEnabled = enabled && !mcpConfigured.current;
     mcpConfigured.current = enabled;
@@ -662,6 +666,8 @@ export function App({ active = true }: { active?: boolean }) {
         }
       } else if (event.type === "deleted") {
         removeChat(event.chat_id);
+        // An archived sibling may have been the last other owner of a listed chat's folder.
+        if (chatsRef.current.some((chat) => chat.workspace_shared)) void refreshChats().catch(() => {});
       } else if (event.type === "job") {
         if (event.job.chat_id === current.current) {
           jobEvents.current.push(event.job);
@@ -981,6 +987,8 @@ export function App({ active = true }: { active?: boolean }) {
   const erase = async (id: string) => {
     await api.deleteChat(id);
     removeChat(id);
+    // The delete can succeed even when this page missed its event.
+    if (chatsRef.current.some((chat) => chat.workspace_shared)) void refreshChats().catch(() => {});
   };
 
   const archive = async (id: string) => {
@@ -1057,7 +1065,8 @@ export function App({ active = true }: { active?: boolean }) {
   // A notice about a re:agent session can arrive while a reply is still being written.
   const last = [...messages].reverse().find((m) => m.role !== "notice");
   const running = last?.role === "assistant" && last.status === "pending";
-  const title = incognito ? "Incognito" : chats.find((c) => c.id === chatId)?.title ?? openChat?.title;
+  const listed = chats.find((c) => c.id === chatId);
+  const title = incognito ? "Incognito" : listed?.title ?? openChat?.title;
   const empty = !chatId && messages.length === 0;
   const archived = openChat?.archived_at_ms != null;
   const settingsPending = bootstrapping || savingSettings || (!incognito && !!mcpServers?.length && !!chatId && !openChat);
@@ -1160,6 +1169,23 @@ export function App({ active = true }: { active?: boolean }) {
   const opened = openChat?.model ? { model: openChat.model, effort: openChat.effort } : null;
   const choice: Choice | null = chatId ? opened : (newChoice ?? defaultChoice);
   const folder = chatId && openChat?.workspace ? chatId : null;
+  const sharedFiles = folder && ((listed?.workspace_shared ?? openChat?.workspace_shared) ||
+    chats.some((chat) => chat.id !== chatId && chat.workspace === openChat?.workspace));
+  const canFork = forkAvailable && !!folder && !incognito && !archived && !mcpBusy && !dictating &&
+    !messages.some((m) => m.status === "pending");
+  const fork = async (point: Message) => {
+    if (!canFork || current.current !== point.chat_id || sends.current.has(point.chat_id) || consent.view.blocked ||
+        !messagesRef.current.some((m) => m.id === point.id && m.status === "complete")) {
+      throw new Error("This chat changed. Close this dialog and try again.");
+    }
+    const selected = selection.current;
+    const chat = await api.fork(point.chat_id, point.id);
+    chatsRevision.current++;
+    // Another device or the event stream may have listed this fork already.
+    setChats((list) => list.some((item) => item.id === chat.id) ? list :
+      [chat, ...list.map((item) => item.id === point.chat_id ? { ...item, workspace_shared: true } : item)]);
+    if (selection.current === selected && onChat()) open(chat.id);
+  };
   // A new chat will have a folder; an older one without a folder takes no files.
   const takesFiles = !incognito && !archived && !voiceMode && (!chatId || !!openChat?.workspace);
   // The latest reply's work marks the files it changed and refreshes the panel as it goes.
@@ -1306,6 +1332,7 @@ export function App({ active = true }: { active?: boolean }) {
             fileUrl={(path) => (openChat?.workspace && chatId ? api.fileUrl(chatId, path) : api.imageUrl(path))}
             onOpenFile={folder ? openFile : undefined}
             onRetry={archived || settingsPending || mcpView.blocked ? undefined : retry}
+            onFork={canFork ? setForkPoint : undefined}
             onSpeak={voice && !voiceMode && !mcpView.blocked ? speak : undefined}
             speaking={speaking}
             onCodingReplyViewed={viewCodingReply}
@@ -1322,6 +1349,11 @@ export function App({ active = true }: { active?: boolean }) {
         )}
         <div className="composer-dock">
           {!empty && <OpenJobs key={chatId} jobs={jobs} messages={messages} />}
+          {sharedFiles && (
+            <div className="shared-files" role="note">
+              Shared files: edits and deletions affect every chat using this folder.
+            </div>
+          )}
           {incognito && !empty && (
             <div className="incognito-banner" role="note">
               <IncognitoIcon size={14} />
@@ -1421,12 +1453,20 @@ export function App({ active = true }: { active?: boolean }) {
       )}
       {connecting && <Connections onClose={() => setConnecting(false)} />}
       {remembering && <Memory facts={facts} onRefresh={refreshFacts} onOpenChat={open} onClose={() => setRemembering(false)} />}
+      {forkPoint && (
+        <ChatDialog action="Fork" onConfirm={() => fork(forkPoint)} onClose={() => setForkPoint(null)}>
+          <h2>Fork from here?</h2>
+          <p>Start an independent chat with the conversation through this message, using current instructions and tools. Later messages stay in their own chat.</p>
+          <p>Both chats use the same live files. Edits and deletions in either chat affect both. Forking does not roll files back.</p>
+        </ChatDialog>
+      )}
       {deleting && (
-        <DeleteChat
-          title={(chats.find((chat) => chat.id === deleting) ?? openChat)?.title ?? "New chat"}
-          onDelete={() => erase(deleting)}
-          onClose={() => setDeleting(null)}
-        />
+        <ChatDialog action="Delete" onConfirm={() => erase(deleting)} onClose={() => setDeleting(null)}>
+          <h2>Delete this chat?</h2>
+          <p>“{(chats.find((chat) => chat.id === deleting) ?? openChat)?.title ?? "New chat"}” and its messages will be erased. Copies in other chats stay. This cannot be undone.</p>
+          <p>Its files will be erased only if no other chat, including an archived chat, uses the folder.</p>
+          <p className="personalization-hint">Facts it saved to Memory stay until you delete them there. Code from its coding sessions stays too.</p>
+        </ChatDialog>
       )}
       {personalizing && <Personalization onClose={() => setPersonalizing(false)} />}
     </div>

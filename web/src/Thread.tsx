@@ -9,6 +9,7 @@ import {
   CloseIcon,
   CopyIcon,
   DownloadIcon,
+  ForkIcon,
   GlobeIcon,
   ImageIcon,
   SpeakerIcon,
@@ -38,6 +39,7 @@ type Props = {
   onOpenFile?: (path: string) => void;
   /** onRetry is absent when the chat cannot take messages, as when it is archived. */
   onRetry?: (message: Message) => void;
+  onFork?: (message: Message) => void;
   /** onSpeak reads a finished reply aloud, or stops it; it is absent without voice. */
   onSpeak?: (message: Message) => void;
   /** speaking is the ID of the reply being read aloud. */
@@ -576,12 +578,29 @@ function ReadAloud({ active, onClick }: { active: boolean; onClick: () => void }
   );
 }
 
-export function Thread({ chatId, messages, jobs, pointers, previews, fileUrl, onOpenFile, onRetry, onSpeak, speaking, onCodingReplyViewed, confirmationDisabled, confirmationAttempts, widgetDrafts, onConfirmation, onCheckConfirmation, mcpConsent, onMcpDecision, onMcpRetry, memory }: Props) {
+export function Thread({ chatId, messages, jobs, pointers, previews, fileUrl, onOpenFile, onRetry, onFork, onSpeak, speaking, onCodingReplyViewed, confirmationDisabled, confirmationAttempts, widgetDrafts, onConfirmation, onCheckConfirmation, mcpConsent, onMcpDecision, onMcpRetry, memory }: Props) {
   const { review, attempt, blocked } = mcpConsent;
   const runId = (review?.approval ?? attempt?.request.approval)?.run.run_id;
   const scroller = useRef<HTMLDivElement>(null);
   const stuck = useRef(true);
   const hideAnswer = widgetAnswerPresentation(messages);
+  const actions = (message: Message) => {
+    const reply = message.role === "assistant";
+    const text = (!reply || message.status === "complete") && message.text;
+    const fork = message.status === "complete" ? onFork : undefined;
+    if (!text && !fork) return null;
+    return (
+      <div className={reply ? "reply-actions" : "user-actions"}>
+        {text && <Copy text={text} />}
+        {reply && text && onSpeak && <ReadAloud active={speaking === message.id} onClick={() => onSpeak(message)} />}
+        {fork && (
+          <button className="action-button" aria-label="Fork from here" title="Fork from here" onClick={() => fork(message)}>
+            <ForkIcon />
+          </button>
+        )}
+      </div>
+    );
+  };
   const { under, loose, notices } = placeJobs(messages, jobs);
   const [openReply, setOpenReply] = useState<ReplyRef | null>(null);
   const cards = (list: Job[] | undefined) => list?.map((job) => (
@@ -628,11 +647,7 @@ export function Thread({ chatId, messages, jobs, pointers, previews, fileUrl, on
             <div key={m.id} className="row user">
               {m.attachments.length > 0 && <Attached attachments={m.attachments} fileUrl={fileUrl} onOpenFile={onOpenFile} />}
               {m.text && <div className="bubble">{m.text}</div>}
-              {m.text && (
-                <div className="user-actions">
-                  <Copy text={m.text} />
-                </div>
-              )}
+              {actions(m)}
             </div>
           ) : (
             <Fragment key={m.id}>
@@ -668,12 +683,7 @@ export function Thread({ chatId, messages, jobs, pointers, previews, fileUrl, on
                     </>
                   ) : m.text && <Reply text={m.text} />}
                   {m.status === "complete" && m.sources.length > 0 && <Sources sources={m.sources} />}
-                  {m.status === "complete" && m.text && (
-                    <div className="reply-actions">
-                      <Copy text={m.text} />
-                      {onSpeak && <ReadAloud active={speaking === m.id} onClick={() => onSpeak(m)} />}
-                    </div>
-                  )}
+                  {actions(m)}
                   <Status message={m} onRetry={(() => {
                     const prompt = messages.slice(0, messages.indexOf(m)).reverse().find((row) => row.role === "user");
                     return prompt && isConfirmationAnswer(prompt, messages) ? undefined : onRetry;

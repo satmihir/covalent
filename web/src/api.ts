@@ -13,6 +13,8 @@ export type Chat = {
   archived_at_ms: number | null;
   /** workspace names the chat's folder; chats made before folders have none. */
   workspace: string | null;
+  /** Includes archived chats that are absent from the sidebar. */
+  workspace_shared?: boolean;
   mcp_disabled?: string[];
   /** incognito chats live only in the server's memory and are never listed. */
   incognito?: boolean;
@@ -354,7 +356,7 @@ export const api = {
     request<{ job: Job }>("POST", `/api/chats/${encodeURIComponent(chatId)}/jobs/${encodeURIComponent(jobId)}/answer`, { question_id: questionId, ...answer }).then((d) => d.job),
   messageJob: (chatId: string, jobId: string, requestId: string, text: string) =>
     request<{ job: Job }>("POST", `/api/chats/${encodeURIComponent(chatId)}/jobs/${encodeURIComponent(jobId)}/messages`, { request_id: requestId, text }).then((d) => d.job),
-  chats: () => request<{ chats: Chat[]; mcp_servers?: string[]; mcp_opt_in?: string[] }>("GET", "/api/chats"),
+  chats: () => request<{ chats: Chat[]; fork_available?: boolean; mcp_servers?: string[]; mcp_opt_in?: string[] }>("GET", "/api/chats"),
   chat: (id: string) =>
     request<{ chat: Chat; messages: Message[]; previews: Record<string, Preview>; jobs?: Job[]; pointers?: Pointer[] }>("GET", `/api/chats/${id}`),
   mcpConsent: (id: string, signal: AbortSignal) =>
@@ -395,6 +397,8 @@ export const api = {
   disconnectGoogle: () => request<{ revoked: boolean }>("DELETE", "/api/connections/google").then((d) => d.revoked),
   create: (model: string | null, effort: string | null, mcp_disabled?: string[], incognito = false) =>
     request<{ chat: Chat }>("POST", "/api/chats", incognito ? { model, effort, incognito } : { model, effort, mcp_disabled }).then((d) => d.chat),
+  fork: (id: string, messageId: string) =>
+    request<{ chat: Chat }>("POST", `/api/chats/${id}/fork`, { message_id: messageId }).then((d) => d.chat),
   setMcpServer: (id: string, server: string, enabled: boolean) =>
     request<{ chat: Chat }>("POST", `/api/chats/${id}/mcp-servers`, { server, enabled }).then((d) => d.chat),
   switchModel: (id: string, model: string, effort: string) =>

@@ -7,6 +7,7 @@ const secret = { ...existingChat, id: "abcdefabcdef0001", title: null, workspace
 async function serveIncognito(page: Page, { sendStatus = 200 }: { sendStatus?: number } = {}) {
   const seen = { created: [] as unknown[], ended: [] as string[], sent: [] as string[] };
   await page.route("**/api/chats", (route) => {
+    if (route.request().method() === "GET") return route.fulfill({ json: { chats: [existingChat], fork_available: true } });
     if (route.request().method() !== "POST") return route.fallback();
     seen.created.push(route.request().postDataJSON());
     return route.fulfill({ json: { chat: secret } });
@@ -48,6 +49,7 @@ test("an incognito chat is marked, never listed or addressed by ID, and ends whe
   await composer.fill("A secret plan");
   await page.getByRole("button", { name: "Send message" }).click();
   await expect(page.getByText("Kept only in memory.")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Fork from here" })).toHaveCount(0);
   expect(seen.created).toEqual([{ model: null, effort: null, incognito: true }]);
   await expect(page).toHaveURL("/incognito");
   await expect(page.getByRole("note").filter({ hasText: "Incognito: not saved, no memory." })).toBeVisible();
