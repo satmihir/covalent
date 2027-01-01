@@ -193,7 +193,7 @@ function Viewer({ chatId, file, showDownload = true }: { chatId: string; file: F
   return (
     <div className="file-view other">
       <p>
-        {shown === "text" ? "This file is not text." : "This file is too large to show here."} {size(file.size)}.
+        {file.path.toLowerCase().endsWith(".pdf") ? "PDF document." : shown === "text" ? "This file is not text." : "This file is too large to show here."} {size(file.size)}.
       </p>
       {showDownload && <a className="file-download" href={url} download={file.path.split("/").pop()}>
         <DownloadIcon /> Download

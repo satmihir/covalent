@@ -150,6 +150,9 @@ pub fn kind(path: &Path) -> &'static str {
         "png", "jpg", "jpeg", "webp", "gif", "heic", "heif", "bmp", "tif", "tiff",
     ];
     let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    if extension.eq_ignore_ascii_case("pdf") {
+        return "pdf";
+    }
     if IMAGES.contains(&extension.to_ascii_lowercase().as_str()) {
         return "image";
     }

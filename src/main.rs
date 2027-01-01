@@ -13,6 +13,7 @@ mod jobs;
 #[cfg(test)]
 mod mcp_chat_tests;
 mod memory;
+mod pdf;
 mod personalization;
 mod push;
 mod repos;

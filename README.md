@@ -629,7 +629,15 @@ with its tools: it reads and edits text files, looks at pictures, and edits a
 picture by making a new one from it, keeping the original. The model's picture
 tool accepts still PNG, JPEG and WebP; other formats such as GIF or BMP can be
 stored and viewed in the page but need conversion before the model can inspect
-them. It cannot read PDF or Office files; those can still be stored and downloaded.
+them. Office files can be stored and downloaded but not read.
+
+New chats can read attached PDFs (up to five numbered pages per call, 8 KiB
+of text per page). On Linux install `poppler-utils` and `util-linux` for
+`pdfinfo`, `pdftotext`, `pdftoppm` and `prlimit`. Keep these packages updated.
+For scans and diagrams, the assistant can save a page as a new PNG in the
+chat folder and inspect it with `view_image` when available. There is no OCR
+service. Encrypted PDFs need an unlocked copy. Existing chats retain the
+instructions and tools they opened with; start a new chat to get PDF tools.
 
 A chat cannot run programs or commands itself (coding sessions can; see below),
 and its file tools stay inside its own folder. One reply can make at most 40

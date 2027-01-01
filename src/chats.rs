@@ -2311,6 +2311,13 @@ impl Chats {
         let coding = self.coding.for_chat(tool_schema);
         let (me, chat_id) = (self.me.clone(), chat_id.to_owned());
         api.set_host_tools(move |call| {
+            if matches!(call.name.as_str(), "read_pdf" | "render_pdf_page") {
+                let folder = me.upgrade().and_then(|chats| {
+                    let chat = chats.store.lock().unwrap().chat(&chat_id).ok()??;
+                    chats.launch.workspace(&chat)
+                });
+                return crate::pdf::answer(folder.as_deref(), call);
+            }
             if call.name == "job_answer" {
                 return match me.upgrade() {
                     Some(chats) => chats.answer_from_chat(&chat_id, &coding, &call.arguments),
