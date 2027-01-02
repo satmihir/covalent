@@ -131,12 +131,23 @@ fn project(
         });
     };
     let limit = MAX_PER_CALL.min(remaining);
-    // An ordered preview envelope can carry metadata per image. The current runtime
-    // publishes a single descriptor under `preview` for both MCP and view_image.
+    // Prefer MCP's ordered previews over its single-image compatibility alias.
+    // view_image and older results only publish `preview`.
     if let Some(previews) = data.get("previews") {
         if let Some(items) = previews.as_array() {
             for item in items.iter().take(limit) {
-                admit(item.get("preview").unwrap_or(item), item);
+                // Result-level metadata can describe a lone descriptor, never a
+                // whole batch or a clipped prefix that only looks like one image.
+                let metadata = if mcp
+                    && items.len() == 1
+                    && !previews_clipped
+                    && item.get("preview").is_none()
+                {
+                    &data["structured_content"]
+                } else {
+                    item
+                };
+                admit(item.get("preview").unwrap_or(item), metadata);
             }
             unavailable |= items.len() > limit;
         } else {

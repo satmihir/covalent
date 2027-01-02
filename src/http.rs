@@ -551,7 +551,7 @@ async fn list(State(chats): State<Arc<Chats>>) -> impl IntoResponse {
     blocking(move || {
         Ok(json!({
             "chats": chats.list()?,
-            "fork_available": cfg!(reagent_fork),
+            "fork_available": true,
             "mcp_servers": chats.mcp_servers(),
             "mcp_opt_in": chats.mcp_opt_in(),
         }))
@@ -3490,6 +3490,8 @@ mod tests {
             )
             .unwrap();
         let source = settled(&app, &id).await;
+        let (_, list) = call(&app, "GET", "/api/chats", Value::Null).await;
+        assert_eq!(list["fork_available"], true);
         let through = &source["messages"][1]["id"];
         let url = format!("/api/chats/{id}/fork");
         let (status, _) = call(
@@ -3501,11 +3503,6 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let (status, body) = call(&app, "POST", &url, json!({"message_id":through})).await;
-        if !cfg!(reagent_fork) {
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-            assert_eq!(chats.list().unwrap().len(), 1);
-            return;
-        }
         assert_eq!(status, StatusCode::OK, "{body}");
         let fork = body["chat"]["id"].as_str().unwrap();
         assert_eq!(body["chat"]["workspace"], "legacy");

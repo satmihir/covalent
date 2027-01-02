@@ -230,8 +230,8 @@ Tool arguments go to the selected MCP server. Results can reach the model
 provider. Validated tool image previews appear inline in the chat, grouped by
 call, and remain in that chat's history. An image-capable model can also see
 these previews, including in later turns that retain the result. This does not
-require image generation. The current MCP runtime admits only the first image
-in each result; separate calls can each show an image. Covalent does not fetch
+require image generation. The MCP runtime admits up to eight images per
+result in their original order. Covalent does not fetch
 image links returned by tools. See [tool image delivery](docs/tool-images.md).
 
 If a reply warns that the server may have acted,
@@ -621,11 +621,6 @@ Forks share **the same live folder**. Even files uploaded after the selected
 message are present. Editing or deleting a file in either chat changes it for
 both. There is no snapshot or rollback. Deleting a chat removes the folder
 only when no other chat, including an archived chat, still uses it.
-
-The action is hidden on servers without re:agent's `SessionApi::fork`. The
-current dependency pins predate that API; after reactor and Covalent move to
-the same compatible re:agent revision, remove the temporary `reagent_fork`
-build guard and enable `fork_available` in the chat list response.
 
 The folder button in a chat's header opens the files panel beside the thread.
 It lists the chat's files (the first 500, in path order), marks the ones the

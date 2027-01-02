@@ -4,14 +4,10 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 
-# Temporary until reactor and Covalent pin the merged SessionApi::fork release.
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(reagent_fork)'] }
-
 [dependencies]
-reagent = { git = "https://github.com/satmihir/re-agent", rev = "e43a334d75e569930710831e92b15d9e20caffa0" }
+reagent = { git = "https://github.com/satmihir/re-agent", rev = "9d11d726794161d7e14c5a3cb955a7db6aa6cbaa" }
 distill = { git = "https://github.com/satmihir/distill", rev = "bc453d25b518f1b1f9bfb96bbc779411f238540b" }
-reactor = { git = "https://github.com/satmihir/reactor", rev = "2924f517e162f451beca68925bdfa73352cc0716" }
+reactor = { git = "https://github.com/satmihir/reactor", rev = "13d3f4601d6cea74ec8096c694d6835ccf252cf3" }
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 tokio-stream = { version = "0.1", features = ["sync"] }

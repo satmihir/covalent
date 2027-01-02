@@ -202,7 +202,6 @@ fn boundary(
     }
 }
 
-#[cfg(reagent_fork)]
 fn open_fork(
     source: &SessionApi,
     through: EntryCursor,
@@ -218,21 +217,6 @@ fn open_fork(
             ),
             _ => error.into(),
         })
-}
-
-#[cfg(not(reagent_fork))]
-fn open_fork(
-    _source: &SessionApi,
-    _through: EntryCursor,
-    _options: SessionOptions,
-) -> Result<SessionApi, Failure> {
-    // The pinned re:agent has no history-preserving fork operation. Never substitute
-    // open_session with an empty history or replay prior messages as fresh requests.
-    Err(Failure::new(
-        503,
-        "fork_unavailable",
-        "This server needs a version of re:agent with session forking support.",
-    ))
 }
 
 #[cfg(test)]
@@ -362,12 +346,7 @@ mod tests {
             let file = chats.upload(id, "shared.pdf", b"before").unwrap();
             let entries = send(&chats, id, "original", &[file.path]);
             let folder = chats.launch.workspace(&chat).unwrap();
-            // Exercise publication and deletion independently of upstream history copying.
-            let fork = chats
-                .fork_with(id, &entries[0].id, |_, _, options| {
-                    Ok(session_api::open_session(options)?)
-                })
-                .unwrap();
+            let fork = chats.fork(id, &entries[0].id).unwrap();
             assert!(fork.workspace_shared);
             assert_eq!(fork.workspace, chat.workspace);
             let copied = chats.get(&fork.id).unwrap().1;
@@ -402,7 +381,6 @@ mod tests {
         }
     }
 
-    #[cfg(reagent_fork)]
     #[test]
     fn real_forks_retain_only_the_prefix_and_can_continue_after_resume() {
         let Some(root) = isolated(

@@ -1151,7 +1151,6 @@ async fn mcp_tool_images_stream_and_survive_reopening_without_the_agent_cache() 
 }
 
 #[tokio::test]
-#[ignore = "requires re:agent support for multiple images per MCP result"]
 async fn mcp_multiple_images_from_one_result_stream_in_order_and_survive_reopen() {
     tool_image_roundtrip(
         "mcp_chat_tests::mcp_multiple_images_from_one_result_stream_in_order_and_survive_reopen",
