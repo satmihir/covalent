@@ -1224,7 +1224,7 @@ dependencies = [
 [[package]]
 name = "reactor"
 version = "0.1.0"
-source = "git+https://github.com/satmihir/reactor?rev=2924f517e162f451beca68925bdfa73352cc0716#2924f517e162f451beca68925bdfa73352cc0716"
+source = "git+https://github.com/satmihir/reactor?rev=c7ed05e9ba941ea2148c874f9070d985aa42afa0#c7ed05e9ba941ea2148c874f9070d985aa42afa0"
 dependencies = [
  "libc",
  "reagent",
@@ -1236,7 +1236,7 @@ dependencies = [
 [[package]]
 name = "reagent"
 version = "0.1.0"
-source = "git+https://github.com/satmihir/re-agent?rev=e43a334d75e569930710831e92b15d9e20caffa0#e43a334d75e569930710831e92b15d9e20caffa0"
+source = "git+https://github.com/satmihir/re-agent?rev=9d11d726794161d7e14c5a3cb955a7db6aa6cbaa#9d11d726794161d7e14c5a3cb955a7db6aa6cbaa"
 dependencies = [
  "base64 0.22.1",
  "bytes",
