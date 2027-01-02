@@ -664,7 +664,7 @@ button {
   align-items: flex-end;
 }
 
-/* A prompt's copy button appears on hover, or always where there is no hover. */
+/* A prompt's actions appear on hover, or always where there is no hover. */
 .user-actions {
   display: flex;
   margin: 4px -6px 0 0;
@@ -2767,6 +2767,7 @@ a.session-link:focus-visible {
   line-height: 1.5;
 }
 
+.shared-files,
 .incognito-banner,
 .voice-incognito {
   display: flex;

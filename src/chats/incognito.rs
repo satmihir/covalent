@@ -193,6 +193,7 @@ impl Chats {
             effort: Some(snapshot.reasoning_effort.clone()),
             archived_at_ms: None,
             workspace: None,
+            workspace_shared: false,
             mcp_disabled: vec![],
         };
         let room = Arc::new(Room {

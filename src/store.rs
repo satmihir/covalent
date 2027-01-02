@@ -26,6 +26,8 @@ pub struct Chat {
     pub archived_at_ms: Option<i64>,
     /// workspace names the chat's folder under `workspaces/`; chats made before folders have none.
     pub workspace: Option<String>,
+    /// Another chat, possibly archived, also owns this folder.
+    pub workspace_shared: bool,
     pub mcp_disabled: Vec<String>,
 }
 
@@ -81,6 +83,9 @@ pub struct NoticeContext {
 pub struct Store {
     pub(crate) conn: Connection,
 }
+
+const CHAT_SELECT: &str = "SELECT c.*, EXISTS (SELECT 1 FROM chats other
+    WHERE other.workspace = c.workspace AND other.id != c.id) AS workspace_shared FROM chats c";
 
 impl Store {
     /// Open creates the schema if needed and marks replies left pending by an earlier process.
@@ -179,6 +184,7 @@ impl Store {
             ("chats", "mcp_disabled", "TEXT NOT NULL DEFAULT '[]'"),
             ("messages", "activity", "TEXT"),
             ("messages", "attachments", "TEXT"),
+            ("messages", "fork_origin_id", "TEXT"),
             (
                 "messages",
                 "mcp_allow_unsettled",
@@ -204,6 +210,7 @@ impl Store {
                 conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
             }
         }
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS chats_by_workspace ON chats(workspace)")?;
         migrate_widget_storage(&conn)?;
         // Every recorded coding observation proves session history, even without a full reply.
         conn.execute(
@@ -258,10 +265,9 @@ impl Store {
 
     /// Chats lists every chat not archived, most recently active first.
     pub fn chats(&self) -> rusqlite::Result<Vec<Chat>> {
-        let mut statement = self.conn.prepare(
-            "SELECT * FROM chats WHERE archived_at_ms IS NULL
-             ORDER BY updated_at_ms DESC, rowid DESC",
-        )?;
+        let mut statement = self.conn.prepare(&format!(
+            "{CHAT_SELECT} WHERE archived_at_ms IS NULL ORDER BY updated_at_ms DESC, c.rowid DESC"
+        ))?;
         let rows = statement.query_map([], chat)?;
         rows.collect()
     }
@@ -269,7 +275,7 @@ impl Store {
     /// Chat returns one chat, if it exists.
     pub fn chat(&self, id: &str) -> rusqlite::Result<Option<Chat>> {
         self.conn
-            .query_row("SELECT * FROM chats WHERE id = ?1", [id], chat)
+            .query_row(&format!("{CHAT_SELECT} WHERE c.id = ?1"), [id], chat)
             .optional()
     }
 
@@ -310,8 +316,57 @@ impl Store {
             effort: Some(effort.into()),
             archived_at_ms: None,
             workspace: workspace.map(str::to_owned),
+            workspace_shared: false,
             mcp_disabled: disabled,
         })
+    }
+
+    /// Fork_chat keeps the displayed conversation through one settled message, in the same
+    /// row order as messages(). The new Session shares the folder, not requests or tool state.
+    pub fn fork_chat(
+        &mut self,
+        source_id: &str,
+        through_id: &str,
+        id: &str,
+        model: &str,
+        effort: &str,
+        now_ms: i64,
+    ) -> rusqlite::Result<Chat> {
+        let tx = self.conn.transaction()?;
+        let fork = tx.query_row(
+            "INSERT INTO chats (id, title, model, effort, workspace, mcp_disabled, created_at_ms, updated_at_ms)
+             SELECT ?2, 'Fork of ' || coalesce(title, 'Untitled chat'), ?3, ?4, workspace, mcp_disabled, ?5, ?5
+             FROM chats WHERE id = ?1 AND archived_at_ms IS NULL
+             RETURNING *, workspace IS NOT NULL AS workspace_shared",
+            params![source_id, id, model, effort, now_ms],
+            chat,
+        )?;
+        let copied = tx.execute(
+            "INSERT INTO messages (id, chat_id, role, text, status, reason, created_at_ms,
+                attachments, sources, images, mcp_effect_unknown, fork_origin_id)
+             SELECT lower(hex(randomblob(8))), ?3, role, text, status, reason, created_at_ms,
+                attachments, sources, images, mcp_effect_unknown, coalesce(fork_origin_id, id)
+             FROM messages WHERE chat_id = ?1 AND role IN ('user', 'assistant') AND status != 'pending'
+                AND rowid <= (SELECT rowid FROM messages WHERE chat_id = ?1 AND id = ?2
+                    AND role IN ('user', 'assistant') AND status != 'pending')
+             ORDER BY rowid",
+            params![source_id, through_id, id],
+        )?;
+        if copied == 0 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        tx.commit()?;
+        Ok(fork)
+    }
+
+    /// The request or run ID retained in Session history, even across nested forks and
+    /// deletion of the original chat. It is attribution, not a live request in this chat.
+    pub fn fork_origin_id(&self, chat_id: &str, message_id: &str) -> rusqlite::Result<String> {
+        self.conn.query_row(
+            "SELECT coalesce(fork_origin_id, id) FROM messages WHERE chat_id = ?1 AND id = ?2",
+            params![chat_id, message_id],
+            |row| row.get(0),
+        )
     }
 
     /// Disable_everywhere turns one server off in every chat that has it on.
@@ -470,11 +525,12 @@ impl Store {
     }
 
     /// Turns lists what was said in one chat or, without one, in all of them, in order. Coding
-    /// notices are left out: nobody said them.
+    /// notices are left out: nobody said them. Never index a fork copy under its new ID:
+    /// doing so could make a forgotten turn searchable again.
     pub fn turns(&self, chat_id: Option<&str>) -> rusqlite::Result<Vec<distill::Turn>> {
         let mut statement = self.conn.prepare(
             "SELECT id, chat_id, role, created_at_ms, text FROM messages
-             WHERE role IN ('user', 'assistant') AND status != 'pending'
+             WHERE role IN ('user', 'assistant') AND status != 'pending' AND fork_origin_id IS NULL
                 AND (?1 IS NULL OR chat_id = ?1) ORDER BY rowid",
         )?;
         let rows = statement.query_map([chat_id], |row| {
@@ -1648,6 +1704,7 @@ fn chat(row: &Row) -> rusqlite::Result<Chat> {
         effort: row.get("effort")?,
         archived_at_ms: row.get("archived_at_ms")?,
         workspace: row.get("workspace")?,
+        workspace_shared: row.get("workspace_shared")?,
     })
 }
 
@@ -3514,6 +3571,112 @@ mod tests {
         let store = Store::open(&path).unwrap();
         assert_eq!(pending(&store), [omitted]);
         available(&store);
+    }
+
+    #[test]
+    fn fork_copies_only_the_inclusive_conversation_and_shares_the_folder_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("covalent.db");
+        let mut store = Store::open(&path).unwrap();
+        store
+            .create_chat_with_mcp("c", "m", "", Some("folder"), 1, vec!["off".into()])
+            .unwrap();
+        store.set_title("c", "Plans").unwrap();
+        let mut user = reply("u", "complete");
+        user.role = "user".into();
+        user.text = "Read this".into();
+        user.attachments.push(Attachment {
+            path: "plans.pdf".into(),
+            size: 20,
+        });
+        store.insert_message(&user).unwrap();
+        let mut notice = reply("n", "complete");
+        notice.role = "notice".into();
+        store.insert_message(&notice).unwrap();
+        let answer = question(&mut store, "a");
+        store.insert_message(&reply("later", "complete")).unwrap();
+        let fork = store.fork_chat("c", "a", "f", "new", "high", 7).unwrap();
+        assert_eq!(fork.title.as_deref(), Some("Fork of Plans"));
+        assert_eq!(fork.model.as_deref(), Some("new"));
+        assert_eq!(fork.effort.as_deref(), Some("high"));
+        assert_eq!(fork.updated_at_ms, 7);
+        assert_eq!(fork.mcp_disabled, ["off"]);
+        assert_eq!(fork.workspace.as_deref(), Some("folder"));
+        assert!(fork.workspace_shared);
+        assert!(store.chats().unwrap().iter().all(|c| c.workspace_shared));
+        let messages = store.messages("f").unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].text, user.text);
+        assert_eq!(messages[0].attachments[0].path, "plans.pdf");
+        assert_eq!(messages[1].text, answer.text);
+        assert!(messages[1].widget.is_none());
+        assert!(store.active_confirmation("c").unwrap().is_some());
+        assert!(store.active_confirmation("f").unwrap().is_none());
+        assert_ne!(messages[0].id, user.id);
+        assert_ne!(messages[1].id, answer.id);
+        assert_eq!(store.fork_origin_id("c", &answer.id).unwrap(), answer.id);
+        assert_eq!(
+            store.fork_origin_id("f", &messages[1].id).unwrap(),
+            answer.id
+        );
+        assert!(store.fork_origin_id("c", &messages[1].id).is_err());
+        assert!(store.turns(Some("f")).unwrap().is_empty());
+        let searchable = store.turns(None).unwrap();
+        let ids: Vec<_> = searchable.iter().map(|turn| turn.id.as_str()).collect();
+        assert_eq!(ids, ["u", "a", "later"]);
+        store
+            .fork_chat("f", &messages[0].id, "nested", "m", "", 8)
+            .unwrap();
+        store.delete_chat("f").unwrap();
+        store.archive("c", 9).unwrap();
+        drop(store);
+
+        let mut store = Store::open(&path).unwrap();
+        assert!(store.chat("nested").unwrap().unwrap().workspace_shared);
+        let visible = store.chats().unwrap();
+        assert_eq!(visible.len(), 1);
+        assert!(visible[0].workspace_shared);
+        store.delete_chat("c").unwrap();
+        assert!(!store.chat("nested").unwrap().unwrap().workspace_shared);
+        let mut next = reply("next", "complete");
+        next.chat_id = "nested".into();
+        store.insert_message(&next).unwrap();
+        let nested = store.messages("nested").unwrap();
+        assert_eq!(nested.len(), 2);
+        assert_eq!(nested[0].text, user.text);
+        assert_eq!(
+            store.fork_origin_id("nested", &nested[0].id).unwrap(),
+            user.id
+        );
+        assert_eq!(nested[1].id, next.id);
+        for scope in [None, Some("nested")] {
+            let turns = store.turns(scope).unwrap();
+            assert_eq!(turns.len(), 1);
+            assert_eq!(turns[0].id, next.id);
+        }
+    }
+
+    #[test]
+    fn fork_invalid_boundaries_roll_back_the_whole_chat() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        store.create_chat("c", "m", "", None, 1).unwrap();
+        store.create_chat("other", "m", "", None, 1).unwrap();
+        assert!(!store.chat("c").unwrap().unwrap().workspace_shared);
+        store.insert_message(&reply("first", "complete")).unwrap();
+        let mut notice = reply("notice", "complete");
+        notice.role = "notice".into();
+        store.insert_message(&notice).unwrap();
+        store.insert_message(&reply("pending", "pending")).unwrap();
+        let mut foreign = reply("foreign", "complete");
+        foreign.chat_id = "other".into();
+        store.insert_message(&foreign).unwrap();
+        for boundary in ["foreign", "missing", "notice", "pending"] {
+            assert!(store.fork_chat("c", boundary, "f", "m", "", 2).is_err());
+            assert!(store.chat("f").unwrap().is_none());
+        }
+        store.archive("c", 3).unwrap();
+        assert!(store.fork_chat("c", "first", "f", "m", "", 4).is_err());
+        assert!(store.chat("f").unwrap().is_none());
     }
 
     #[test]

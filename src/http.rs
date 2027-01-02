@@ -163,6 +163,7 @@ pub fn router(
         .route("/api/coding-status", get(coding_status))
         .route("/api/chats/{id}/coding-replies/{notice}", get(coding_reply))
         .route("/api/chats/{id}/messages", post(send))
+        .route("/api/chats/{id}/fork", post(fork))
         .route("/api/chats/{id}/widgets/{widget}/responses", post(respond))
         .route("/api/chats/{id}/cancel", post(cancel))
         .merge(jobs::routes())
@@ -550,6 +551,7 @@ async fn list(State(chats): State<Arc<Chats>>) -> impl IntoResponse {
     blocking(move || {
         Ok(json!({
             "chats": chats.list()?,
+            "fork_available": true,
             "mcp_servers": chats.mcp_servers(),
             "mcp_opt_in": chats.mcp_opt_in(),
         }))
@@ -719,6 +721,24 @@ async fn set_mcp_server(
 ) -> impl IntoResponse {
     blocking(move || {
         let chat = chats.set_mcp_server(&id, body.server, body.enabled)?;
+        Ok(json!({ "chat": chat }))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForkBody {
+    message_id: String,
+}
+
+async fn fork(
+    State(chats): State<Arc<Chats>>,
+    Path(id): Path<String>,
+    ObjectJson(body): ObjectJson<ForkBody>,
+) -> impl IntoResponse {
+    blocking(move || {
+        let chat = chats.fork(&id, &body.message_id)?;
         Ok(json!({ "chat": chat }))
     })
     .await
@@ -3413,6 +3433,104 @@ mod tests {
             let (status, _) = call(&app, "POST", &format!("/api/chats/{id}/messages"), send).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{attachments}");
         }
+    }
+
+    #[tokio::test]
+    async fn fork_legacy_chat_and_read_an_inherited_pdf() {
+        let release = tempfile::tempdir().unwrap();
+        let env = [
+            ("OPENAI_API_KEY", "covalent-test-key".to_owned()),
+            (
+                "REAGENT_OPENAI_BASE_URL",
+                stream_provider(release.path().join("release")),
+            ),
+        ];
+        if !isolated(
+            "http::tests::fork_legacy_chat_and_read_an_inherited_pdf",
+            &env,
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let launch = Launch {
+            model: Some("gpt-6.1-sol".into()),
+            ..launch(dir.path())
+        };
+        let folder = dir.path().join("workspaces/legacy");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut options = launch.chat_options(None, folder);
+        options.instructions = Some("Legacy chat without PDF support.".into());
+        options.host_tools.clear();
+        let legacy = reagent::session_api::open_session(options).unwrap();
+        let snapshot = legacy.close().unwrap();
+        let id = snapshot.session.session_id;
+        let store = Store::open(&dir.path().join("covalent.db")).unwrap();
+        store
+            .create_chat(
+                &id,
+                &snapshot.model,
+                &snapshot.reasoning_effort,
+                Some("legacy"),
+                1,
+            )
+            .unwrap();
+        store.set_title(&id, "Shipping").unwrap();
+        let chats = Chats::new(store, launch);
+        let app = open(chats.clone(), None, &dir.path().join("web"), &[]);
+        chats
+            .upload(&id, "report.PDF", &crate::pdf::fixture("Orchid shipment"))
+            .unwrap();
+        chats
+            .send(
+                &id,
+                "old",
+                "Save this report.",
+                false,
+                &["report.PDF".into()],
+            )
+            .unwrap();
+        let source = settled(&app, &id).await;
+        let (_, list) = call(&app, "GET", "/api/chats", Value::Null).await;
+        assert_eq!(list["fork_available"], true);
+        let through = &source["messages"][1]["id"];
+        let url = format!("/api/chats/{id}/fork");
+        let (status, _) = call(
+            &app,
+            "POST",
+            &url,
+            json!({"message_id":through, "workspace":"other"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, body) = call(&app, "POST", &url, json!({"message_id":through})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let fork = body["chat"]["id"].as_str().unwrap();
+        assert_eq!(body["chat"]["workspace"], "legacy");
+        assert_eq!(body["chat"]["workspace_shared"], true);
+        assert_eq!(json!(chats.get(&id).unwrap().1), source["messages"]);
+        chats.delete(&id).unwrap();
+        chats
+            .send(fork, "new", "Read the attached report.", false, &[])
+            .unwrap();
+        let result = settled(&app, fork).await;
+        assert_eq!(
+            result["messages"][3]["text"], "Orchids on page 2.",
+            "{result}"
+        );
+        assert_eq!(result["messages"][3]["activity"][0]["tool"], "read_pdf");
+        // A tool-using reply spans several entries but remains one fork point.
+        let nested = chats
+            .fork(fork, result["messages"][3]["id"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            chats
+                .test_session(&nested.id)
+                .get_snapshot()
+                .unwrap()
+                .context
+                .entry_count,
+            6
+        );
     }
 
     #[tokio::test]

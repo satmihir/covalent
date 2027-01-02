@@ -118,6 +118,19 @@ export function CheckIcon() {
   );
 }
 
+export function ForkIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+      <g {...stroke}>
+        <circle cx="6" cy="5" r="2.5" />
+        <circle cx="18" cy="5" r="2.5" />
+        <circle cx="12" cy="19" r="2.5" />
+        <path d="M6 7.5V9a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3V7.5M12 12v4.5" />
+      </g>
+    </svg>
+  );
+}
+
 export function ArchiveIcon() {
   return (
     <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">

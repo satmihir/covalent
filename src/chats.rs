@@ -1,5 +1,6 @@
 mod answer;
 mod delivery_history;
+mod fork;
 mod incognito;
 mod job_answer;
 mod lists;
@@ -830,15 +831,10 @@ impl Chats {
         std::fs::create_dir_all(&workspace).map_err(|e| {
             Failure::new(500, "workspace", format!("create the chat's folder: {e}"))
         })?;
-        let mut options = self.launch.chat_options(chosen, workspace.clone());
-        options.host_tools.extend(self.memory.tools());
+        let (mut options, servers) = self.new_chat_options(chosen, workspace.clone(), &disabled);
         if model.is_none() && effort.is_some() {
             options.reasoning_effort = effort.map(str::to_owned);
         }
-        let servers = self.selected_servers(&disabled);
-        options.mcp_servers = self.launch.named_servers(&servers);
-        options.mcp_host_servers = self.launch.host_servers(&servers);
-        options.mcp_image_results = !servers.is_empty();
         let tool_schema = chat_tool_schema(&options.host_tools);
         let job_answer = has_job_answer(&options.host_tools);
         let opening = match session_api::open_session(options)
@@ -866,6 +862,22 @@ impl Chats {
         )?;
         self.live.lock().unwrap().insert(id, opening);
         Ok(chat)
+    }
+
+    /// A fork gets the same current instructions, host tools and discovery as a new chat.
+    fn new_chat_options(
+        &self,
+        chosen: Option<(&str, Option<&str>)>,
+        workspace: PathBuf,
+        disabled: &[String],
+    ) -> (SessionOptions, Vec<String>) {
+        let mut options = self.launch.chat_options(chosen, workspace);
+        options.host_tools.extend(self.memory.tools());
+        let servers = self.selected_servers(disabled);
+        options.mcp_servers = self.launch.named_servers(&servers);
+        options.mcp_host_servers = self.launch.host_servers(&servers);
+        options.mcp_image_results = !servers.is_empty();
+        (options, servers)
     }
 
     /// Switch_model moves an idle chat to a catalog model, carrying its history over, and to
@@ -950,7 +962,7 @@ impl Chats {
         Ok(())
     }
 
-    /// Delete erases an idle chat: its messages, folder, Session and traces, and what searches
+    /// Delete erases an idle chat: its messages, unshared folder, Session and traces, and what searches
     /// find of it. Its database rows go last, so that one cut short can be asked for again.
     pub fn delete(&self, chat_id: &str) -> Result<(), Failure> {
         let gate = self.chat_gate(chat_id);
@@ -972,12 +984,16 @@ impl Chats {
         if let Some(opening) = opening {
             opening.close()?;
         }
-        let ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
+        // Inherited turns were never indexed here and belong to another chat's
+        // helper traces. Do not use their words to identify traces for erasure.
+        let turns = self.store.lock().unwrap().turns(Some(chat_id))?;
+        let ids: Vec<String> = turns.iter().map(|turn| turn.id.clone()).collect();
         self.memory.forget_turns(&ids)?;
-        let said: Vec<String> = messages
+        let said: Vec<String> = turns
             .iter()
-            .filter(|m| m.role == "user" && !m.text.trim().is_empty())
-            .map(|m| m.text.clone())
+            .filter(|turn| turn.role == distill::Role::User)
+            .map(distill::Turn::text)
+            .filter(|text| !text.trim().is_empty())
             .collect();
         let helpers = [
             TITLE_PROMPT,
@@ -985,9 +1001,17 @@ impl Chats {
             distill::OBSERVE,
             distill::READ,
         ];
-        let mut erased = crate::erase::session(chat_id, chat.created_at_ms, &said, &helpers);
+        let failed = |message| Failure::new(500, "not_deleted", message);
+        crate::erase::session(chat_id, chat.created_at_ms, &said, &helpers).map_err(failed)?;
+        // Serialize the last-owner decision with fork publication and sibling deletions.
+        // Recheck under the store lock: the initial snapshot may no longer be current.
+        let mut store = self.store.lock().unwrap();
         match self.launch.workspace(&chat) {
-            Some(folder) => erased = erased.and_then(|()| crate::erase::remove(&folder)),
+            Some(folder) => {
+                if store.chat(chat_id)?.is_some_and(|c| !c.workspace_shared) {
+                    crate::erase::remove(&folder).map_err(failed)?;
+                }
+            }
             None => {
                 for image in messages.iter().flat_map(|m| &m.images) {
                     if let Some(name) = image_name(&image.name) {
@@ -996,8 +1020,8 @@ impl Chats {
                 }
             }
         }
-        erased.map_err(|message| Failure::new(500, "not_deleted", message))?;
-        self.store.lock().unwrap().delete_chat(chat_id)?;
+        store.delete_chat(chat_id)?;
+        drop(store);
         let _ = self.events.send(Event::Deleted {
             chat_id: chat_id.into(),
         });
